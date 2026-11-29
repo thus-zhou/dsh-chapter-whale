@@ -48,7 +48,9 @@ class ProviderClient:
             source=privacy_of(self._config,binding)
             options=[item for item in options if privacy_allowed(source,privacy_of(self._config,item))]
         except Exception:
-            pass
+            # P2-B11: fail-closed on privacy evaluation errors; never fall back
+            # to unfiltered bindings that could cross privacy domains.
+            return [binding]
         return options
     def _project(self):
         from pathlib import Path
@@ -117,7 +119,7 @@ class ProviderClient:
         base=item.get('base_url')
         if base and getattr(client,'base_url',None)!=base:client.base_url=base
     @contextmanager
-    def _scope(self,binding,fallback,messages,max_tokens):
+    def _scope(self,binding,fallback,messages,max_tokens,client=None):
         item=self._config['providers'][binding['provider_id']]
         if item.get('protocol')=='ofm_standalone':
             from . import ofm_runtime
@@ -131,7 +133,7 @@ class ProviderClient:
                 # already set ``_client`` to this binding's client before
                 # entering the scope; touching ``_primary`` here would rewrite
                 # a *paid* primary to the OFM port and send its key there.
-                live = self._client
+                live = client if client is not None else self._client
                 if live is not None and getattr(live, 'base_url', None) != live_base:
                     live.base_url = live_base
                 ofm_runtime.persist_service_url(live_base)
@@ -188,11 +190,12 @@ class ProviderClient:
             from decimal import Decimal
             free=bool(price and price.get('currency') in {'CNY','USD'} and all(Decimal(str(price.get(k,price.get('input','-1'))))==0 for k in ('input','output','cached')))
             from .resource_policy import public as resource_policy
-            if not free and resource_policy(self._config)['fallback_cost_limit_cny'] is not None:
+            fallback_limit = resource_policy(self._config)['fallback_cost_limit_cny']
+            if not free and fallback_limit is not None:
                 from .fallback_budget import reserve
-                try:reservation=reserve(db,project,price,messages,max_tokens)
+                try:reservation=reserve(db,project,price,messages,max_tokens,limit_cny=fallback_limit)
                 except ValueError as exc:
-                    if '20元' in str(exc) and self._config['providers'][self._binding()['provider_id']].get('protocol')=='free_pool':
+                    if '自动回退预算不足' in str(exc) and self._config['providers'][self._binding()['provider_id']].get('protocol')=='free_pool':
                         from .free_pool import PoolWait,next_day
                         raise PoolWait('今日20元付费回退预算已用完，等待免费额度恢复',next_day()) from None
                     raise
@@ -215,10 +218,9 @@ class ProviderClient:
         from .failure_info import details
         for index,binding in self._candidates():
             client=self._primary if index==0 else self._factory(binding)
-            object.__setattr__(self,'_client',client)
             try:
                 inputs={'messages':messages,'tools':kwargs['tools']} if 'tools' in kwargs else messages
-                with self._scope(binding,index>0,inputs,kwargs.get('max_tokens',4000)):
+                with self._scope(binding,index>0,inputs,kwargs.get('max_tokens',4000),client=client):
                     self._apply_live_base(binding,client)
                     result=await getattr(client,method)(messages,*args,**kwargs)
                 self._remember(index,client);return result
@@ -236,9 +238,8 @@ class ProviderClient:
         from .failure_info import details
         for index,binding in self._candidates():
             client=self._primary if index==0 else self._factory(binding);emitted=False
-            object.__setattr__(self,'_client',client)
             try:
-                with self._scope(binding,index>0,messages,max_tokens):
+                with self._scope(binding,index>0,messages,max_tokens,client=client):
                     self._apply_live_base(binding,client)
                     async for chunk in client.chat_stream(messages,temperature=temperature,max_tokens=max_tokens):
                         if str(chunk).startswith('[ERROR]'):raise RuntimeError(str(chunk))

@@ -2,5 +2,5 @@
 # 固定版本；离线构建时改成本地 wheel 目录，见 Dockerfile 注释。
 tzdata==2026.5
 httpx==0.28.1
-aiohttp==3.13.5
-filelock==3.25.2
+aiohttp==3.14.3
+filelock==4.1.1

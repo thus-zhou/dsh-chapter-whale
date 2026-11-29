@@ -1,6 +1,7 @@
- 
+
 """章节管理 API"""
 
+import asyncio
 import json
 import hashlib
 import os
@@ -8,6 +9,7 @@ import re
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional, List, Any, Dict
 from fastapi import APIRouter, HTTPException, Query, Depends
@@ -17,11 +19,92 @@ from services.activity_logger import get_logger
 from dependencies import get_project_root
 
 router = APIRouter()
-_extract_ok: set[int] = set() # 追踪已成功提取的章节，避免重复提取
+_extract_ok: set[tuple[str, int]] = set()  # 按 (project_root, chapter_id) 隔离已成功提取的章节
 _tasks: Dict[str, Dict[str, Any]] = {}  # 模块级任务存储
+_BACKGROUND_TASKS: set[asyncio.Task] = set()  # 后台任务强引用集合，防止运行中被 GC 取消
+_MAX_TASKS = 200
 _SETTING_SYNC_KEY = "setting_sync"
-# state.json 的读-改-写必须跨线程串行，并且写入必须是原子替换。
+# state.json 的读-改-写必须跨线程+跨进程串行（统一 state.json.lock），并且写入必须是原子替换。
 _STATE_LOCK = threading.RLock()
+
+try:
+    import filelock as _filelock
+except ImportError:
+    _filelock = None
+
+
+@contextmanager
+def _state_file_lock(root: Path, timeout: float = 10.0):
+    """与 StateManager / projects.py 共享同一 state.json.lock 跨进程文件锁。"""
+    lock_path = root / ".webnovel" / "state.json.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _STATE_LOCK:
+        if _filelock is not None:
+            with _filelock.FileLock(str(lock_path), timeout=timeout):
+                yield
+            return
+        fp = open(lock_path, "a+", encoding="utf-8")
+        deadline = time.monotonic() + timeout
+        try:
+            if os.name == "nt":
+                import msvcrt
+                while True:
+                    try:
+                        fp.seek(0)
+                        msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("无法获取 state.json 文件锁") from None
+                        time.sleep(0.05)
+            else:
+                import fcntl
+                while True:
+                    try:
+                        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("无法获取 state.json 文件锁") from None
+                        time.sleep(0.05)
+            yield
+        finally:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fp.seek(0)
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            fp.close()
+
+
+def _extract_key(root: Path, chapter_id: int) -> tuple[str, int]:
+    return (str(root.resolve()), int(chapter_id))
+
+
+def _spawn_background_task(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
+
+def _register_task(task_id: str, payload: Dict[str, Any], root: Path) -> None:
+    _purge_stale_tasks()
+    if len(_tasks) >= _MAX_TASKS:
+        done_items = sorted(
+            ((tid, t.get("_done_at", 0)) for tid, t in _tasks.items() if t.get("_done_at")),
+            key=lambda kv: kv[1],
+        )
+        for tid, _ in done_items[: max(1, len(_tasks) - _MAX_TASKS + 1)]:
+            _tasks.pop(tid, None)
+    entry = dict(payload)
+    entry["_project_root"] = str(root.resolve())
+    _tasks[task_id] = entry
 
 
 def _write_text_atomic(path: Path, content: str) -> None:
@@ -168,7 +251,7 @@ def _update_project_state(root: Path, updater) -> Dict[str, Any]:
     webnovel_dir.mkdir(parents=True, exist_ok=True)
     state_file = webnovel_dir / "state.json"
 
-    with _STATE_LOCK:
+    with _state_file_lock(root):
         state: Dict[str, Any] = {}
         if state_file.exists():
             try:
@@ -442,7 +525,7 @@ async def sync_missing_chapters(root: Path = Depends(get_project_root)):
                 try:
                     await executor._update_character_state(chapter_id, content)
                     _mark_chapter_setting_synced(root, chapter_id, content)
-                    _extract_ok.add(chapter_id)
+                    _extract_ok.add(_extract_key(root, chapter_id))
                     synced.append(chapter_id)
                 except Exception as exc:
                     _extract_ok.discard(chapter_id)
@@ -468,7 +551,7 @@ async def sync_missing_chapters(root: Path = Depends(get_project_root)):
                 "_done_at": time.time(),
             }
 
-    asyncio.create_task(sync_background())
+    _spawn_background_task(sync_background())
 
     return {
         "success": True,
@@ -577,7 +660,7 @@ async def update_chapter(chapter_id: int, data: ChapterUpdate, root: Path = Depe
         # 生成任务 ID
         task_id = str(uuid.uuid4())[:8]
 
-        _tasks[task_id] = {"status": "running", "message": "角色档案更新中..."}
+        _register_task(task_id, {"status": "running", "message": "角色档案更新中..."}, root)
 
         async def extract_characters_background():
             nonlocal task_id
@@ -587,17 +670,17 @@ async def update_chapter(chapter_id: int, data: ChapterUpdate, root: Path = Depe
                 executor = SkillExecutor(project_root=root, ai_service=ai_service)
                 await executor._update_character_state(chapter_id, data.content)
                 _mark_chapter_setting_synced(root, chapter_id, data.content)
-                _tasks[task_id] = {"status": "completed", "message": "角色档案更新完成", "_done_at": time.time()}
-                _extract_ok.add(chapter_id) # 标记提取成功
+                _tasks[task_id] = {"status": "completed", "message": "角色档案更新完成", "_done_at": time.time(), "_project_root": str(root.resolve())}
+                _extract_ok.add(_extract_key(root, chapter_id))  # 按项目隔离标记提取成功
                 print(f"[角色系统] 第{chapter_id}章角色提取完成")
             except Exception as e:
                 import traceback
-                _tasks[task_id] = {"status": "error", "message": str(e)[:100], "_done_at": time.time()}
-                _extract_ok.discard(chapter_id) # 失败时清除标记，下次保存可重试
+                _tasks[task_id] = {"status": "error", "message": str(e)[:100], "_done_at": time.time(), "_project_root": str(root.resolve())}
+                _extract_ok.discard(_extract_key(root, chapter_id))  # 失败时清除标记，下次保存可重试
                 print(f"[角色系统] 第{chapter_id}章角色提取失败: {e}")
                 traceback.print_exc()
 
-        asyncio.create_task(extract_characters_background())
+        _spawn_background_task(extract_characters_background())
 
     if should_post_save_sync:
         import asyncio
@@ -614,7 +697,7 @@ async def update_chapter(chapter_id: int, data: ChapterUpdate, root: Path = Depe
             except Exception as e:
                 print(f"[保存后处理] 第{chapter_id}章失败: {e}")
 
-        asyncio.create_task(post_save_sync_background())
+        _spawn_background_task(post_save_sync_background())
 
     return {
         "success": True,
@@ -649,7 +732,7 @@ async def force_extract_chapter(chapter_id: int, root: Path = Depends(get_projec
 
     task_id = str(uuid.uuid4())[:8]
 
-    _tasks[task_id] = {"status": "running", "message": "正在强制分析世界观..."}
+    _register_task(task_id, {"status": "running", "message": "正在强制分析世界观..."}, root)
 
     async def extract_background():
         try:
@@ -658,16 +741,16 @@ async def force_extract_chapter(chapter_id: int, root: Path = Depends(get_projec
             executor = SkillExecutor(project_root=root, ai_service=ai_service)
             await executor._update_character_state(chapter_id, content)
             _mark_chapter_setting_synced(root, chapter_id, content)
-            _extract_ok.add(chapter_id)
-            _tasks[task_id] = {"status": "completed", "message": "世界观提取完成", "_done_at": time.time()}
+            _extract_ok.add(_extract_key(root, chapter_id))
+            _tasks[task_id] = {"status": "completed", "message": "世界观提取完成", "_done_at": time.time(), "_project_root": str(root.resolve())}
             print(f"[世界观系统] 第{chapter_id}章强制提取完成")
         except Exception as e:
-            _tasks[task_id] = {"status": "error", "message": str(e)[:100], "_done_at": time.time()}
+            _tasks[task_id] = {"status": "error", "message": str(e)[:100], "_done_at": time.time(), "_project_root": str(root.resolve())}
             print(f"[世界观系统] 强制提取失败: {e}")
             import traceback
             traceback.print_exc()
 
-    asyncio.create_task(extract_background())
+    _spawn_background_task(extract_background())
 
     return {"success": True, "task_id": task_id}
 
@@ -693,7 +776,7 @@ async def extract_preview(chapter_id: int, req: ExtractPreviewRequest = None, ro
     from services.ai_service import get_ai_service
 
     task_id = str(uuid.uuid4())[:8]
-    _tasks[task_id] = {"status": "running", "message": "AI 正在分析设定数据..."}
+    _register_task(task_id, {"status": "running", "message": "AI 正在分析设定数据..."}, root)
 
     async def preview_background():
         try:
@@ -722,7 +805,7 @@ async def extract_preview(chapter_id: int, req: ExtractPreviewRequest = None, ro
             import traceback
             traceback.print_exc()
 
-    asyncio.create_task(preview_background())
+    _spawn_background_task(preview_background())
 
     return {"success": True, "task_id": task_id}
 

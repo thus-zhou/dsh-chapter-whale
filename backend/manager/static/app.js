@@ -2,6 +2,7 @@
 // All text originating in projects, APIs and logs is escaped before rendering.
 const $ = (id) => document.getElementById(id);
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function safeHttpUrl(value) { try { const parsed = new URL(String(value ?? "")); return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href.replace(/\/+$/, "") : ""; } catch { return ""; } }
 const url = encodeURIComponent;
 const fmt = (n) => Number(n || 0).toLocaleString("zh-CN");
 const time = (s) => s ? new Intl.DateTimeFormat("zh-CN", {timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}).format(new Date(s)) : "—";
@@ -479,7 +480,7 @@ const actions = {
 actions["connect-devices"]=async()=>{
  const data=await api('/api/access');
  if(data.pairing_required===false){
-  const links=(data.addresses||[]).map(x=>`<div class="device-address"><span class="pill pill-neutral">${esc(x.kind)}</span><a href="${esc(x.url)}/" target="_blank" rel="noopener">${esc(x.url)}</a></div>`).join('');
+  const links=(data.addresses||[]).map(x=>{const safe=safeHttpUrl(x.url);return `<div class="device-address"><span class="pill pill-neutral">${esc(x.kind)}</span>${safe?`<a href="${esc(safe)}/" target="_blank" rel="noopener">${esc(x.url)}</a>`:`<span>${esc(x.url)}</span>`}</div>`;}).join('');
   openDialog('手机与平板访问',`<div class="dialog-content device-content"><p class="device-intro">同一可信网络，打开即用。</p><p>${data.local?'在手机或平板浏览器直接打开下列地址，不需要配对码。':'你已通过可信网络连接，无需配对或设备登录。'}</p>${links||(!data.local?'':'<p>暂未发现私有地址。连接可信局域网或Tailscale后重新启动小说助手。</p>')}<p class="field-help">接入该局域网或Tailscale网络的人可能管理作品、模型设置并触发生成或发布。仅在可信网络使用，不开放公网；电脑需保持运行。</p></div>`);
   return;
  }
@@ -487,7 +488,7 @@ actions["connect-devices"]=async()=>{
   openDialog('已连接编辑部',`<div class="dialog-content device-content"><p>你正在远程管理这台电脑上的小说。电脑需保持运行。</p><button class="button button-secondary" data-action="device-logout">退出此设备</button></div>`);
   return;
  }
- const links=data.addresses.map(x=>`<div class="device-address"><span class="pill pill-neutral">${esc(x.kind)}</span><a href="${esc(x.url)}/pair" target="_blank" rel="noopener">${esc(x.url)}</a></div>`).join('');
+ const links=(data.addresses||[]).map(x=>{const safe=safeHttpUrl(x.url);return `<div class="device-address"><span class="pill pill-neutral">${esc(x.kind)}</span>${safe?`<a href="${esc(safe)}/pair" target="_blank" rel="noopener">${esc(x.url)}</a>`:`<span>${esc(x.url)}</span>`}</div>`;}).join('');
  const devices=data.devices.map(x=>`<div class="device-row"><div><strong>${esc(x.name)}</strong><small>${new Date(x.created_at*1000).toLocaleDateString('zh-CN')} 已连接</small></div><button class="button button-small button-secondary" data-action="revoke-device" data-id="${esc(x.id)}">移除</button></div>`).join('');
  openDialog('连接手机与平板',`<div class="dialog-content device-content"><p class="device-intro">换一块屏幕，接着写。</p><p>在设备浏览器打开下面的地址，再输入配对码。</p>${links || '<p>暂未找到可用地址。请连接局域网或 Tailscale 后重新启动小说助手。</p>'}<p class="field-help">局域网地址适用于可信的同一 Wi-Fi；Tailscale 地址需要两端登录同一网络，传输经过加密。配对设备可管理作品和设置。</p><div class="device-pairing"><button class="button button-primary" data-action="create-pair-code" ${data.enabled?'':'disabled'}>生成配对码</button><output id="device-code" aria-live="polite"></output><small id="device-code-expiry"></small></div>${devices?`<h3>已连接设备</h3>${devices}`:''}<p class="field-help">重启服务会断开全部设备，重新配对即可。</p></div>`);
 };
@@ -549,4 +550,4 @@ document.documentElement.dataset.theme=localStorage.getItem("novel-helper-theme"
 for(const d of document.querySelectorAll("dialog")){d.addEventListener("close",()=>{if(!document.querySelector("dialog[open]"))document.body.classList.remove("modal-open");});}
 window.addEventListener("hashchange",route);
 const now=new Date();$("date-day").textContent=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",day:"2-digit"}).format(now).replace("日","");$("date-weekday").textContent=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",weekday:"long"}).format(now);$("date-month").textContent=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"long"}).format(now);
-icons();route();refresh();setInterval(refresh,8000);
+icons();route();refresh();setInterval(()=>{if(!document.hidden && !syncing)refresh();},8000);document.addEventListener("visibilitychange",()=>{if(!document.hidden && !syncing)refresh();});

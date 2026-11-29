@@ -267,8 +267,38 @@ def alias_mask(text: Any, label: str = "对象") -> str:
 # --------------------------------------------------------------------------- #
 
 
+# Clash/mihomo 等本地 fake-ip 代理会把任意域名解析到 RFC 2544 基准网段
+# 198.18.0.0/15，由代理在本地完成真实解析。该网段不可路由、无法承载内网服务，
+# 因此不能按“私网”拦截，否则启用 fake-ip 的用户所有远程通知/模型接口都会失效。
+_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_fake_ip(address: Any) -> bool:
+    return isinstance(address, ipaddress.IPv4Address) and address in _FAKE_IP_NETWORK
+
+
+def _is_private_ip(address: Any) -> bool:
+    return bool(
+        address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_reserved
+        or address.is_multicast
+        or address.is_unspecified
+    )
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host in _LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _is_private_host(host: str) -> bool:
-    """判断 host 是否落在回环/内网/保留地址；无法判定时按“公网”处理。"""
+    """判断 host 是否落在回环/内网/保留地址；字面量 IP 精确判定，域名需配合 DNS 复检。"""
     if not host:
         return True
     if host in _LOOPBACK_HOSTS:
@@ -279,20 +309,59 @@ def _is_private_host(host: str) -> bool:
         address = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return (
-        address.is_private
-        or address.is_loopback
-        or address.is_link_local
-        or address.is_reserved
-        or address.is_multicast
-        or address.is_unspecified
-    )
+    return _is_private_ip(address)
 
 
-def validate_url(url: Any, *, allow_loopback: bool = False, require_public: bool = False) -> str:
+def _check_resolved_ips(host: str, *, allow_loopback: bool = False, fail_on_dns_error: bool = False) -> None:
+    """解析 A/AAAA 记录并拦截任意私网/回环/链路本地/保留地址（P2-B04）。"""
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        if fail_on_dns_error:
+            raise
+        return
+    addresses = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            addresses.append(ipaddress.ip_address(raw_ip))
+        except ValueError:
+            continue
+    if not addresses:
+        if fail_on_dns_error:
+            raise UnsafeTarget("收件地址未能解析到有效 IP")
+        return
+    for addr in addresses:
+        if _is_fake_ip(addr):
+            continue  # fake-ip 占位地址，真实解析与连接由本地代理完成
+        if _is_private_ip(addr):
+            if allow_loopback and addr.is_loopback:
+                continue
+            raise UnsafeTarget("目标地址解析到内网、回环或保留 IP，已拒绝")
+
+
+def _origin_key(url: str) -> Tuple[str, str, int]:
+    parts = urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    default_port = 443 if scheme == "https" else (80 if scheme == "http" else 0)
+    return (scheme, host, int(parts.port or default_port))
+
+
+def validate_url(
+    url: Any,
+    *,
+    allow_loopback: bool = False,
+    require_public: bool = True,
+    resolve_dns: bool = False,
+) -> str:
     """校验收件地址：只允许 https；http 仅限显式放行的本机回环。
 
-    ``require_public=True`` 用于重定向落点：除 scheme 外，还必须不是内网/回环。
+    默认 ``require_public=True``：首跳与重定向均拦截内网/回环/保留地址
+    （除非显式 ``allow_loopback=True`` 且目标确为回环地址）。
     """
     text = str(url or "").strip()
     if not text:
@@ -305,12 +374,18 @@ def validate_url(url: Any, *, allow_loopback: bool = False, require_public: bool
     if parts.username or parts.password:
         raise UnsafeTarget("收件地址不能包含用户名或密码")
     private = _is_private_host(host)
+    loopback = _is_loopback_host(host)
     if scheme == "https":
-        if require_public and private and not allow_loopback:
-            raise UnsafeTarget("重定向目标指向内网或回环地址，已拒绝")
+        if require_public and private:
+            if not (allow_loopback and loopback):
+                raise UnsafeTarget("目标指向内网、回环或保留地址，已拒绝")
+        if resolve_dns:
+            _check_resolved_ips(host, allow_loopback=allow_loopback, fail_on_dns_error=False)
         return text
     if scheme == "http":
-        if host in _LOOPBACK_HOSTS and allow_loopback:
+        if loopback and allow_loopback:
+            if resolve_dns:
+                _check_resolved_ips(host, allow_loopback=True, fail_on_dns_error=False)
             return text
         raise UnsafeTarget("只允许 https 收件地址；http 仅限显式允许的本机回环")
     raise UnsafeTarget(f"不支持的协议：{scheme or '空'}")
@@ -1050,7 +1125,16 @@ def _write_vault_file(db: sqlite3.Connection, recipient_id: str, values: Dict[st
     name = f"{recipient_id}.json"
     path = folder / name
     temporary = path.with_name(f"{name}.{os.getpid()}.tmp")
-    temporary.write_text(_dumps({"schema_version": 1, "values": values}), encoding="utf-8", newline="\n")
+    payload = _dumps({"schema_version": 1, "values": values}).encode("utf-8")
+    if os.name != "nt":
+        fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+    else:
+        temporary.write_bytes(payload)
+        _harden(temporary)
     os.replace(temporary, path)
     ok, warning = _harden(path)
     if not ok:
@@ -1340,9 +1424,11 @@ def _build_request(url: str, body: bytes, envelope: Dict[str, Any], secret: str)
     request.add_header("X-ChapterWhale-Event-Id", str(envelope.get("event_id", "")))
     request.add_header("X-ChapterWhale-Idempotency", str(envelope.get("idempotency", "")))
     if secret:
-        signature = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+        timestamp = str(int(time_module.time()))
+        signed_payload = f"{timestamp}.".encode("ascii") + body
+        signature = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+        request.add_header("X-ChapterWhale-Timestamp", timestamp)
         request.add_header("X-ChapterWhale-Signature", f"sha256={signature}")
-        request.add_header("X-ChapterWhale-Timestamp", str(int(time_module.time())))
     return request
 
 
@@ -1384,13 +1470,22 @@ def _send(
     runner = opener or _default_opener()
     loopback_allowed = bool(allow_loopback or recipient.get("allow_loopback"))
     clock = _now(now)
-    validate_url(url, allow_loopback=loopback_allowed)
+    validate_url(url, allow_loopback=loopback_allowed, require_public=True)
+    initial_origin = _origin_key(url)
     current = url
     if sleeper is not None:
         sleeper(0)  # 只为兼容调度器注入；退避一律靠 next_attempt_at，从不在进程里睡眠
     for hop in range(MAX_REDIRECTS + 1):
-        if hop:
-            validate_url(current, allow_loopback=loopback_allowed, require_public=True)
+        validate_url(current, allow_loopback=loopback_allowed, require_public=True)
+        current_host = (urlsplit(current).hostname or "").lower()
+        try:
+            _check_resolved_ips(
+                current_host,
+                allow_loopback=loopback_allowed,
+                fail_on_dns_error=(opener is None),
+            )
+        except socket.gaierror:
+            return {"status": None, "kind": "refused", "error": "解析不到收件地址的主机", "retry_after": None}
         request = _build_request(current, body, envelope, secret)
         try:
             response = runner(request, timeout=REQUEST_TIMEOUT)
@@ -1438,7 +1533,11 @@ def _send(
                     "error": f"重定向超过 {MAX_REDIRECTS} 跳，已停止",
                     "retry_after": None,
                 }
-            current = urljoin(current, location)
+            next_url = urljoin(current, location)
+            validate_url(next_url, allow_loopback=loopback_allowed, require_public=True)
+            if _origin_key(next_url) != initial_origin:
+                raise UnsafeTarget("禁止跨源自动重定向携带通知载荷与签名")
+            current = next_url
             continue
         snippet = redact_error(_read_body(response))
         _close(response)

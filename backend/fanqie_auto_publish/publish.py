@@ -7,6 +7,7 @@ import argparse
 import os
 import re
 import sys
+import tempfile
 import time
 import uuid
 import traceback
@@ -70,6 +71,24 @@ def check_submission_deadline():
         raise PublicationBlocked('word_goal_date_expired_before_submit')
 
 
+def _secure_debug_dir() -> Path:
+    """P3-C15: 调试截图与弹窗快照统一写入受控临时目录而非相对 CWD。"""
+    suffix = str(os.getuid()) if hasattr(os, "getuid") else "user"
+    folder = Path(tempfile.gettempdir()) / f"fanqie-auto-publish-debug-{suffix}"
+    folder.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(folder, 0o700)
+        except OSError:
+            pass
+    return folder
+
+
+def _css_attr_escape(value: str) -> str:
+    """P3-C15: 转义 CSS 属性选择器字符串值，防止双引号或反斜杠破坏选择器。"""
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\a ").replace("\r", "")
+
+
 def capture_failure_diagnostics(adapter):
     """Best-effort screenshot of the failing page; never masks the real error."""
     try:
@@ -77,11 +96,15 @@ def capture_failure_diagnostics(adapter):
         if page is None or page.is_closed():
             page=getattr(adapter,'page',None)
         if page is None:return None
-        folder=Path(__file__).resolve().parent/'.publication'/'debug'
-        folder.mkdir(parents=True,exist_ok=True)
+        folder=_secure_debug_dir()
         stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
         image=folder/f'failure-{stamp}.png'
         page.screenshot(path=str(image))
+        if os.name != "nt":
+            try:
+                os.chmod(image, 0o600)
+            except OSError:
+                pass
         return {'screenshot':str(image),'url':getattr(page,'url','')}
     except Exception:
         return None
@@ -303,8 +326,7 @@ class FanqieDOM:
         typo_advisory = (allow_settings and self.allow_typo_advisory and len(visible) == 1 and
                          '检测到你还有错别字未修改，是否确定提交？' in visible[0].inner_text())
         if visible and not (settings_panel or typo_advisory):
-            path=Path('.publication')/'debug'
-            path.mkdir(parents=True,exist_ok=True)
+            path=_secure_debug_dir()
             atomic_json(path/'last-dialog.json',{'url':page.url,'dialogs':[d.inner_text()[:2500] for d in visible]})
             page.screenshot(path=str(path/'last-dialog.png'),full_page=True)
             raise PublicationBlocked("unexpected_dialog")
@@ -442,7 +464,7 @@ class FanqieDOM:
         tab=unique_visible(tabs,'active_chapter_tab_missing')
         panel_id=tab.get_attribute('aria-controls')
         if panel_id:
-            panel=self.page.locator('[id="'+panel_id+'"]')
+            panel=self.page.locator('[id="'+_css_attr_escape(panel_id)+'"]')
             return unique_visible(panel,'active_chapter_panel_missing')
         return self.page
 
@@ -515,7 +537,7 @@ class FanqieDOM:
         for _ in range(existing["page"] - 1):
             if not self.advance_page():raise PublicationBlocked('pagination_missing')
         if existing.get('row_link'):
-            rows=self.page.locator('tr').filter(has=self.page.locator('a[href="'+existing['row_link']+'"]'))
+            rows=self.page.locator('tr').filter(has=self.page.locator('a[href="'+_css_attr_escape(existing['row_link'])+'"]'))
         else:rows=self.rows(chapter["chapter_id"])
         return unique_visible(rows, "chapter_row_missing")
 
@@ -608,7 +630,7 @@ class FanqieDOM:
             self.dismiss_onboarding(self.editor,allow_cloud=False)
             dialogs=self.editor.locator(ACTIVE_DIALOGS).filter(visible=True)
             if dialogs.count()>1:
-                path=Path('.publication')/'debug';path.mkdir(parents=True,exist_ok=True)
+                path=_secure_debug_dir()
                 atomic_json(path/'last-dialog.json',{'url':self.editor.url,'dialogs':dialogs.evaluate_all("els=>els.map(e=>({tag:e.tagName,cls:e.className,role:e.getAttribute('role'),text:e.innerText.slice(0,2500)}))")})
                 self.editor.screenshot(path=str(path/'last-dialog.png'),full_page=True)
                 raise PublicationBlocked('unexpected_dialog')
@@ -706,6 +728,15 @@ class FanqieDOM:
         observed=self.editor if self.editor is not None and not self.editor.is_closed() else self.page
         observed.on("request", on_request)
         observed.on("response", on_response)
+
+        def cleanup():
+            for event_name, handler in (("request", on_request), ("response", on_response)):
+                try:
+                    observed.remove_listener(event_name, handler)
+                except Exception:
+                    pass
+
+        seen["_cleanup"] = cleanup
         return seen
 
     def _click_publish_button_synthetically(self):
@@ -726,54 +757,59 @@ class FanqieDOM:
         self.stage_detail = "submit.click"
         self.guard(self.editor, allow_settings=True)
         seen = self._watch_publish_api()
-        self.platform_message = None
-        # The click can return while the submission request is still in flight.
-        # Do not navigate away (and abort that request) or inspect a half-removed
-        # modal. A closed panel is only a transition signal, never proof of
-        # publication; list status and the complete body are checked below.
-        synthetic_sent = False
         try:
-            self.publish_button.click(timeout=CLICK_TIMEOUT_MS)
-        except Exception:
-            if not seen['request']:
-                synthetic_sent = True
+            self.platform_message = None
+            # The click can return while the submission request is still in flight.
+            # Do not navigate away (and abort that request) or inspect a half-removed
+            # modal. A closed panel is only a transition signal, never proof of
+            # publication; list status and the complete body are checked below.
+            synthetic_sent = False
+            try:
+                self.publish_button.click(timeout=CLICK_TIMEOUT_MS)
+            except Exception:
+                if not seen['request']:
+                    synthetic_sent = True
+                    try:
+                        self._click_publish_button_synthetically()
+                    except Exception:
+                        pass
+            started = time.monotonic()
+            deadline = started + SUBMIT_TRANSITION_TIMEOUT_MS / 1000
+            while time.monotonic() < deadline:
+                if seen["rejection"]:
+                    self.platform_message = seen["rejection"]
+                    raise PublicationBlocked("platform_rejected_submission")
                 try:
-                    self._click_publish_button_synthetically()
+                    if not self.publish_button.is_visible():
+                        return
                 except Exception:
-                    pass
-        started = time.monotonic()
-        deadline = started + SUBMIT_TRANSITION_TIMEOUT_MS / 1000
-        while time.monotonic() < deadline:
+                    return
+                # 少数环境里编辑器外层会吞掉 Playwright 的鼠标事件；6 秒内没有
+                # 任何发布请求时补一次合成事件。只补一次，绝不重复提交。
+                if not synthetic_sent and not seen["request"] and time.monotonic() - started > 6:
+                    synthetic_sent = True
+                    try:
+                        self._click_publish_button_synthetically()
+                    except Exception:
+                        pass
+                (self.editor or self.page).wait_for_timeout(200)
             if seen["rejection"]:
                 self.platform_message = seen["rejection"]
                 raise PublicationBlocked("platform_rejected_submission")
+            # 公告浮层可能在点击之后才弹出并盖住面板；先清理一次已识别公告，
+            # 再给剩余时间。仍不消失则按“结果不明”处理，绝不重复点击提交。
             try:
-                if not self.publish_button.is_visible():
-                    return
-            except Exception:
-                return
-            # 少数环境里编辑器外层会吞掉 Playwright 的鼠标事件；6 秒内没有
-            # 任何发布请求时补一次合成事件。只补一次，绝不重复提交。
-            if not synthetic_sent and not seen["request"] and time.monotonic() - started > 6:
-                synthetic_sent = True
-                try:
-                    self._click_publish_button_synthetically()
-                except Exception:
-                    pass
-            (self.editor or self.page).wait_for_timeout(200)
-        if seen["rejection"]:
-            self.platform_message = seen["rejection"]
-            raise PublicationBlocked("platform_rejected_submission")
-        # 公告浮层可能在点击之后才弹出并盖住面板；先清理一次已识别公告，
-        # 再给剩余时间。仍不消失则按“结果不明”处理，绝不重复点击提交。
-        try:
-            self.dismiss_onboarding(self.editor or self.page)
-            self.publish_button.wait_for(state="hidden", timeout=5000)
-        except Exception as exc:
-            if seen["rejection"]:
-                self.platform_message = seen["rejection"]
-                raise PublicationBlocked("platform_rejected_submission") from exc
-            raise PublicationBlocked("submission_transition_timeout") from exc
+                self.dismiss_onboarding(self.editor or self.page)
+                self.publish_button.wait_for(state="hidden", timeout=5000)
+            except Exception as exc:
+                if seen["rejection"]:
+                    self.platform_message = seen["rejection"]
+                    raise PublicationBlocked("platform_rejected_submission") from exc
+                raise PublicationBlocked("submission_transition_timeout") from exc
+        finally:
+            cleanup = seen.get("_cleanup")
+            if callable(cleanup):
+                cleanup()
 
     def verify_published(self, chapter, deadline_seconds=3600, reconcile=False):
         # The platform explicitly advertises review taking up to one hour.

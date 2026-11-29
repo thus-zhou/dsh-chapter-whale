@@ -15,7 +15,7 @@ import os
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -52,7 +52,7 @@ class SqliteNestingError(LockError):
     pass
 
 
-def _held() -> List[Tuple[int, str]]:
+def _held() -> List[Tuple[int, str, str]]:
     stack = getattr(_STATE, "stack", None)
     if stack is None:
         stack = _STATE.stack = []
@@ -124,9 +124,15 @@ def hold(project, level: str, key: str = "", *, timeout: float = 5.0):
     if _sqlite_depth() > 0:
         raise SqliteNestingError("os_lock_inside_sqlite_tx")
     stack = _held()
-    if stack and LEVELS[level] < stack[-1][0]:
-        raise LockOrderError("lock_order_violation",
-                             detail={"held": stack[-1][0], "requested": LEVELS[level]})
+    if stack:
+        held_num, _held_level, held_key = stack[-1]
+        if LEVELS[level] < held_num:
+            raise LockOrderError("lock_order_violation",
+                                 detail={"held": held_num, "requested": LEVELS[level]})
+        if LEVELS[level] == held_num and key != held_key and key < held_key:
+            raise LockOrderError("lock_order_violation",
+                                 detail={"held": held_num, "held_key": held_key,
+                                         "requested": LEVELS[level], "requested_key": key})
     path = _lock_path(project, level, key)
     deadline = time.monotonic() + max(0.0, float(timeout))
     while True:
@@ -144,7 +150,7 @@ def hold(project, level: str, key: str = "", *, timeout: float = 5.0):
             # 权限/磁盘错误是「锁不可用」，不是 500；调用方按 503 重试。
             raise LockError("lock_unavailable", status=503,
                             detail={"level": level, "reason": type(exc).__name__}) from None
-    stack.append((LEVELS[level], level))
+    stack.append((LEVELS[level], level, key))
     try:
         yield path
     finally:
@@ -154,14 +160,19 @@ def hold(project, level: str, key: str = "", *, timeout: float = 5.0):
 
 @contextmanager
 def ordered(project, requests: Iterable[Tuple[str, str]], *, timeout: float = 5.0):
-    """Acquire several locks in ascending order; release in reverse."""
+    """Acquire several locks in ascending (level, key) order; release in reverse."""
     rows = []
+    seen = set()
     for level, key in requests:
         if level not in LEVELS:
             raise LockError("unknown_lock_level")
-        rows.append((LEVELS[level], level, key))
-    rows.sort(key=lambda row: row[0])
-    with _ExitStack() as stack:
+        pair = (LEVELS[level], level, str(key))
+        if pair in seen:
+            continue
+        seen.add(pair)
+        rows.append(pair)
+    rows.sort(key=lambda row: (row[0], row[2]))
+    with ExitStack() as stack:
         for _, level, key in rows:
             stack.enter_context(hold(project, level, key, timeout=timeout))
         yield
@@ -186,6 +197,8 @@ class _ExitStack:
                 context.__exit__(exc_type, exc, tb)
             except Exception as caught:  # noqa: BLE001 - release everything
                 error = error or caught
+        if error is not None and exc_type is None:
+            raise error
         return False
 
 
@@ -200,7 +213,7 @@ def sqlite_scope():
 
 
 def held_levels() -> List[int]:
-    return [level for level, _ in _held()]
+    return [item[0] for item in _held()]
 
 
 def lock_path(project, level: str, key: str = "") -> Path:

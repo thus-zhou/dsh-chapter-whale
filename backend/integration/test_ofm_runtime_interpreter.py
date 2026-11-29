@@ -168,8 +168,10 @@ class CodecRuntimeTests(unittest.TestCase):
     def test_non_windows_keeps_the_unsupported_boundary(self):
         if WINDOWS:
             self.skipTest('仅在非 Windows 上验证不支持边界')
-        with self.assertRaises(ValueError):
-            ofm_runtime.ensure_started()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(ofm_runtime, 'DATA', Path(tmp)):
+                with self.assertRaises(ValueError):
+                    ofm_runtime.ensure_started()
 
 
 class CredentialRoundTripTests(unittest.TestCase):

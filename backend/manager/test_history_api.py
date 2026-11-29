@@ -1,4 +1,4 @@
-﻿"""版本历史与恢复接口：隔离目录，不发模型调用。"""
+"""版本历史与恢复接口：隔离目录，不发模型调用。"""
 import json
 import tempfile
 import unittest

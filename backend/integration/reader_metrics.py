@@ -353,8 +353,18 @@ def _store_digest(data: Dict[str, Any]) -> str:
     return hashlib.sha256(("\n".join(payload) + f"\n#{len(rows)}").encode("utf-8")).hexdigest()
 
 
+_TOKEN_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
 def _plan_path(project: Path, token: str) -> Path:
-    return preview_dir(project) / f"{token}.json"
+    text = str(token or "")
+    if not _TOKEN_RE.fullmatch(text):
+        raise ValueError("预览已过期或 token 无效：请重新预览")
+    folder = preview_dir(project).resolve()
+    candidate = (folder / f"{text}.json").resolve()
+    if candidate.parent != folder:
+        raise ValueError("预览路径越界：请重新预览")
+    return candidate
 
 
 def load_plan(project: Path, token: str, *, now: Optional[dt.datetime] = None) -> Dict[str, Any]:

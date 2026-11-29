@@ -36,7 +36,7 @@ const fixture = makeFixture();
 const config = resolveConfig({ rootDir: fixture, port: 1 });
 const handle = createHandler(config, TOKEN);
 
-function call({ method = 'GET', url = '/', headers = {}, socket = undefined } = {}) {
+function call({ method = 'GET', url = '/', headers = {}, socket = { remoteAddress: '127.0.0.1' } } = {}) {
   // The bridge parses the *mounted* target (`/novel-helper/...`): the host does
   // not strip the prefix before handing the request over.
   if (!url.startsWith(__internals.ROUTE)) url = `${__internals.ROUTE}${url}`;
@@ -368,7 +368,7 @@ test('首装不需要 rootDir：使用独立工作区和内置解释器', async 
       },
     };
     createHandler(unconfigured, TOKEN)(
-      { method: 'GET', url: '/novel-helper/_service', headers: { host: '127.0.0.1:62100', 'x-novel-helper-token': TOKEN }, on() {}, once() {}, destroy() {} },
+      { method: 'GET', url: '/novel-helper/_service', headers: { host: '127.0.0.1:62100', 'x-novel-helper-token': TOKEN }, socket: { remoteAddress: '127.0.0.1' }, on() {}, once() {}, destroy() {} },
       response,
     );
   });

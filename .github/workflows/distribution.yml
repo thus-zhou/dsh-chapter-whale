@@ -25,9 +25,9 @@ jobs:
           $fullAsset = [IO.Path]::GetFileName(([uri]$runtimeDownload.url).AbsolutePath)
           $lightAsset = "dsh-chapter-whale-$version.tgz"
           New-Item -ItemType Directory artifacts/full, artifacts/light | Out-Null
-          gh release download "v$runtimeVersion" --repo thus-zhou/dsh-chapter-whale --pattern $fullAsset --dir artifacts/full
+          gh release download "v$runtimeVersion" --repo "$env:GITHUB_REPOSITORY" --pattern $fullAsset --dir artifacts/full
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gh release download "v$version" --repo thus-zhou/dsh-chapter-whale --pattern $lightAsset --dir artifacts/light
+          gh release download "v$version" --repo "$env:GITHUB_REPOSITORY" --pattern $lightAsset --dir artifacts/light
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "CHAPTER_WHALE_FULL_ASSET=$fullAsset" >> $env:GITHUB_ENV
           "CHAPTER_WHALE_LIGHT_ASSET=$lightAsset" >> $env:GITHUB_ENV
@@ -64,7 +64,7 @@ jobs:
           version=$(node -e "console.log(JSON.parse(require('fs').readFileSync('package.json','utf8')).version)")
           lightAsset="dsh-chapter-whale-$version.tgz"
           mkdir -p artifacts/light
-          gh release download "v$version" --repo thus-zhou/dsh-chapter-whale --pattern "$lightAsset" --dir artifacts/light
+          gh release download "v$version" --repo "$GITHUB_REPOSITORY" --pattern "$lightAsset" --dir artifacts/light
           echo "CHAPTER_WHALE_LIGHT_ASSET=$lightAsset" >> "$GITHUB_ENV"
       - name: Start the macOS plugin package in a new workspace
         run: node scripts/verify-package.mjs "artifacts/light/$CHAPTER_WHALE_LIGHT_ASSET" - artifacts/macos-result.json

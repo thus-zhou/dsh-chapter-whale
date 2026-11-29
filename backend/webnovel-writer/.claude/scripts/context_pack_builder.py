@@ -80,10 +80,27 @@ class ContextPackBuilder:
             return self._conn
         if not self.index_db.exists():
             return None
-        conn = sqlite3.connect(str(self.index_db))
+        conn = sqlite3.connect(str(self.index_db), timeout=20.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=20000")
         self._conn = conn
         return conn
+
+    def close(self) -> None:
+        """显式关闭缓存的 SQLite 连接，避免句柄泄漏与 Windows 文件锁死。"""
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            finally:
+                self._conn = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
 
     def build(self, chapter_num: int) -> Dict[str, Any]:
         """构建完整上下文包"""
@@ -486,9 +503,9 @@ def main():
 
     args = parser.parse_args()
 
-    # 构建上下文包
-    builder = ContextPackBuilder(project_root=args.project_root)
-    context_pack = builder.build(args.chapter)
+    # 构建上下文包（确保退出时关闭 SQLite 连接）
+    with ContextPackBuilder(project_root=args.project_root) as builder:
+        context_pack = builder.build(args.chapter)
 
     # 输出
     if args.pretty:

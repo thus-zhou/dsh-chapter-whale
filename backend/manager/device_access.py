@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 NETWORKS = tuple(ipaddress.ip_network(value) for value in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))
+CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 COOKIE = "novel_device"
 SESSION_SECONDS = 30 * 24 * 3600
 
@@ -26,6 +27,13 @@ def private_address(value):
     try:
         address = ipaddress.ip_address(value)
         return any(address in network for network in NETWORKS)
+    except ValueError:
+        return False
+
+
+def is_cgnat(value):
+    try:
+        return ipaddress.ip_address(value) in CGNAT_NETWORK
     except ValueError:
         return False
 
@@ -65,7 +73,7 @@ class PairInput(BaseModel):
 
 
 class DeviceAccess:
-    def __init__(self, hosts=(), port=8765, pairing_required=False):
+    def __init__(self, hosts=(), port=8765, pairing_required=True):
         self.hosts = tuple(hosts)
         self.port = port
         self.pairing_required = pairing_required
@@ -123,8 +131,12 @@ class DeviceAccess:
         if not self.hosts or not private_address(peer):
             return JSONResponse({"detail": "仅开放给局域网与 Tailscale 设备"}, status_code=403)
         if not self.pairing_required:
-            # Explicit author policy: the private network is the trust boundary.
-            # TrustedHost and same-origin/custom-header write checks still apply.
+            # P3-C05: 免配对模式仅限 RFC1918 私有局域网，排除运营商级 CGNAT (100.64.0.0/10)。
+            if is_cgnat(peer):
+                return JSONResponse(
+                    {"detail": "免配对模式不支持 CGNAT (100.64.0.0/10) 网段直接访问，请启用设备配对"},
+                    status_code=403,
+                )
             return None
         public = {"/pair", "/api/health", "/api/access/pair", "/static/pair.js", "/static/style.css", "/static/editorial.css"}
         if request.url.path in public or self.authenticated(request):

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Behavioural check for the browser half.
  *
  * `client.js` is a UMD-ish bundle: it hands a factory to

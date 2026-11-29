@@ -1,10 +1,14 @@
- 
+
 """项目管理 API"""
 
 import json
+import logging
 import os
 import shutil
 import tempfile
+import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, List
@@ -21,9 +25,65 @@ from services.project_prompt_store import (
     sync_project_prompts_for_profile_change,
     push_project_prompt_to_global,
 )
-from dependencies import get_project_root
+from dependencies import get_project_root, _validate_project_root
 
 router = APIRouter()
+_logger = logging.getLogger(__name__)
+_STATE_LOCK = threading.RLock()
+
+try:
+    import filelock as _filelock
+except ImportError:
+    _filelock = None
+
+
+@contextmanager
+def _state_file_lock(root: Path, timeout: float = 10.0):
+    """与 StateManager / chapters.py 共享同一 state.json.lock 跨进程文件锁。"""
+    lock_path = root / ".webnovel" / "state.json.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _STATE_LOCK:
+        if _filelock is not None:
+            with _filelock.FileLock(str(lock_path), timeout=timeout):
+                yield
+            return
+        fp = open(lock_path, "a+", encoding="utf-8")
+        deadline = time.monotonic() + timeout
+        try:
+            if os.name == "nt":
+                import msvcrt
+                while True:
+                    try:
+                        fp.seek(0)
+                        msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("无法获取 state.json 文件锁") from None
+                        time.sleep(0.05)
+            else:
+                import fcntl
+                while True:
+                    try:
+                        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("无法获取 state.json 文件锁") from None
+                        time.sleep(0.05)
+            yield
+        finally:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fp.seek(0)
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            fp.close()
 
 
 def _write_text_atomic(path: Path, content: str) -> None:
@@ -123,28 +183,28 @@ async def get_status(root: Path = Depends(get_project_root)):
     webnovel_dir = root / ".webnovel"
     state_file = webnovel_dir / "state.json"
     chapters_dir = root / "正文"
-    
+
     # 检查并读取状态
     state = {}
     if state_file.exists():
         try:
             with open(state_file, "r", encoding="utf-8") as f:
                 state = json.load(f)
-        except:
-            pass
-            
+        except (json.JSONDecodeError, OSError, ValueError) as exc:
+            _logger.warning("读取项目状态文件失败 (%s): %s", state_file, exc)
+
     initialized = state.get("initialized", True) if state else False
-    
+
     status = ProjectStatus(
         initialized=initialized,
         project_root=str(root)
     )
-    
+
     # 只要 state 存在，就提取基础元数据（确保重置后标题不丢）
     if state:
         status.current_chapter = state.get("current_chapter", 0)
         status.protagonist = state.get("protagonist_state") or state.get("protagonist")
-        
+
         # Handle project_info (New Format)
         info = state.get("project_info", {})
         if info:
@@ -163,8 +223,8 @@ async def get_status(root: Path = Depends(get_project_root)):
             status.target_words = state.get("target_words")
             status.description = state.get("description") or state.get("synopsis")
             status.status = state.get("status", "连载中")
-    
-    
+
+
     # 统计章节数和字数
     if chapters_dir.exists():
         chapter_files = list(chapters_dir.glob("第*章*.md"))
@@ -177,7 +237,7 @@ async def get_status(root: Path = Depends(get_project_root)):
             except Exception:
                 pass
         status.total_words = total_words
-    
+
     return status
 
 
@@ -185,7 +245,7 @@ async def get_status(root: Path = Depends(get_project_root)):
 async def get_settings(root: Path = Depends(get_project_root)):
     """获取设定集内容（世界观、力量体系、主角卡）"""
     settings_dir = root / "设定集"
-    
+
     def read_setting(filename: str) -> str:
         filepath = settings_dir / filename
         if filepath.exists():
@@ -196,10 +256,11 @@ async def get_settings(root: Path = Depends(get_project_root)):
                 if lines and lines[0].startswith('#'):
                     return '\n'.join(lines[1:]).strip()
                 return content.strip()
-            except:
+            except (OSError, UnicodeDecodeError) as exc:
+                _logger.warning("读取设定文件失败 (%s): %s", filepath, exc)
                 return ""
         return ""
-    
+
     return {
         "worldview": read_setting("世界观.md"),
         "power_system": read_setting("力量体系.md"),
@@ -211,25 +272,25 @@ async def get_settings(root: Path = Depends(get_project_root)):
 async def get_config(root: Path = Depends(get_project_root)):
     """获取项目配置"""
     env_file = root / ".env"
-    
+
     config = {"genre": None, "embed_api_key": "", "rerank_api_key": ""}
-    
+
     # 读取 state.json 获取题材
     state_file = root / ".webnovel" / "state.json"
     if state_file.exists():
         try:
             with open(state_file, "r", encoding="utf-8") as f:
                 state = json.load(f)
-            
+
             # Handle nested project_info
             if "project_info" in state:
                 config["genre"] = state["project_info"].get("genre")
             else:
                 config["genre"] = state.get("genre")
-                
+
         except Exception:
             pass
-    
+
     # 读取 .env 获取 API 配置（隐藏实际值）
     if env_file.exists():
         try:
@@ -240,7 +301,7 @@ async def get_config(root: Path = Depends(get_project_root)):
                 config["rerank_api_key"] = "******"
         except Exception:
             pass
-    
+
     return config
 
 
@@ -256,16 +317,16 @@ def _env_value(value: str) -> str:
 async def update_config(config: ProjectConfig, root: Path = Depends(get_project_root)):
     """更新项目配置"""
     env_file = root / ".env"
-    
+
     # 更新 .env 文件
     env_content = ""
     if env_file.exists():
         env_content = env_file.read_text(encoding="utf-8")
-    
+
     lines = env_content.split("\n") if env_content else []
     new_lines = []
     keys_updated = set()
-    
+
     for line in lines:
         if line.startswith("EMBED_API_KEY=") and config.embed_api_key:
             new_lines.append(f"EMBED_API_KEY={_env_value(config.embed_api_key)}")
@@ -275,16 +336,16 @@ async def update_config(config: ProjectConfig, root: Path = Depends(get_project_
             keys_updated.add("RERANK_API_KEY")
         else:
             new_lines.append(line)
-    
+
     # 添加新的配置项
     if config.embed_api_key and "EMBED_API_KEY" not in keys_updated:
         new_lines.append(f"EMBED_API_KEY={_env_value(config.embed_api_key)}")
     if config.rerank_api_key and "RERANK_API_KEY" not in keys_updated:
         new_lines.append(f"RERANK_API_KEY={_env_value(config.rerank_api_key)}")
-    
+
     _write_text_atomic(env_file, "\n".join(new_lines))
-    
-    
+
+
     return {"success": True}
 
 
@@ -412,15 +473,24 @@ class ProjectInfoUpdate(BaseModel):
 async def update_info(info: ProjectInfoUpdate, root: Path = Depends(get_project_root)):
     """更新项目基本信息"""
     state_file = root / ".webnovel" / "state.json"
-    
+
     if not state_file.exists():
         raise HTTPException(status_code=404, detail="项目未初始化")
-        
+
     try:
-        import json
+        with _state_file_lock(root):
+            return _update_info_locked(info, root, state_file)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+def _update_info_locked(info: ProjectInfoUpdate, root: Path, state_file: Path):
+    if True:
         with open(state_file, "r", encoding="utf-8") as f:
             state = json.load(f)
-            
+
         # 兼容旧版和新版结构
         if "project_info" not in state:
             state["project_info"] = {
@@ -494,17 +564,13 @@ async def update_info(info: ProjectInfoUpdate, root: Path = Depends(get_project_
                 state["project_info"]["outline_invalidated_at"] = datetime.now().isoformat()
         else:
             ensure_project_prompts(root, normalized_genre, normalized_substyle)
-            
+
         _write_json_atomic(state_file, state)
-            
+
         return {
             "success": True,
             "preserved_custom_prompt_slots": preserved_custom_prompt_slots,
         }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/init")
@@ -512,11 +578,11 @@ async def init_project(request: InitRequest, root: Path = Depends(get_project_ro
     """初始化项目"""
     genre = canonical_genre_id(request.genre)
     substyle = canonical_substyle_id(genre, request.substyle)
-    
+
     # 计算项目内路径
     webnovel_dir = root / ".webnovel"
     state_file = webnovel_dir / "state.json"
-    
+
     # 创建目录结构
     dirs = [
         webnovel_dir,
@@ -525,50 +591,50 @@ async def init_project(request: InitRequest, root: Path = Depends(get_project_ro
         root / "设定集",
         root / "设定集" / "角色",
     ]
-    
+
     for d in dirs:
         d.mkdir(parents=True, exist_ok=True)
-    
-    # 创建初始 state.json
-    # 读取现有状态以保留标题/简介/目标字数/进度等已有信息（不能整文件覆盖）
-    current_state = {}
-    if state_file.exists():
-        try:
-            value = json.loads(state_file.read_text(encoding="utf-8"))
-            current_state = value if isinstance(value, dict) else {}
-        except Exception:
-            current_state = {}
 
-    previous_info = current_state.get("project_info")
-    if not isinstance(previous_info, dict):
-        previous_info = {}
-    title = (
-        current_state.get("title")
-        or previous_info.get("title")
-        or root.name
-    )
-    state = dict(current_state)
-    state["title"] = title
-    state["genre"] = genre
-    state["substyle"] = substyle
-    state["mode"] = request.mode
-    # 初始化只补齐字段，不重置已有进度/主角状态/设定同步缓存
-    state.setdefault("current_chapter", 0)
-    state.setdefault("protagonist_state", {})
-    state.setdefault("created_at", datetime.now().isoformat())
-    state["project_info"] = {
-        **previous_info,
-        "title": previous_info.get("title") or title,
-        "genre": genre,
-        "substyle": substyle,
-    }
-    if not isinstance(state.get("protagonist_state"), dict):
-        state["protagonist_state"] = {}
-    state["initialized"] = True
+    # 创建初始 state.json（统一持 state.json.lock 锁读改写）
+    with _state_file_lock(root):
+        current_state = {}
+        if state_file.exists():
+            try:
+                value = json.loads(state_file.read_text(encoding="utf-8"))
+                current_state = value if isinstance(value, dict) else {}
+            except (json.JSONDecodeError, OSError, ValueError):
+                current_state = {}
 
-    _write_json_atomic(state_file, state)
+        previous_info = current_state.get("project_info")
+        if not isinstance(previous_info, dict):
+            previous_info = {}
+        title = (
+            current_state.get("title")
+            or previous_info.get("title")
+            or root.name
+        )
+        state = dict(current_state)
+        state["title"] = title
+        state["genre"] = genre
+        state["substyle"] = substyle
+        state["mode"] = request.mode
+        # 初始化只补齐字段，不重置已有进度/主角状态/设定同步缓存
+        state.setdefault("current_chapter", 0)
+        state.setdefault("protagonist_state", {})
+        state.setdefault("created_at", datetime.now().isoformat())
+        state["project_info"] = {
+            **previous_info,
+            "title": previous_info.get("title") or title,
+            "genre": genre,
+            "substyle": substyle,
+        }
+        if not isinstance(state.get("protagonist_state"), dict):
+            state["protagonist_state"] = {}
+        state["initialized"] = True
+
+        _write_json_atomic(state_file, state)
     ensure_project_prompts(root, genre, substyle)
-    
+
     # 创建总纲模板
     outline_file = root / "大纲" / "总纲.md"
     if not outline_file.exists():
@@ -589,7 +655,7 @@ async def init_project(request: InitRequest, root: Path = Depends(get_project_ro
 ## 卷纲规划
 - 第一卷：待定
 """, encoding="utf-8")
-    
+
     return {"success": True, "message": f"项目已初始化，题材：{genre} / {substyle}"}
 
 
@@ -603,7 +669,7 @@ async def get_genres():
 async def reset_project(root: Path = Depends(get_project_root)):
     """重置项目数据 - 保留基本信息与配置，清空内容与进度"""
     state_file = root / ".webnovel" / "state.json"
-    
+
     # 1. 备份关键信息 (灵魂)
     metadata = {}
     if state_file.exists():
@@ -640,11 +706,11 @@ async def reset_project(root: Path = Depends(get_project_root)):
                 raise HTTPException(status_code=400,detail='内容目录路径不安全')
             os.replace(dir_path,reset_backup/dir_name)
         dir_path.mkdir(parents=True, exist_ok=True)
-    
+
     # 3. 重置状态文件 (清空进度，注入备份的灵魂)
     state_dir = root / ".webnovel"
     state_dir.mkdir(parents=True, exist_ok=True)
-    
+
     new_state = {
         **metadata,
         "current_chapter": 0,
@@ -652,18 +718,19 @@ async def reset_project(root: Path = Depends(get_project_root)):
         "initialized": False,  # 明确标记为未初始化，触发设置页
         "last_reset": datetime.now().isoformat()
     }
-    
+
     # 兜底：如果 metadata 里没有 genre/title，尝试从当前项目名恢复
     if not new_state.get("genre"): new_state["genre"] = "修仙"
     if not new_state.get("project_info"):
         new_state["project_info"] = {"title": root.name, "genre": new_state["genre"]}
 
-    _write_json_atomic(state_file, new_state)
+    with _state_file_lock(root):
+        _write_json_atomic(state_file, new_state)
 
     # 4. 创建初始总纲模板
     outline_file = root / "大纲" / "总纲.md"
     _write_text_atomic(outline_file, f"# 小说总纲\n\n## 基本信息\n- **题材**: {new_state['genre']}\n")
-    
+
     return {"success": True, "message": "项目已重置，标题与配置已保留；旧稿和索引可从备份恢复。", "backup":str(reset_backup)}
 
 
@@ -674,22 +741,22 @@ class ProjectSwitchRequest(BaseModel):
 @router.post("/switch")
 async def switch_project(request: ProjectSwitchRequest):
     """切换当前活动项目"""
-    path = Path(request.path).expanduser().resolve()
-    
+    path = _validate_project_root(Path(request.path))
+
     if not path.exists():
         raise HTTPException(status_code=404, detail=f"项目路径不存在: {path}")
-        
+
     projects_manager.set_current_project(path)
-    
+
     # 重新加载配置
     try:
         from data_modules.config import set_project_root
         set_project_root(path)
-    except:
-        pass
-        
+    except (ImportError, OSError, ValueError) as exc:
+        _logger.warning("切换项目后同步 data_modules 配置失败: %s", exc)
+
     return {
-        "success": True, 
+        "success": True,
         "current_project": str(path),
         "message": f"已切换到项目: {path.name}"
     }

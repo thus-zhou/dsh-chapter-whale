@@ -42,43 +42,44 @@ def transition(project, identity, revision, state, *, chapter=0, event="", quote
     if state not in STATES:
         raise ValueError("伏笔状态无效")
     project = Path(project).resolve()
-    doc = memory.read(project)
-    if doc["revision"] != revision:
-        raise ValueError("记忆已更新，请重新载入后再保存")
-    item = next((x for x in doc["items"] if x["id"] == identity and x["category"] == "foreshadow"), None)
-    if not item:
-        raise KeyError("伏笔不存在")
-    current = item.get("clue_state") or "planned"
-    if state in WITH_EVIDENCE:
-        if not (1 <= int(chapter) <= 100000):
-            raise ValueError("状态前进需要章节位置")
-        body, digest = _chapter_body(project, int(chapter))
-        if sha256 and digest != sha256:
-            raise ValueError("状态依据与当前正文不一致")
-        sha256 = digest
-        if not str(quote or "").strip() or quote.strip() not in body:
-            raise ValueError("状态依据必须引用该章原文")
-    elif state == "cancelled" and not str(note or "").strip() and not author:
-        raise ValueError("取消伏笔需要说明原因")
-    if state in ORDER and current in ORDER and ORDER[state] < ORDER[current] and not author:
-        raise ValueError("状态不能无依据回退；如确需回退请由作者确认")
-    row = {"state": state, "chapter": int(chapter or 0), "event": str(event or "")[:200],
-           "quote": str(quote or "")[:800], "sha256": str(sha256 or ""), "note": str(note or "")[:400],
-           "author": bool(author), "at": bridge.now_iso()}
-    item["clue_state"] = state
-    item["expected"] = str(expected or item.get("expected") or "")[:400]
-    item["note"] = str(note or item.get("note") or "")[:400]
-    if state in WITH_EVIDENCE:
-        item["actual"] = {"chapter": int(chapter), "sha256": str(sha256), "quote": str(quote)[:800],
-                          "state": state, "recorded_at": bridge.now_iso()}
-    item["transitions"] = [*(item.get("transitions") or []), row][-MAX_TRANSITIONS:]
-    item["updated_at"] = bridge.now_iso()
-    item["updated_revision"] = doc["revision"] + 1
-    memory._commit(project, doc, {"id": item["id"], "from": current, "to": state}, "foreshadow_transition")
-    return {"status": "saved", "state": state, "state_label": STATES[state],
-            "item": {"id": item["id"], "title": item["title"], "state": state,
-                     "transitions": transitions(item), "expected": item.get("expected", ""),
-                     "actual": item.get("actual") or {}}}
+    with writer.file_lock(memory._path(project, "memory.lock")):
+        doc = memory.read(project)
+        if doc["revision"] != revision:
+            raise ValueError("记忆已更新，请重新载入后再保存")
+        item = next((x for x in doc["items"] if x["id"] == identity and x["category"] == "foreshadow"), None)
+        if not item:
+            raise KeyError("伏笔不存在")
+        current = item.get("clue_state") or "planned"
+        if state in WITH_EVIDENCE:
+            if not (1 <= int(chapter) <= 100000):
+                raise ValueError("状态前进需要章节位置")
+            body, digest = _chapter_body(project, int(chapter))
+            if sha256 and digest != sha256:
+                raise ValueError("状态依据与当前正文不一致")
+            sha256 = digest
+            if not str(quote or "").strip() or quote.strip() not in body:
+                raise ValueError("状态依据必须引用该章原文")
+        elif state == "cancelled" and not str(note or "").strip() and not author:
+            raise ValueError("取消伏笔需要说明原因")
+        if state in ORDER and current in ORDER and ORDER[state] < ORDER[current] and not author:
+            raise ValueError("状态不能无依据回退；如确需回退请由作者确认")
+        row = {"state": state, "chapter": int(chapter or 0), "event": str(event or "")[:200],
+               "quote": str(quote or "")[:800], "sha256": str(sha256 or ""), "note": str(note or "")[:400],
+               "author": bool(author), "at": bridge.now_iso()}
+        item["clue_state"] = state
+        item["expected"] = str(expected or item.get("expected") or "")[:400]
+        item["note"] = str(note or item.get("note") or "")[:400]
+        if state in WITH_EVIDENCE:
+            item["actual"] = {"chapter": int(chapter), "sha256": str(sha256), "quote": str(quote)[:800],
+                              "state": state, "recorded_at": bridge.now_iso()}
+        item["transitions"] = [*(item.get("transitions") or []), row][-MAX_TRANSITIONS:]
+        item["updated_at"] = bridge.now_iso()
+        item["updated_revision"] = doc["revision"] + 1
+        memory._commit(project, doc, {"id": item["id"], "from": current, "to": state}, "foreshadow_transition")
+        return {"status": "saved", "state": state, "state_label": STATES[state],
+                "item": {"id": item["id"], "title": item["title"], "state": state,
+                         "transitions": transitions(item), "expected": item.get("expected", ""),
+                         "actual": item.get("actual") or {}}}
 
 
 def conflicts(project):
@@ -145,11 +146,30 @@ def build_index(project):
     """来源记录 → 派生记录/报告 的轻量索引；正文哈希只算一次。"""
     project = Path(project).resolve()
     doc = memory.read(project)
+    derived_by_chapter = {}
+    for item in doc["items"]:
+        source = item.get("source") or {}
+        if source.get("kind") == "chapter" and source.get("chapter") is not None:
+            derived_by_chapter.setdefault(source.get("chapter"), []).append(
+                {"kind": "memory", "id": item["id"], "title": item["title"]})
+    try:
+        from . import character_state
+        chars = character_state.read(project)
+        for row in chars.get("knowledge") or []:
+            if row.get("chapter") is not None:
+                derived_by_chapter.setdefault(row.get("chapter"), []).append(
+                    {"kind": "knowledge", "id": row["id"], "title": row.get("info", "")[:60]})
+        for row in chars.get("relations") or []:
+            if row.get("chapter") is not None:
+                derived_by_chapter.setdefault(row.get("chapter"), []).append(
+                    {"kind": "relation", "id": row["id"], "title": row.get("kind", "")})
+    except (ValueError, OSError):
+        pass
     chapters = {}
     for path, number in writer._chapter_files(project):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         chapters[str(number)] = {"sha256": digest, "bytes": path.stat().st_size,
-                                 "title": path.stem, "derived": _derived(project, number)}
+                                 "title": path.stem, "derived": list(derived_by_chapter.get(number) or [])}
     reports = []
     report_dir = project / ".webnovel" / "quality_reports"
     if report_dir.is_dir():

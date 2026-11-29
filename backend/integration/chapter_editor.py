@@ -152,10 +152,10 @@ def _read_receipts(project) -> Dict[str, Any]:
         return {}
     try:
         value = safety.read_json_strict(path)
-    except (OSError, ValueError) as exc:
-        raise ChapterError("receipts_corrupt") from exc
+    except (OSError, ValueError, safety.PublicationBlocked) as exc:
+        raise ChapterError("receipts_corrupt", status=409) from exc
     if not isinstance(value, dict):
-        raise ChapterError("receipts_corrupt")
+        raise ChapterError("receipts_corrupt", status=409)
     return value
 
 
@@ -204,15 +204,34 @@ def _git_bytes(path: Optional[Path]) -> Optional[bytes]:
     return Path(path).read_bytes()
 
 
-def _published_state(project, chapter: int) -> Dict[str, Any]:
-    """Read-only publication snapshot for one chapter (never mutates queue)."""
+def _published_state(project, chapter: int, *, fail_closed: bool = False) -> Dict[str, Any]:
+    """Read-only publication snapshot for one chapter (never mutates queue).
+
+    审计 P1-A01 / E-01F：破坏性操作（删除/拆分/合并）必须 ``fail_closed=True``，
+    回执损坏或为非对象 JSON 时直接抛 409 ``receipts_corrupt``，绝不降级成未发布。
+    """
+    corrupt = False
     try:
-        receipts = _read_receipts(project).get(str(int(chapter))) or {}
-    except ChapterError:
-        # 回执损坏不能把已成功的正文提交报成失败；按未发布处理并让诊断面板修复。
-        receipts = {}
-    if not isinstance(receipts, dict):
-        receipts = {}
+        all_receipts = _read_receipts(project)
+        raw_entry = all_receipts.get(str(int(chapter)))
+    except ChapterError as exc:
+        if fail_closed:
+            raise ChapterError("receipts_corrupt", status=409) from exc
+        corrupt = True
+        raw_entry = None
+    if raw_entry is not None and not isinstance(raw_entry, dict):
+        if fail_closed:
+            raise ChapterError("receipts_corrupt", status=409)
+        corrupt = True
+        receipts: Dict[str, Any] = {}
+    else:
+        receipts = raw_entry or {}
+    if corrupt:
+        return {
+            "status": "unknown_receipts_corrupt",
+            "published_sha256": None,
+            "local_diverged": False,
+        }
     published_sha = receipts.get("published_sha256") or (receipts.get("publish") or {}).get("sha256")
     status = "published" if published_sha else ("staged" if receipts.get("staged_at") else "unpublished")
     try:
@@ -354,7 +373,7 @@ def chapter_state(project, chapter: int, *, include_draft: bool = True) -> Dict[
             "cursor": (draft or {}).get("cursor", {}),
             "updated_at": (draft or {}).get("updated_at"),
             "stale": bool(draft and meta and draft.get("base_version_id")
-                          and meta.get("version_id") != draft.get("base_version_id")),
+                          and draft.get("base_version_id") not in {meta.get("version_id"), meta.get("sha256")}),
         }
     # v0.7.5 兼容顶层字段
     payload.update({"reviewed": payload["review_state"]["reviewed"],
@@ -1081,7 +1100,7 @@ def _delete_chapter_locked(project, chapter: int, *, expected_version_id: str,
         is_tail = chapter == max(mapping)
         if not is_tail and _count_words(text) > 0:
             raise ChapterError("only_tail_chapter_deletable", status=409)
-        published = _published_state(project, chapter)
+        published = _published_state(project, chapter, fail_closed=True)
         if published["status"] in {"published", "staged"}:
             raise ChapterError("chapter_published_readonly", status=409)
         meta = versions.current_version(project, chapter) or {}
@@ -1572,6 +1591,13 @@ def _restore_trash_impl(project, safe_entry: str, *, op_id: str = "",
     manifest_path = archive / "manifest.json"
     if not manifest_path.is_file():
         raise ChapterError("trash_entry_missing", status=404)
+    from . import lock_manager
+    with lock_manager.hold(project, "chapter_text", "trash"):
+        return _restore_trash_locked(project, archive, manifest_path, safe_entry, force=force, op_id=op_id)
+
+
+def _restore_trash_locked(project, archive: Path, manifest_path: Path, safe_entry: str, *,
+                          force: bool, op_id: Optional[str]) -> Dict[str, Any]:
     try:
         manifest = safety.read_json_strict(manifest_path)
     except Exception as exc:
@@ -1614,33 +1640,51 @@ def _restore_trash_impl(project, safe_entry: str, *, op_id: str = "",
                     renumbered, uid, data, title, result)
                 response["recovered"] = True
                 return response
-    mapping = versions.chapter_map(project)
-    chapter = int(manifest.get("chapter_id") or 0)
-    if chapter <= 0:
+    original_chapter = int(manifest.get("chapter_id") or 0)
+    if original_chapter <= 0:
         raise ChapterError("trash_entry_corrupt")
-    renumbered = False
-    if chapter in mapping:
-        chapter = max(mapping) + 1
-        renumbered = True
     data = _read_trash_payload(archive, manifest)
-    title = _validate_title_for_chapter(chapter, str(manifest.get("title") or ""))
-    uid = "" if renumbered else str(manifest.get("chapter_uid") or "")
-    if renumbered:
-        uid = wb.chapter_uid(project, chapter)
-    manifest["restore_started_at"] = _now()
-    manifest["restore_target_chapter"] = chapter
-    manifest["restore_op_id"] = op_id
-    manifest["restore_stage"] = "body_pending"
-    manifest["restored_chapter_uid"] = uid
-    try:
-        safety.atomic_json(manifest_path, manifest)
-    except (OSError, RuntimeError) as exc:
-        raise ChapterError("trash_manifest_write_failed") from exc
-    result = versions.commit_raw_bytes(project, chapter, data, title=title,
-                                       op_id=op_id or f"restore-trash-{uuid.uuid4().hex[:8]}",
-                                       source="trash-restored", allow_new=True,
-                                       note=f"从回收站还原 {safe_entry}",
-                                       action="trash_restore")
+    base_op = op_id or f"restore-trash-{uuid.uuid4().hex[:8]}"
+    result = None
+    chapter = original_chapter
+    renumbered = False
+    uid = ""
+    title = ""
+    for attempt in range(5):
+        mapping = versions.chapter_map(project)
+        chapter = original_chapter
+        renumbered = False
+        if chapter in mapping:
+            chapter = max(mapping) + 1
+            renumbered = True
+        title = _validate_title_for_chapter(chapter, str(manifest.get("title") or ""))
+        uid = "" if renumbered else str(manifest.get("chapter_uid") or "")
+        if renumbered:
+            uid = wb.chapter_uid(project, chapter)
+        manifest["restore_started_at"] = _now()
+        manifest["restore_target_chapter"] = chapter
+        manifest["restore_op_id"] = op_id
+        manifest["restore_stage"] = "body_pending"
+        manifest["restored_chapter_uid"] = uid
+        try:
+            safety.atomic_json(manifest_path, manifest)
+        except (OSError, RuntimeError) as exc:
+            raise ChapterError("trash_manifest_write_failed") from exc
+        commit_op = base_op if attempt == 0 else f"{base_op}-r{attempt}"
+        try:
+            result = versions.commit_raw_bytes(project, chapter, data, title=title,
+                                               op_id=commit_op,
+                                               source="trash-restored", allow_new=True,
+                                               expect_absent=True,
+                                               note=f"从回收站还原 {safe_entry}",
+                                               action="trash_restore")
+            break
+        except versions.VersionConflict as exc:
+            code = getattr(exc, "code", None) or str(exc)
+            if code == "chapter_exists" and attempt < 4:
+                continue
+            raise ChapterError(code, status=409) from exc
+    assert result is not None
     return _finish_trash_restore(project, archive, manifest_path, manifest, safe_entry,
                                  chapter, renumbered, uid, data, title, result)
 
@@ -1651,7 +1695,7 @@ def _require_tail_unpublished(project, chapter: int) -> Path:
         raise ChapterError("chapter_missing", status=404)
     if chapter != max(mapping):
         raise ChapterError("only_tail_chapter_supported", status=409)
-    if _published_state(project, chapter)["status"] in {"published", "staged"}:
+    if _published_state(project, chapter, fail_closed=True)["status"] in {"published", "staged"}:
         raise ChapterError("chapter_published_readonly", status=409)
     return mapping[chapter]
 
@@ -1919,7 +1963,7 @@ def _merge_tail_locked(project, previous: int, last: int, op_id: str) -> Dict[st
     if previous not in mapping or last not in mapping or max(mapping) != last:
         raise ChapterError("merge_needs_adjacent_chapters", status=409)
     for number in (last, previous):
-        if _published_state(project, number)["status"] in {"published", "staged"}:
+        if _published_state(project, number, fail_closed=True)["status"] in {"published", "staged"}:
             raise ChapterError("chapter_published_readonly", status=409)
     tail_raw = _normalize_lf(_decode(mapping[last].read_bytes()))
     first_text = _normalize_lf(_decode(mapping[previous].read_bytes())).rstrip()
@@ -2076,57 +2120,73 @@ def author_confirm(project, chapter: int, data: Dict[str, Any]) -> Dict[str, Any
     cached = _idempotent(project, "author_confirm", op_id, params) if op_id else None
     if cached is not None:
         return {**cached, "reused": True}
-    path = versions.chapter_path(project, chapter)
-    if path is None:
-        raise ChapterError("chapter_missing", status=404)
-    meta = versions.current_version(project, chapter)
-    disk_sha = versions.file_sha256(path)
-    if not meta or disk_sha != expected_sha or expected_version not in {meta.get("version_id"), meta.get("sha256")}:
-        raise ChapterError("concurrent_modification", status=409,
-                           detail={"current_version_id": (meta or {}).get("version_id"),
-                                   "current_content_sha256": disk_sha})
-    raw = path.read_bytes()
-    text = _decode(raw)
-    title = versions.parse_chapter_name(path.name)[1]
-    receipt = _read_receipts(project).get(str(chapter)) or {}
-    review = dict(receipt.get("review") or {})
-    review.update({
-        "success": True,
-        "review_decision": "author_confirmed",
-        "needs_revision": False,
-        "author_confirmed": True,
-        "confirmed_by": "author",
-        "confirmed_at": _now(),
-        "confirmed_version_id": meta["version_id"],
-        "confirmed_content_sha256": meta.get("content_sha256") or meta.get("sha256"),
-        "confirmed_title": title,
-        "confirmed_title_digest": meta.get("title_digest") or versions.title_digest(title),
-        "confirmed_version_fingerprint": meta.get("version_fingerprint"),
-        "body_sha256": safety.body_digest(text),
-        "note": str(data.get("note") or "")[:400],
-    })
-    saved = {
-        **receipt,
-        "chapter_uid": wb.chapter_uid(project, chapter),
-        "destination": str(path.resolve()),
-        "sha256": meta.get("content_sha256") or meta.get("sha256"),
-        "version_id": meta["version_id"],
-        "creative_contract_hash": safety.creative_contract_hash_for_chapter(project, chapter),
-        "reviewed_at": receipt.get("reviewed_at") or _now(),
-        "review": review,
-    }
-    _write_receipts(project, {str(chapter): saved})
-    memory = None
-    if data.get("commit_pending_memory"):
-        try:
-            from integration import memory_library
-            memory = memory_library.commit_candidates(project, chapter,
-                                                      body_sha256=safety.body_digest(text))
-        except Exception as exc:
-            memory = {"status": "skipped", "error": str(exc)[:200]}
-    result = {"status": "confirmed", "chapter_id": chapter, "chapter_uid": saved["chapter_uid"],
-              "version_id": meta["version_id"], "content_sha256": saved["sha256"],
-              "title": title, "review": review, "memory": memory}
+    with _locked(project, chapter, op_id=op_id, action="author_confirm"):
+        path = versions.chapter_path(project, chapter)
+        if path is None:
+            raise ChapterError("chapter_missing", status=404)
+        meta = versions.current_version(project, chapter)
+        disk_sha = versions.file_sha256(path)
+        if not meta or disk_sha != expected_sha or expected_version not in {meta.get("version_id"), meta.get("sha256")}:
+            raise ChapterError("concurrent_modification", status=409,
+                               detail={"current_version_id": (meta or {}).get("version_id"),
+                                       "current_content_sha256": disk_sha})
+        raw = path.read_bytes()
+        text = _decode(raw)
+        title = versions.parse_chapter_name(path.name)[1]
+        chapter_uid = wb.chapter_uid(project, chapter)
+        contract_hash = safety.creative_contract_hash_for_chapter(project, chapter)
+        body_sha = safety.body_digest(text)
+        stamp = _now()
+        review_updates = {
+            "success": True,
+            "review_decision": "author_confirmed",
+            "needs_revision": False,
+            "author_confirmed": True,
+            "confirmed_by": "author",
+            "confirmed_at": stamp,
+            "confirmed_version_id": meta["version_id"],
+            "confirmed_content_sha256": meta.get("content_sha256") or meta.get("sha256"),
+            "confirmed_title": title,
+            "confirmed_title_digest": meta.get("title_digest") or versions.title_digest(title),
+            "confirmed_version_fingerprint": meta.get("version_fingerprint"),
+            "body_sha256": body_sha,
+            "note": str(data.get("note") or "")[:400],
+        }
+        saved_holder: Dict[str, Any] = {}
+
+        def _mutate_confirm(latest: Dict[str, Any]) -> None:
+            current_entry = latest.get(str(chapter))
+            if not isinstance(current_entry, dict):
+                current_entry = {}
+            review = dict(current_entry.get("review") or {})
+            review.update(review_updates)
+            merged = {
+                **current_entry,
+                "chapter_uid": chapter_uid,
+                "destination": str(path.resolve()),
+                "sha256": meta.get("content_sha256") or meta.get("sha256"),
+                "version_id": meta["version_id"],
+                "creative_contract_hash": contract_hash,
+                "reviewed_at": current_entry.get("reviewed_at") or stamp,
+                "review": review,
+            }
+            latest[str(chapter)] = merged
+            saved_holder["saved"] = merged
+
+        _update_receipts(project, _mutate_confirm)
+        saved = saved_holder["saved"]
+        review = saved["review"]
+        memory = None
+        if data.get("commit_pending_memory"):
+            try:
+                from integration import memory_library
+                memory = memory_library.commit_candidates(project, chapter,
+                                                          body_sha256=body_sha)
+            except Exception as exc:
+                memory = {"status": "skipped", "error": str(exc)[:200]}
+        result = {"status": "confirmed", "chapter_id": chapter, "chapter_uid": saved["chapter_uid"],
+                  "version_id": meta["version_id"], "content_sha256": saved["sha256"],
+                  "title": title, "review": review, "memory": memory}
     if op_id:
         _finish(project, "author_confirm", op_id, result)
     return result
@@ -2134,22 +2194,33 @@ def author_confirm(project, chapter: int, data: Dict[str, Any]) -> Dict[str, Any
 
 def revoke_author_confirm(project, chapter: int, *, op_id: str = "") -> Dict[str, Any]:
     chapter = int(chapter)
-    receipts = _read_receipts(project)
-    entry = receipts.get(str(chapter))
-    if not isinstance(entry, dict):
-        return {"status": "revoked", "chapter_id": chapter, "changed": False}
-    review = dict(entry.get("review") or {})
-    changed = False
-    if review.get("review_decision") == "author_confirmed" or review.get("author_confirmed"):
-        review.update({"author_confirmed": False, "review_decision": "author_revoked",
-                       "needs_revision": False, "success": False})
-        for key in ("confirmed_version_id", "confirmed_content_sha256", "confirmed_title",
-                    "confirmed_title_digest", "confirmed_version_fingerprint", "confirmed_at"):
-            review.pop(key, None)
-        entry["review"] = review
-        _write_receipts(project, {str(chapter): entry})
-        changed = True
-    return {"status": "revoked", "chapter_id": chapter, "changed": changed}
+    clean_op = _validate_op_id(op_id) if op_id else None
+    if clean_op:
+        cached = _idempotent(project, "revoke_author_confirm", clean_op, {"chapter": chapter})
+        if cached is not None:
+            return {**cached, "reused": True}
+    changed_flag = [False]
+    with _locked(project, chapter, op_id=clean_op, action="revoke_author_confirm"):
+        def _mutate_revoke(latest: Dict[str, Any]) -> None:
+            entry = latest.get(str(chapter))
+            if not isinstance(entry, dict):
+                return
+            review = dict(entry.get("review") or {})
+            if review.get("review_decision") == "author_confirmed" or review.get("author_confirmed"):
+                review.update({"author_confirmed": False, "review_decision": "author_revoked",
+                               "needs_revision": False, "success": False})
+                for key in ("confirmed_version_id", "confirmed_content_sha256", "confirmed_title",
+                            "confirmed_title_digest", "confirmed_version_fingerprint", "confirmed_at"):
+                    review.pop(key, None)
+                entry = {**entry, "review": review}
+                latest[str(chapter)] = entry
+                changed_flag[0] = True
+
+        _update_receipts(project, _mutate_revoke)
+    result = {"status": "revoked", "chapter_id": chapter, "changed": changed_flag[0]}
+    if clean_op:
+        _finish(project, "revoke_author_confirm", clean_op, result)
+    return result
 
 
 def quick_check(project, chapter: int, *, content: Optional[str] = None) -> Dict[str, Any]:
@@ -2160,7 +2231,10 @@ def quick_check(project, chapter: int, *, content: Optional[str] = None) -> Dict
         except Exception as exc:
             raise ChapterError("invalid_content") from exc
     else:
-        text = _decode(versions.chapter_path(project, chapter).read_bytes())[:MAX_CONTENT_BYTES]
+        path = versions.chapter_path(project, chapter)
+        if path is None:
+            raise ChapterError("chapter_missing", status=404)
+        text = _decode(path.read_bytes())[:MAX_CONTENT_BYTES]
     issues: List[Dict[str, Any]] = []
     try:
         from integration import style_rules
@@ -2281,9 +2355,16 @@ def index_project(project) -> Dict[str, Any]:
     return {"status": "indexed", "documents": count}
 
 
-def search_project(project, query: str, *, limit: int = 20) -> Dict[str, Any]:
+def search_project(project, query: str, *, limit: int = 20, reindex: bool = False) -> Dict[str, Any]:
     if not str(query or "").strip():
         return {"query": query, "results": [], "count": 0}
-    index_project(project)
+    needs_index = bool(reindex)
+    if not needs_index:
+        try:
+            needs_index = wb.table_counts(project).get("search_docs", 0) == 0
+        except Exception:
+            needs_index = True
+    if needs_index:
+        index_project(project)
     results = wb.search(project, str(query), limit=limit)
     return {"query": query, "results": results, "count": len(results)}

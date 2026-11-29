@@ -794,9 +794,12 @@
     `;
   }
 
+  let precheckRequest = 0;
+
   async function loadStudioPrecheck() {
     const host = document.getElementById("cw-studio-precheck-card");
     if (!host) return;
+    const req = ++precheckRequest;
     const selected = () => document.getElementById("creative-project")?.value;
     const projId = selected();
     const proj = typeof projectById === "function" ? projectById(projId) : lastOverview.projects?.find((p) => p.id === projId);
@@ -812,7 +815,7 @@
     const pid = encodeURIComponent(proj.id);
     try {
       const data = await getJson(`/api/projects/${pid}/precheck?chapter=${ch}`);
-      if (selected() !== projId) return;
+      if (req !== precheckRequest || selected() !== projId) return;
       const issues = data.findings || data.issues || data.alerts || [];
       const terms = Array.isArray(data.ignore_terms) ? data.ignore_terms : [];
       host.innerHTML = `
@@ -914,6 +917,7 @@
         }
       });
     } catch {
+      if (req !== precheckRequest || selected() !== projId) return;
       host.innerHTML = `<div class="panel-header"><div><span class="eyebrow">STYLE & CONTINUITY PRECHECK</span><h2>0.7.0 风格预检与忽略词条</h2></div></div><div class="cw-pad"><p class="muted">生成第 1 章正文后将自动接入该书风格预检。</p></div>`;
     }
   }

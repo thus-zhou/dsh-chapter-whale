@@ -4,8 +4,12 @@ from __future__ import annotations
 import asyncio
 import functools
 import hashlib
+import hmac
+import ipaddress
 import json
+import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict
@@ -17,9 +21,107 @@ from integration import (agent_hub, agent_room, annotations, chapter_editor, cos
                          maintenance, model_gateway, workbench_db)
 
 
+
+MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
+
+
+def is_loopback_host(host: str) -> bool:
+    """判断来源地址是否为本机回环（或进程内 TestClient）。"""
+    if host == "testclient":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def verify_author_channel(headers: Any, client_host: str, *, expected_token: str | None = None) -> bool:
+    """校验作者通道：仅限本机回环；配置 CHAPTER_WHALE_AUTHOR_TOKEN 时强制比对高熵令牌。"""
+    if not is_loopback_host(client_host or ""):
+        return False
+    token = os.environ.get("CHAPTER_WHALE_AUTHOR_TOKEN", "") if expected_token is None else expected_token
+    getter = headers.get if hasattr(headers, "get") else (lambda k, d="": d)
+    if token:
+        actual = str(getter("x-novel-author-token") or getter("X-Novel-Author-Token") or "")
+        return bool(actual) and hmac.compare_digest(actual, str(token))
+    return str(getter("x-novel-author") or getter("X-Novel-Author") or "") == "1"
+
+
+def validate_artifact_file(project_root: Path, detail: dict, *, max_bytes: int = MAX_ARTIFACT_BYTES) -> bool:
+    """P3-C04: 校验审批卡绑定的产物路径位于项目目录内、非符号链接且不超过大小上限。"""
+    value = detail.get("artifact_path")
+    if not isinstance(value, str) or not value.strip():
+        return True
+    try:
+        root = Path(project_root).resolve()
+        candidate = Path(value)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        if candidate.is_symlink():
+            return False
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(root):
+            return False
+        if resolved.is_symlink() or not resolved.is_file():
+            return False
+        stat = resolved.stat()
+        if stat.st_size > max_bytes:
+            return False
+        expected = str(detail.get("artifact_sha256") or "")
+        if str(detail.get("fingerprint_algo") or "") == "sha256" and expected:
+            digest = hashlib.sha256()
+            total = 0
+            with resolved.open("rb") as handle:
+                while True:
+                    chunk = handle.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return False
+                    digest.update(chunk)
+            return digest.hexdigest() == expected
+    except OSError:
+        return False
+    return True
+
+
+class SSEConnectionLimiter:
+    """P3-C08: 限制全局与单 IP 并发 SSE 流数量，防止连接耗尽线程池与 SQLite I/O。"""
+
+    def __init__(self, *, max_total: int = 64, max_per_ip: int = 8) -> None:
+        self.max_total = max(1, int(max_total))
+        self.max_per_ip = max(1, int(max_per_ip))
+        self._lock = threading.Lock()
+        self._total = 0
+        self._per_ip: Dict[str, int] = {}
+
+    def acquire(self, peer: str) -> bool:
+        key = str(peer or "unknown")
+        with self._lock:
+            current_ip = self._per_ip.get(key, 0)
+            if self._total >= self.max_total or current_ip >= self.max_per_ip:
+                return False
+            self._total += 1
+            self._per_ip[key] = current_ip + 1
+            return True
+
+    def release(self, peer: str) -> None:
+        key = str(peer or "unknown")
+        with self._lock:
+            if self._total > 0:
+                self._total -= 1
+            current_ip = self._per_ip.get(key, 0)
+            if current_ip <= 1:
+                self._per_ip.pop(key, None)
+            else:
+                self._per_ip[key] = current_ip - 1
+
+
 def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir: Path) -> None:
     room_db = Path(data_dir) / "agent_room.sqlite3"
     agent_room.initialize(room_db)
+    sse_limiter = SSEConnectionLimiter()
 
     def _book(identity: str) -> Path:
         return Path(project(identity)["path"])
@@ -41,34 +143,38 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
             result["degraded_reason"] = reason or "db_unavailable"
         return result
 
-    def guard(fn):
-        @functools.wraps(fn)
-        def wrapper(*args, **kwargs):
-            try:
-                identity = kwargs.get("identity")
-                if identity:
-                    # 审计 C3-03：v0.8.5 批次读/写同样会遇到缺表缺列；旧库
-                    # 不能只有访问过 v0.9 才被修复。create=False 不建库。
-                    maintenance.ensure_schema(_book(identity))
-                return fn(*args, **kwargs)
-            except (annotations.AnnotationError, agent_room.RoomError, agent_hub.HubError,
-                    chapter_editor.ChapterError) as exc:
-                return JSONResponse(status_code=exc.status,
-                                    content={"code": exc.code, "message": exc.code,
-                                             **(getattr(exc, "detail", {}) or {})})
-            except sqlite3.OperationalError as exc:
-                # 审计 C3-04：只读挂载上的写请求返回 503，而不是 500 并回显路径。
-                return JSONResponse(status_code=503,
-                                    content={"code": "db_unavailable",
-                                             "message": "数据库当前不可写，请检查项目权限"})
-            except (TypeError, ValueError, KeyError, OverflowError,
-                    sqlite3.ProgrammingError) as exc:
-                # Malformed scalar where a list/object was expected is a
-                # request error, never an unhandled 500 (B-15/B3-16).
-                return JSONResponse(status_code=400,
-                                    content={"code": "invalid_request",
-                                             "message": f"请求字段不合法：{type(exc).__name__}"})
-        return wrapper
+    def _make_guard(*, readonly: bool = False):
+        def decorator(fn):
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                try:
+                    identity = kwargs.get("identity")
+                    if identity and not readonly:
+                        # 审计 C3-03/P3-C06：仅写路径触发 ensure_schema，GET 只读路径不写盘。
+                        maintenance.ensure_schema(_book(identity))
+                    return fn(*args, **kwargs)
+                except (annotations.AnnotationError, agent_room.RoomError, agent_hub.HubError,
+                        chapter_editor.ChapterError) as exc:
+                    return JSONResponse(status_code=exc.status,
+                                        content={"code": exc.code, "message": exc.code,
+                                                 **(getattr(exc, "detail", {}) or {})})
+                except (sqlite3.OperationalError, sqlite3.DatabaseError):
+                    # 审计 C3-04：只读/损坏库返回 503，而不是 500 并回显路径。
+                    return JSONResponse(status_code=503,
+                                        content={"code": "db_unavailable",
+                                                 "message": "数据库当前不可用，请检查项目权限或诊断页"})
+                except (TypeError, ValueError, KeyError, OverflowError,
+                        sqlite3.ProgrammingError) as exc:
+                    # Malformed scalar where a list/object was expected is a
+                    # request error, never an unhandled 500 (B-15/B3-16).
+                    return JSONResponse(status_code=400,
+                                        content={"code": "invalid_request",
+                                                 "message": f"请求字段不合法：{type(exc).__name__}"})
+            return wrapper
+        return decorator
+
+    guard = _make_guard(readonly=False)
+    guard_read = _make_guard(readonly=True)
 
     def _seq(value, field: str) -> list:
         if value is None:
@@ -87,13 +193,17 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
     SENDER_ROLES = {"author", "system", "chief", "planner", "writer", "editor",
                     "reviewer", "publisher", "agent", "worker"}
 
+    def _peer_host(request: Any) -> str:
+        """Return the socket peer host; tolerates request doubles without ``client``."""
+        client = getattr(request, "client", None)
+        return str(getattr(client, "host", "") or "")
+
     def _author_channel(request: Request | None) -> bool:
-        # The event body is not identity.  Author-only operations (speaking as
-        # the author, claiming an approval capability, resolving cost gaps)
-        # require the dedicated author-channel header, which the desktop shell
-        # sends; an agent process cannot become the author by JSON alone
-        # (B3-17/B4-02).
-        return request is not None and request.headers.get("x-novel-author") == "1"
+        # P3-C01 / B4-02: 仅允许本机回环作者通道；配置 CHAPTER_WHALE_AUTHOR_TOKEN 时
+        # 强制使用 hmac.compare_digest 校验高熵令牌，未配置时兼容 X-Novel-Author: 1（仅本机）。
+        if request is None:
+            return False
+        return verify_author_channel(request.headers, _peer_host(request))
 
     def _sender_role(body: dict, request: Request | None = None) -> str:
         # A body field is not identity.  Default to system so an agent that
@@ -146,32 +256,12 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
                                            "message": "budget_cap_cny 必须是非负数字"}) from None
 
     def _artifact_still_valid(identity: str, item: dict) -> bool:
-        """Revalidate an artifact handle bound in ``detail`` at resolve time.
-
-        Cards that do not declare an artifact path keep their existing
-        contract; cards that do can no longer be approved after the file was
-        deleted or replaced (B3-01).
-        """
-        detail = item.get("detail") or {}
-        value = detail.get("artifact_path")
-        if not isinstance(value, str) or not value.strip():
-            return True
-        candidate = Path(value)
-        if not candidate.is_absolute():
-            candidate = Path(project(identity)["path"]) / candidate
-        try:
-            if not candidate.is_file():
-                return False
-            expected = str(detail.get("artifact_sha256") or "")
-            if str(detail.get("fingerprint_algo") or "") == "sha256" and expected:
-                return hashlib.sha256(candidate.read_bytes()).hexdigest() == expected
-        except OSError:
-            return False
-        return True
+        """P3-C04: 校验产物仍存在且位于项目目录边界内、非符号链接、未超体积上限。"""
+        return validate_artifact_file(Path(project(identity)["path"]), item.get("detail") or {})
 
     # ------------------------------------------------------------ annotations
     @app.get("/api/projects/{identity}/chapters/{chapter}/annotations")
-    @guard
+    @guard_read
     def list_annotations(identity: str, chapter: int, against: str = "draft"):
         book = _book(identity)
         if not workbench_db.db_path(book).is_file():
@@ -222,7 +312,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
         return updated
 
     @app.get("/api/projects/{identity}/chapters/{chapter}/annotations/previews")
-    @guard
+    @guard_read
     def annotation_previews(identity: str, chapter: int):
         book = _book(identity)
         if not workbench_db.db_path(book).is_file():
@@ -253,17 +343,17 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
 
     # ------------------------------------------------------------- agent room
     @app.get("/api/projects/{identity}/chief")
-    @guard
+    @guard_read
     def chief_snapshot(identity: str, topic_id: str | None = None):
         return agent_room.snapshot(room_db, project_id=identity, topic_id=topic_id)
 
     @app.get("/api/projects/{identity}/room/state")
-    @guard
+    @guard_read
     def room_state(identity: str, topic_id: str | None = None):
         return agent_room.snapshot(room_db, project_id=identity, topic_id=topic_id)
 
     @app.get("/api/chief/room/state")
-    @guard
+    @guard_read
     def chief_room_state(session_id: str = "author", project_id: str | None = None,
                          topic_id: str | None = None):
         # Without a project this returns only unbound (pre-book) session rows;
@@ -295,7 +385,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
         return max(0, min(parsed, 2**63 - 1))
 
     async def _event_frames(request: Request, *, project_id=None, session_id=None,
-                            after: int = 0, fresh: bool = False):
+                            after: int = 0, fresh: bool = False, peer: str = "unknown"):
         page_size = 200
         last_ping = time.monotonic()
 
@@ -373,9 +463,16 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
         finally:
             if token is not None:
                 agent_room.broadcaster.unsubscribe(token)
+            sse_limiter.release(peer)
 
     def _stream_response(request: Request, *, project_id=None, session_id=None,
                          last_event_id: str = "", after_seq=None):
+        peer = _peer_host(request) or "unknown"
+        if not sse_limiter.acquire(peer):
+            return JSONResponse(
+                status_code=429,
+                content={"code": "too_many_streams",
+                         "message": "实时事件流连接数已达上限，请关闭多余标签页后重试"})
         header = request.headers.get("last-event-id") or last_event_id
         if str(header or "").strip():
             # An explicit Last-Event-ID/media cursor, including "0", is a
@@ -392,7 +489,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
             fresh = True
         return StreamingResponse(
             _event_frames(request, project_id=project_id, session_id=session_id,
-                          after=after, fresh=fresh),
+                          after=after, fresh=fresh, peer=peer),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
@@ -400,6 +497,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
     async def room_stream(identity: str, request: Request, last_event_id: str = "",
                           after_seq: int | None = None):
         """SSE four-channel stream with paged replay, gap-free subscribe and backpressure."""
+        project(identity)
         return _stream_response(request, project_id=identity,
                                 last_event_id=last_event_id, after_seq=after_seq)
 
@@ -410,6 +508,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
         # Pre-book rooms have no project yet; a session-only stream must read
         # only unbound rows (B3-08/B3-22).
         if project_id:
+            project(project_id)
             return _stream_response(request, project_id=project_id,
                                     last_event_id=last_event_id, after_seq=after_seq)
         return _stream_response(request, session_id=session_id,
@@ -437,7 +536,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
         return event
 
     @app.get("/api/projects/{identity}/chief/messages")
-    @guard
+    @guard_read
     def chief_context(identity: str, topic_id: str = "default"):
         return {"events": agent_room.chat_context(room_db, project_id=identity, topic_id=topic_id)}
 
@@ -515,14 +614,14 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
         return agent_hub.resume_directive(room_db, directive_id=directive)
 
     @app.get("/api/projects/{identity}/approvals")
-    @guard
+    @guard_read
     def approvals(identity: str, status: str = "pending"):
         return {"approvals": agent_room.pending_approvals(room_db, project_id=identity,
                                                           status=status)}
 
     @app.post("/api/projects/{identity}/approvals/{approval}/resolve")
     @guard
-    def resolve_approval(identity: str, approval: str, data: dict | None = None):
+    def resolve_approval(identity: str, approval: str, request: Request, data: dict | None = None):
         body = data or {}
         current = agent_room.get_approval(room_db, approval)
         if str(current.get("project_id") or "") != str(identity):
@@ -531,6 +630,26 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
         # surface refuses agent claims, then ignores the field entirely.
         if "resolved_by" in body and str(body.get("resolved_by") or "") != "author":
             raise agent_room.RoomError("agents_cannot_approve", status=403)
+        # P3-C01 / B4-02: 审批决策入口补齐作者通道校验。
+        # 配置 CHAPTER_WHALE_AUTHOR_TOKEN 时强制令牌校验；远程非回环请求一律拒绝；
+        # 未配置令牌的本机请求须携带作者通道头或持有卡片一次性 capability（兼容既有测试）。
+        peer = _peer_host(request)
+        has_author_token = bool(os.environ.get("CHAPTER_WHALE_AUTHOR_TOKEN", ""))
+        supplied_capability = str(body.get("capability") or "").strip()
+        if has_author_token:
+            if not _author_channel(request):
+                raise agent_room.RoomError(
+                    "author_channel_required", status=403,
+                    detail={"message": "审批提交只能经作者通道执行"})
+        elif not is_loopback_host(peer):
+            raise agent_room.RoomError(
+                "author_channel_required", status=403,
+                detail={"message": "审批提交仅允许本机作者通道执行"})
+        elif (not _author_channel(request) and not supplied_capability
+              and not current.get("capability_ready")):
+            raise agent_room.RoomError(
+                "author_channel_required", status=403,
+                detail={"message": "审批提交只能经作者通道执行"})
         if "approved" not in body or type(body.get("approved")) is not bool:
             # bool("false") is True: a type slip must never become an
             # irreversible approval (B3-19).

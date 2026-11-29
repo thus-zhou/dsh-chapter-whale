@@ -9,11 +9,11 @@ Windows 轻量插件复用 [v0.7.0 固定 Python 与浏览器运行时](https://
 - **Node / 面板与宿主桥契约（`npm test`）**：共 125 项，`109 pass / 0 fail / 16 skipped`（Linux；Windows/macOS 条件用例跳过）。
 - **后端集成层（`python -B -X utf8 -m unittest discover -s backend/integration -t backend`）**：共 `828` 项，全部通过（`0 fail / 0 error / 8 skipped`）。
 - **后端管理层（`python -B -X utf8 -m unittest discover -s backend/manager -t backend`）**：共 `187` 项，全部通过（`0 fail / 0 error`）。
-- **干净源码门禁（`node scripts/check-release.mjs --local`）**：1168 个文件通过，跳过 2253 个缺席 runtime 项，buildId `9f1cc34920fe1c62b5579e0b3e3e5d9708df20ed728b49a21290cc38e4625e2a`。
-- **完整包门禁（HEAD 源码 + 真实 v0.7.0 runtime）**：3421 个文件全部通过，`downloadRuntime()` 用真实归档字节复现成功。
+- **干净源码门禁（`node scripts/check-release.mjs --local`）**：1189 个文件通过，跳过 2253 个缺席 runtime 项，buildId `c083e97a720615efa8f0b9ce135de7b9e9675f45ca6509ff5e73ba3eaa4a50b2`。
+- **完整包门禁（HEAD 源码 + 真实 v0.7.0 runtime）**：3442 个文件全部通过，`downloadRuntime()` 用真实归档字节复现成功。
 
-> `--local` 的 1168 与完整包的 3421 不是同一个口径；前者不校验缺席的 runtime 项，不能单独证明运行时归档对齐。
-> `buildId` 覆盖 `backend/` 与 `runtime/` 受管文件（3421 项），不包含 `client.js`、`index.js`、`managed-runtime.mjs` 等根入口；这些文件由客户端/宿主契约测试覆盖。
+> `--local` 的 1189 与完整包的 3442 不是同一个口径；前者不校验缺席的 runtime 项，不能单独证明运行时归档对齐。
+> `buildId` 覆盖 `backend/` 与 `runtime/` 受管文件（3442 项），不包含 `client.js`、`index.js`、`managed-runtime.mjs` 等根入口；这些文件由客户端/宿主契约测试覆盖。
 
 ## 公开发布与 CI 验证状态
 

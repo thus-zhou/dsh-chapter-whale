@@ -34,50 +34,69 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
         item = project(identity)
         return Path(item["path"])
 
-    def guard(fn):
-        @functools.wraps(fn)
-        def wrapper(*args, **kwargs):
-            try:
-                identity = kwargs.get("identity")
-                if identity:
-                    # 审计 C3-03：v0.8 旧库缺表/缺列时，guard 以前直接放行，
-                    # 直到路由内 SQL 才 500。所有 v0.8 入口先按 SCHEMA 全量自愈；
-                    # create=False 绝不创建数据库（C3-04）。
-                    maintenance.ensure_schema(_book(identity))
-                return fn(*args, **kwargs)
-            except (chapter_editor.ChapterError, outline_editor.OutlineError) as exc:
-                payload = {"code": exc.code, "message": exc.code, **exc.detail}
-                return JSONResponse(status_code=exc.status, content=payload)
-            except versions.VersionConflict as exc:
-                return JSONResponse(status_code=409,
-                                    content={"code": str(exc) or "version_conflict",
-                                             "message": "版本冲突，请刷新后重试"})
-            except versions.VersionNotFound as exc:
-                return JSONResponse(status_code=404,
-                                    content={"code": str(exc) or "version_not_found",
-                                             "message": "版本或章节不存在"})
-            except transaction_journal.BarrierTimeout:
-                return JSONResponse(status_code=409,
-                                    content={"code": "backup_barrier_timeout",
-                                             "message": "仍有事务未完成，已降级为只读备份提示"})
-            except transaction_journal.FileInUse:
-                return JSONResponse(status_code=409,
-                                    content={"code": "file_in_use_retry",
-                                             "message": "文件正被其他程序占用，请稍后重试"})
-            except transaction_journal.UnsafePath as exc:
-                return JSONResponse(status_code=400,
-                                    content={"code": "unsafe_path", "message": str(exc)})
-            except FileExistsError as exc:
-                return JSONResponse(status_code=409,
-                                    content={"code": "destination_not_empty",
-                                             "message": str(exc)})
-            except (TypeError, ValueError) as exc:
-                # 审计 C3-22（相邻）：JSON object 传给 int()/路径参数时给 400，
-                # 不再落到未捕获异常处理器的 500。
-                return JSONResponse(status_code=400,
-                                    content={"code": "invalid_request",
-                                             "message": str(exc)[:200]})
-        return wrapper
+    def _make_guard(*, readonly: bool = False):
+        def decorator(fn):
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                try:
+                    identity = kwargs.get("identity")
+                    if identity and not readonly:
+                        # 审计 C3-03/P3-C06：仅写路径触发 ensure_schema，GET 只读路径不写盘。
+                        maintenance.ensure_schema(_book(identity))
+                    return fn(*args, **kwargs)
+                except (chapter_editor.ChapterError, outline_editor.OutlineError) as exc:
+                    payload = {"code": exc.code, "message": exc.code, **exc.detail}
+                    return JSONResponse(status_code=exc.status, content=payload)
+                except versions.VersionNotFound as exc:
+                    return JSONResponse(status_code=404,
+                                        content={"code": "version_not_found",
+                                                 "message": "版本或章节不存在"})
+                except versions.VersionConflict as exc:
+                    return JSONResponse(status_code=409,
+                                        content={"code": "version_conflict",
+                                                 "message": "版本冲突，请刷新后重试"})
+                except workbench_db.DraftConflict as exc:
+                    return JSONResponse(status_code=409,
+                                        content={"code": "draft_conflict",
+                                                 "message": "草稿冲突，请刷新后重试"})
+                except versions.VersionCorrupt as exc:
+                    return JSONResponse(status_code=503,
+                                        content={"code": "version_corrupt",
+                                                 "message": "版本元数据损坏，请检查诊断页"})
+                except versions.VersionError as exc:
+                    return JSONResponse(status_code=400,
+                                        content={"code": "version_error",
+                                                 "message": str(exc)[:200] or "版本请求无效"})
+                except (sqlite3.OperationalError, sqlite3.DatabaseError):
+                    return JSONResponse(status_code=503,
+                                        content={"code": "db_unavailable",
+                                                 "message": "数据库当前不可用，请检查项目权限或诊断页"})
+                except transaction_journal.BarrierTimeout:
+                    return JSONResponse(status_code=409,
+                                        content={"code": "backup_barrier_timeout",
+                                                 "message": "仍有事务未完成，已降级为只读备份提示"})
+                except transaction_journal.FileInUse:
+                    return JSONResponse(status_code=409,
+                                        content={"code": "file_in_use_retry",
+                                                 "message": "文件正被其他程序占用，请稍后重试"})
+                except transaction_journal.UnsafePath as exc:
+                    return JSONResponse(status_code=400,
+                                        content={"code": "unsafe_path", "message": str(exc)})
+                except FileExistsError as exc:
+                    return JSONResponse(status_code=409,
+                                        content={"code": "destination_not_empty",
+                                                 "message": str(exc)})
+                except (TypeError, ValueError) as exc:
+                    # 审计 C3-22（相邻）：JSON object 传给 int()/路径参数时给 400，
+                    # 不再落到未捕获异常处理器的 500。
+                    return JSONResponse(status_code=400,
+                                        content={"code": "invalid_request",
+                                                 "message": str(exc)[:200]})
+            return wrapper
+        return decorator
+
+    guard = _make_guard(readonly=False)
+    guard_read = _make_guard(readonly=True)
 
     # ------------------------------------------------------------- chapters
     @app.post("/api/projects/{identity}/chapters")
@@ -161,7 +180,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
             op_id=str(body.get("op_id") or ""))
 
     @app.get("/api/projects/{identity}/trash")
-    @guard
+    @guard_read
     def trash_list(identity: str):
         return chapter_editor.list_trash(_book(identity))
 
@@ -172,7 +191,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
                                             op_id=str((data or {}).get("op_id") or ""))
 
     @app.get("/api/projects/{identity}/chapters/{chapter}/previews")
-    @guard
+    @guard_read
     def chapter_previews(identity: str, chapter: int):
         project = _book(identity)
         rows = revision_plan.list_previews(project, chapter)
@@ -220,12 +239,12 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
 
     # -------------------------------------------------------------- outline
     @app.get("/api/projects/{identity}/outline/files")
-    @guard
+    @guard_read
     def outline_files(identity: str):
         return outline_editor.files(_book(identity))
 
     @app.get("/api/projects/{identity}/outline/files/{filename}")
-    @guard
+    @guard_read
     def outline_read(identity: str, filename: str):
         return outline_editor.read_file(_book(identity), filename)
 
@@ -254,12 +273,12 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
                                          expected_meta_revision=body.get("expected_meta_revision"))
 
     @app.get("/api/projects/{identity}/lore/files")
-    @guard
+    @guard_read
     def lore_files(identity: str):
         return outline_editor.lore_files(_book(identity))
 
     @app.get("/api/projects/{identity}/lore/files/{filename}")
-    @guard
+    @guard_read
     def lore_read(identity: str, filename: str):
         return outline_editor.read_lore(_book(identity), filename)
 
@@ -272,7 +291,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
                                          revision=body.get("revision"))
 
     @app.get("/api/projects/{identity}/search")
-    @guard
+    @guard_read
     def search(identity: str, q: str = "", limit: int = 20):
         return chapter_editor.search_project(_book(identity), q, limit=max(1, min(int(limit), 100)))
 

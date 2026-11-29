@@ -192,6 +192,39 @@ def atomic_json(path: Path, data: Any) -> None:
     finally:
         temporary.unlink(missing_ok=True)
 
+def _update_receipt_locked(project_root: Path, chapter: int, mutate) -> Dict[str, Any]:
+    """在 ``receipts.lock`` 内读最新回执表 → 合并单章字段 → 通过 ``atomic_json`` 原子写回。
+
+    与 :func:`publication_state._update` 共享同一把 ``receipts.lock``，确保绝不覆盖
+    ``published_sha256``/``publish``/``staged_at`` 或其他章节的并发写入（P2-B02）。
+    """
+    path = publication_state.receipts_path(project_root)
+    last_reason = "receipts_busy"
+    for attempt in range(publication_state._RECEIPT_LOCK_RETRIES):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with publication_state.safety.file_lock(path.parent / publication_state.LOCK_NAME):
+                latest = publication_state.load_receipts(project_root)
+                key = str(int(chapter))
+                entry = latest.get(key)
+                if entry is None:
+                    entry = {}
+                elif not isinstance(entry, dict):
+                    return {"recorded": False, "reason": "receipt_not_object"}
+                mutate(entry)
+                latest[key] = entry
+                atomic_json(path, latest)
+                return {"recorded": True}
+        except publication_state.safety.PublicationBlocked as exc:
+            if str(exc) != "resource_busy":
+                return {"recorded": False, "reason": "receipts_corrupt"}
+            last_reason = "receipts_busy"
+            if attempt + 1 < publication_state._RECEIPT_LOCK_RETRIES:
+                time.sleep(0.05 * (attempt + 1))
+        except ValueError:
+            return {"recorded": False, "reason": "receipts_corrupt"}
+    return {"recorded": False, "reason": last_reason}
+
 
 def review_passed(review: Any) -> bool:
     """兼容包装器：质量判断唯一入口是 quality_gate，这里只做旧签名的转发。"""
@@ -348,8 +381,9 @@ def approve_chapter_review(project_path: Path, chapter_id: int, note: str = "",
             "reviewed_at": existing.get("reviewed_at") or now_iso(),
             "human_approved_at": review["human_approved_at"],
         }
-        receipts[str(chapter_id)] = receipt
-        atomic_json(receipts_path, receipts)
+        update_res = _update_receipt_locked(root, chapter_id, lambda entry: entry.update(receipt))
+        if not update_res.get("recorded"):
+            raise RuntimeError(f"回执写回失败：{update_res.get('reason')}")
         # 交接时只保存了 pending 候选；人工批准后才写入共享记忆与人物档案。
         receipt["candidates"] = _commit_review_candidates(
             root, chapter_id, text, review, _writer_locked=True, force_commit=True)
@@ -363,7 +397,11 @@ def approve_chapter_review(project_path: Path, chapter_id: int, note: str = "",
             "rag_indexed": False,
             "continuity_written": False,
         }
-        atomic_json(receipts_path, receipts)
+        post_fields = {"candidates": receipt["candidates"], "post_save": receipt["post_save"]}
+        update_res = _update_receipt_locked(root, chapter_id, lambda entry: entry.update(post_fields))
+        if not update_res.get("recorded"):
+            raise RuntimeError(f"回执写回失败：{update_res.get('reason')}")
+        receipts[str(chapter_id)] = publication_state.chapter_receipt(root, chapter_id) or receipt
         _save_progress(root, chapter_id)
         return {"status": "approved", "chapter_id": chapter_id, "review_decision": "human_approved", "receipt": receipt}
 
@@ -1071,10 +1109,17 @@ async def _sync_committed_artifacts(
             "continuity_written": False,
         }
         receipt["post_save"] = post_save
+        project_root = receipts_path.parent.parent
         try:
-            atomic_json(receipts_path, receipts)
+            update_res = _update_receipt_locked(
+                project_root, chapter, lambda entry: entry.update({"post_save": post_save})
+            )
         except OSError:
+            update_res = {"recorded": False}
+        if not update_res.get("recorded"):
             post_save = {"status": "receipt_update_failed", "result": post_save}
+        else:
+            receipts[str(chapter)] = publication_state.chapter_receipt(project_root, chapter) or receipt
         return post_save
     previous=receipt.get('post_save',{})
     if not isinstance(previous,dict):previous={}
@@ -1136,11 +1181,17 @@ async def _sync_committed_artifacts(
             and post_save.get("continuity_written") is True):
         post_save["status"] = "synced"
     receipt["post_save"] = post_save
-    receipts[str(chapter)] = receipt
+    project_root = receipts_path.parent.parent
     try:
-        atomic_json(receipts_path, receipts)
+        update_res = _update_receipt_locked(
+            project_root, chapter, lambda entry: entry.update({"post_save": post_save})
+        )
     except OSError:
+        update_res = {"recorded": False}
+    if not update_res.get("recorded"):
         post_save = {"status": "receipt_update_failed", "result": post_save}
+    else:
+        receipts[str(chapter)] = publication_state.chapter_receipt(project_root, chapter) or receipt
     return post_save
 
 
@@ -1194,8 +1245,12 @@ async def _generate_chapter_locked(
                     memory_result = await memory_library.sync_chapter(project_root,selected_chapter,Path(receipt["destination"]).read_text(encoding="utf-8-sig"))
                 except Exception as exc:
                     memory_result = {'status':'failed',**_safe_error(exc)}
-                receipt["post_save"] = {**receipt.get("post_save",{}),"shared_memory":memory_result}
-                atomic_json(receipts_path,receipts)
+                merged_post = {**receipt.get("post_save",{}),"shared_memory":memory_result}
+                receipt["post_save"] = merged_post
+                _update_receipt_locked(
+                    project_root, selected_chapter,
+                    lambda entry: entry.update({"post_save": {**(entry.get("post_save") if isinstance(entry.get("post_save"), dict) else {}), "shared_memory": memory_result}})
+                )
             return {"project": str(project_root), "chapter_id": selected_chapter,
                     "destination": receipt["destination"], "status": "recovered",
                     "review_decision": receipt["review"].get("review_decision"), "review": receipt["review"],
@@ -1334,18 +1389,24 @@ async def _generate_chapter_locked(
         receipt["destination"] = str(destination.resolve())
         receipt["version_id"] = record.get("version_id")
         receipt["op_id"] = op_id
-        receipts[str(selected_chapter)] = receipt
-        atomic_json(receipts_path, receipts)
+        update_res = _update_receipt_locked(
+            project_root, selected_chapter, lambda entry: entry.update(receipt)
+        )
+        if not update_res.get("recorded"):
+            raise RuntimeError(f"回执写回失败：{update_res.get('reason')}")
+        receipts[str(selected_chapter)] = publication_state.chapter_receipt(project_root, selected_chapter) or receipt
     result["destination"] = str(destination)
     result["version_id"] = record.get("version_id")
     _save_progress(project_root, selected_chapter)
     candidates = _commit_review_candidates(project_root, selected_chapter, content, generated["review"], _writer_locked=True)
     receipt["candidates"] = candidates
-    receipts[str(selected_chapter)] = receipt
     try:
-        atomic_json(receipts_path, receipts)
+        _update_receipt_locked(
+            project_root, selected_chapter, lambda entry: entry.update({"candidates": candidates})
+        )
     except OSError:
         pass
+    receipts[str(selected_chapter)] = publication_state.chapter_receipt(project_root, selected_chapter) or receipt
     post_save = await _sync_committed_artifacts(
         generated["executor"], selected_chapter, content, receipt, receipts, receipts_path
     )

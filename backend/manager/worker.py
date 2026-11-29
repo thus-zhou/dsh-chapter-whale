@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from integration import bridge, scheduler, writer_runner, model_roles, studio, memory_library
-from integration import costs
+from integration import concurrent_engine, costs
 
 
 def sanitized_result(result):
@@ -84,11 +84,98 @@ async def test_ai(role=None):
     return {"status": "ok", "model": service.model, "message": "模型连接可用"}
 
 
+
+def execute_queued_task(project: Path, task: dict) -> dict:
+    """按 task_queue payload 路由至真实执行器，不破坏现有一次性 CLI 路径。"""
+    payload = task.get("payload") or {}
+    if not isinstance(payload, dict):
+        raise ValueError("队列任务 payload 必须是对象")
+    action = str(payload.get("action") or payload.get("command") or "").strip().lower()
+    chapter_raw = payload.get("chapter") if payload.get("chapter") is not None else task.get("chapter_id")
+    if action in {"noop", "echo"}:
+        return {"status": "ok", "action": action, "task_id": task.get("task_id")}
+    if action == "generate":
+        result = writer_runner.generate_chapter(
+            project, int(payload.get("word_count") or 3500), int(payload.get("max_revisions") or 1))
+        result.pop("review", None)
+        return result
+    if action == "review":
+        if chapter_raw is None:
+            raise ValueError("review 任务缺少 chapter 参数")
+        return writer_runner.review_existing_chapter(project, int(chapter_raw))
+    if action == "polish":
+        if chapter_raw is None:
+            raise ValueError("polish 任务缺少 chapter 参数")
+        return studio.polish_existing(project, int(chapter_raw), preview=bool(payload.get("preview", False)))
+    if action == "plan":
+        return studio.plan(project, int(payload.get("count") or 1))
+    if action == "batch":
+        return studio.batch(
+            project, int(payload.get("count") or 1), int(payload.get("word_count") or 3500),
+            int(payload.get("max_revisions") or 1), payload.get("batch_id"), int(payload.get("scenes") or 0))
+    if action == "memory-rebuild":
+        return memory_library.rebuild(project)
+    if action == "learn":
+        return studio.learn(
+            project, payload.get("sample_id"), int(payload.get("revision") or 0), bool(payload.get("full", False)))
+    raise ValueError(f"不支持的队列任务动作：{action or 'unknown'}")
+
+
+def process_one_task(project: Path, owner: str, *, max_slots: int = 4,
+                     pause_path: Path | None = None, max_attempts: int | None = None,
+                     executor=None) -> dict:
+    """认领、执行、提交并回写单条 concurrent_engine task_queue 任务。"""
+    attempts = max_attempts or concurrent_engine.MAX_ATTEMPTS
+    concurrent_engine.recover(project, max_attempts=attempts)
+    task = concurrent_engine.claim(
+        project, owner, max_slots=max(1, min(int(max_slots), 32)),
+        pause_path=pause_path, max_attempts=attempts)
+    if task is None:
+        return {"status": "idle", "claimed": False, "task_id": None}
+    task_id = str(task["task_id"])
+    runner = executor or execute_queued_task
+    try:
+        concurrent_engine.renew(project, task_id, owner)
+        outcome = runner(project, task)
+        concurrent_engine.begin_commit(project, task_id, owner)
+        concurrent_engine.complete(project, task_id, owner=owner)
+        return {"status": "completed", "claimed": True, "task_id": task_id, "result": outcome}
+    except Exception as exc:
+        err = str(exc) or type(exc).__name__
+        try:
+            concurrent_engine.fail(project, task_id, owner=owner, error=err, max_attempts=attempts)
+        except Exception:
+            pass
+        return {"status": "failed", "claimed": True, "task_id": task_id, "error": err}
+
+
+def run_task_worker(project: Path, *, owner: str | None = None, max_slots: int = 4,
+                    max_tasks: int = 1, pause_path: Path | None = None,
+                    max_attempts: int | None = None, executor=None) -> dict:
+    """批量消费 task_queue（最多 max_tasks 条），返回完整执行摘要。"""
+    worker_owner = owner or f"worker-{os.getpid()}"
+    limit = max(1, min(int(max_tasks), 100))
+    results = []
+    for _ in range(limit):
+        step = process_one_task(
+            project, worker_owner, max_slots=max_slots,
+            pause_path=pause_path, max_attempts=max_attempts, executor=executor)
+        if not step.get("claimed"):
+            break
+        results.append(step)
+    failed = any(item.get("status") == "failed" for item in results)
+    return {
+        "status": "failed" if failed and not any(item.get("status") == "completed" for item in results) else "ok",
+        "owner": worker_owner,
+        "processed": len(results),
+        "results": results,
+    }
+
 def main():
     os.environ.setdefault("NOVEL_HELPER_COST_DB",str(bridge.COMBINED_ROOT / "integration_data" / "costs.sqlite3"))
     os.environ.setdefault('NOVEL_HELPER_RETRIEVAL_HEALTH',str(bridge.COMBINED_ROOT/'integration_data'/'retrieval_health.json'))
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["generate", "review", "stage", "publish", "run", "login", "ai-test", "ai-roles-test", "learn", "plan", "batch", "polish", "memory-rebuild"])
+    parser.add_argument("command", choices=["generate", "review", "stage", "publish", "run", "login", "ai-test", "ai-roles-test", "learn", "plan", "batch", "polish", "memory-rebuild", "task-worker"])
     parser.add_argument("--project")
     parser.add_argument("--book")
     parser.add_argument("--account")
@@ -107,6 +194,9 @@ def main():
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--preview-revision")
     parser.add_argument("--scenes", type=int, default=0)
+    parser.add_argument("--owner")
+    parser.add_argument("--max-slots", type=int, default=4)
+    parser.add_argument("--max-tasks", type=int, default=1)
     args = parser.parse_args()
     try:
         if args.command == "login":
@@ -122,6 +212,16 @@ def main():
             result=asyncio.run(all_roles())
         elif args.command == "memory-rebuild":
             result=memory_library.rebuild(Path(args.project))
+        elif args.command == "task-worker":
+            if not args.project:
+                raise ValueError("task-worker 需要指定 --project")
+            result = run_task_worker(
+                Path(args.project),
+                owner=args.owner,
+                max_slots=args.max_slots,
+                max_tasks=args.max_tasks,
+                pause_path=bridge.COMBINED_ROOT / "integration_data" / "global_pause.json",
+            )
         elif args.command == "learn":
             result=studio.learn(Path(args.project),args.sample_id,args.revision,args.full)
         elif args.command == "plan":

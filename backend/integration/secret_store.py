@@ -36,8 +36,7 @@ class SecretCorrupt(RuntimeError):
 def _windows_codec() -> Tuple[Protect, Unprotect]:
     if os.name != "nt":
         raise SecretUnavailable("only Windows DPAPI is available")
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from integration.credential_codec import transform
+    from .credential_codec import transform
 
     return (lambda raw: transform(raw, True), lambda raw: transform(raw, False))
 
@@ -94,7 +93,19 @@ def _decrypt(root: Path, pair: Tuple[Protect, Unprotect]) -> Dict[str, str]:
 
 def _write_atomic(path: Path, payload: Dict[str, Any]) -> None:
     temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if os.name != "nt":
+        fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, raw)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(temporary, 0o600)
+        except OSError:
+            pass
+    else:
+        temporary.write_bytes(raw)
     os.replace(temporary, path)
 
 
@@ -106,10 +117,11 @@ def _persist(root: Path, pair: Tuple[Protect, Unprotect], values: Dict[str, str]
 
 
 def backup(root: Path, pair: Tuple[Protect, Unprotect]) -> Optional[Path]:
-    """受保护备份：只复制加密块，不复制明文。"""
+    """受保护备份：仅在当前存储可正常解密校验时复制加密块，避免损坏文件覆盖良备。"""
     source = store_path(root)
     if not source.is_file():
         return None
+    _decrypt(root, pair)
     target = Path(root) / BACKUP_NAME
     _write_atomic(target, json.loads(source.read_text(encoding="utf-8")))
     return target
@@ -176,13 +188,16 @@ def save(root: Path, config: Dict[str, Any], write_config: Callable[[Dict[str, A
         write_config(config)
         return {"mode": "plaintext-acl" if pair is None else "dpapi", "migrated": False,
                 "stored": len(secrets), "detail": status(root, pair)["detail"]}
+    corrupt_existing = False
     try:
         existing = _decrypt(root, pair) if store_path(root).is_file() else {}
     except SecretCorrupt:
         existing = {}
+        corrupt_existing = True
     merged = {**existing, **secrets}
     try:
-        backup(root, pair)
+        if not corrupt_existing:
+            backup(root, pair)
         _persist(root, pair, merged)
     except Exception:
         write_config(config)
@@ -193,8 +208,9 @@ def save(root: Path, config: Dict[str, Any], write_config: Callable[[Dict[str, A
 
 
 def restore_backup(root: Path, write_config: Callable[[Dict[str, Any]], None],
-                   codec_pair: Optional[Tuple[Protect, Unprotect]] = _UNSET) -> Dict[str, Any]:
-    """用受保护备份恢复存储；返回恢复后的密钥键名，不返回明文。"""
+                   codec_pair: Optional[Tuple[Protect, Unprotect]] = _UNSET,
+                   existing_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """用受保护备份恢复存储；保留非密钥配置，返回恢复后的密钥键名，不返回明文。"""
     pair = codec() if codec_pair is _UNSET else codec_pair
     if pair is None:
         raise SecretUnavailable("当前系统没有可用的凭据保护")
@@ -204,5 +220,18 @@ def restore_backup(root: Path, write_config: Callable[[Dict[str, Any]], None],
     payload = json.loads(source.read_text(encoding="utf-8"))
     _write_atomic(store_path(root), payload)
     values = _decrypt(root, pair)
-    write_config({})
+    if isinstance(existing_config, dict):
+        config_doc = json.loads(json.dumps(existing_config))
+    else:
+        config_file = Path(root) / "ai_config.json"
+        config_doc = {}
+        if config_file.is_file():
+            try:
+                loaded = json.loads(config_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    config_doc = loaded
+            except (OSError, ValueError):
+                config_doc = {}
+    config_doc["secret_store"] = "dpapi"
+    write_config(config_doc)
     return {"restored": sorted(values), "count": len(values)}

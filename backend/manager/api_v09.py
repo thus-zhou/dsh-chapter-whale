@@ -13,7 +13,48 @@ from typing import Any, Callable, Dict
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from integration import concurrent_engine, costs, maintenance, quality, world_state
+from integration import agent_room, concurrent_engine, costs, maintenance, quality, world_state
+
+
+
+MAX_CLAIM_SLOTS = 32
+MAX_CLAIM_ATTEMPTS = 20
+
+
+def parse_claim_bounds(body: Dict[str, Any], *, default_max_attempts: int = concurrent_engine.MAX_ATTEMPTS) -> tuple[int, int]:
+    """P3-C17: 校验 tasks/claim 的 max_slots (1..32) 与 max_attempts (1..20)。"""
+    raw_slots = body.get("max_slots", 4)
+    if raw_slots is None:
+        raw_slots = 4
+    if isinstance(raw_slots, bool) or isinstance(raw_slots, float) and not raw_slots.is_integer():
+        raise concurrent_engine.SchedulerError(
+            "invalid_request", status=400, detail={"field": "max_slots", "message": "max_slots 必须是整数"})
+    try:
+        max_slots = int(raw_slots)
+    except (TypeError, ValueError, OverflowError):
+        raise concurrent_engine.SchedulerError(
+            "invalid_request", status=400, detail={"field": "max_slots", "message": "max_slots 必须是整数"}) from None
+    if not 1 <= max_slots <= MAX_CLAIM_SLOTS:
+        raise concurrent_engine.SchedulerError(
+            "invalid_request", status=400,
+            detail={"field": "max_slots", "message": f"max_slots 必须在 1..{MAX_CLAIM_SLOTS}"})
+
+    raw_attempts = body.get("max_attempts", default_max_attempts)
+    if raw_attempts is None:
+        raw_attempts = default_max_attempts
+    if isinstance(raw_attempts, bool) or isinstance(raw_attempts, float) and not raw_attempts.is_integer():
+        raise concurrent_engine.SchedulerError(
+            "invalid_request", status=400, detail={"field": "max_attempts", "message": "max_attempts 必须是整数"})
+    try:
+        max_attempts = int(raw_attempts)
+    except (TypeError, ValueError, OverflowError):
+        raise concurrent_engine.SchedulerError(
+            "invalid_request", status=400, detail={"field": "max_attempts", "message": "max_attempts 必须是整数"}) from None
+    if not 1 <= max_attempts <= MAX_CLAIM_ATTEMPTS:
+        raise concurrent_engine.SchedulerError(
+            "invalid_request", status=400,
+            detail={"field": "max_attempts", "message": f"max_attempts 必须在 1..{MAX_CLAIM_ATTEMPTS}"})
+    return max_slots, max_attempts
 
 
 def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir: Path,
@@ -50,45 +91,49 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
         raise concurrent_engine.SchedulerError(
             "invalid_request", status=400, detail={"field": field, "message": f"{field} 必须是布尔值"})
 
-    def guard(fn):
-        @functools.wraps(fn)
-        def wrapper(*args, **kwargs):
-            try:
-                identity = kwargs.get("identity")
-                if identity:
-                    # 审计 C3-03：部分恢复/旧构建写入的库可能缺表缺列，而旧
-                    # initialize() 只检查 9 张表。每个 v0.9 请求先按 SCHEMA
-                    # 自愈一次，避免 pause/exemptions/review 直接 500。
-                    maintenance.ensure_schema(_book(identity))
-                return fn(*args, **kwargs)
-            except (world_state.WorldStateError, concurrent_engine.SchedulerError,
-                    quality.QualityError, maintenance.MaintenanceError) as exc:
-                return JSONResponse(status_code=exc.status,
-                                    content={"code": exc.code, "message": exc.code,
-                                             **(getattr(exc, "detail", {}) or {})})
-            except (TypeError, ValueError, KeyError, OverflowError,
-                    sqlite3.ProgrammingError) as exc:
-                # 审计 C3-22/C4-02：JSON object 传给 int()/布尔解析是请求错误，
-                # 不再落到未捕获处理器的 500 并回显异常文本。
-                return JSONResponse(status_code=400,
-                                    content={"code": "invalid_request",
-                                             "message": f"请求字段不合法：{type(exc).__name__}"})
-            except sqlite3.OperationalError:
-                # 审计 C4-05：数据库损坏/只读是 503 db_unavailable，不是 500，
-                # 也不把绝对路径或 SQL 表名返回给 LAN 客户端。
-                return JSONResponse(status_code=503,
-                                    content={"code": "db_unavailable",
-                                             "message": "数据库当前不可用，请检查诊断页"})
-            except OSError as exc:
-                # 诊断/导出等文件系统错误同样收敛为 503，避免回显路径。
-                return JSONResponse(status_code=503,
-                                    content={"code": "storage_unavailable",
-                                             "message": "文件系统当前不可用，请稍后重试"})
-        return wrapper
+    def _make_guard(*, readonly: bool = False):
+        def decorator(fn):
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                try:
+                    identity = kwargs.get("identity")
+                    if identity and not readonly:
+                        # 审计 C3-03/P3-C06：仅写路径触发 ensure_schema，GET 只读路径不写盘。
+                        maintenance.ensure_schema(_book(identity))
+                    return fn(*args, **kwargs)
+                except (world_state.WorldStateError, concurrent_engine.SchedulerError,
+                        quality.QualityError, maintenance.MaintenanceError,
+                        agent_room.RoomError) as exc:
+                    return JSONResponse(status_code=exc.status,
+                                        content={"code": exc.code, "message": exc.code,
+                                                 **(getattr(exc, "detail", {}) or {})})
+                except (TypeError, ValueError, KeyError, OverflowError,
+                        sqlite3.ProgrammingError) as exc:
+                    # 审计 C3-22/C4-02：JSON object 传给 int()/布尔解析是请求错误，
+                    # 不再落到未捕获处理器的 500 并回显异常文本。
+                    return JSONResponse(status_code=400,
+                                        content={"code": "invalid_request",
+                                                 "message": f"请求字段不合法：{type(exc).__name__}"})
+                except (sqlite3.OperationalError, sqlite3.DatabaseError):
+                    # 审计 C4-05：数据库损坏/只读是 503 db_unavailable，不是 500，
+                    # 也不把绝对路径或 SQL 表名返回给 LAN 客户端。
+                    return JSONResponse(status_code=503,
+                                        content={"code": "db_unavailable",
+                                                 "message": "数据库当前不可用，请检查诊断页"})
+                except OSError:
+                    # 诊断/导出等文件系统错误同样收敛为 503，避免回显路径。
+                    return JSONResponse(status_code=503,
+                                        content={"code": "storage_unavailable",
+                                                 "message": "文件系统当前不可用，请稍后重试"})
+            return wrapper
+        return decorator
+
+    guard = _make_guard(readonly=False)
+    guard_read = _make_guard(readonly=True)
 
     # ----------------------------------------------------------- world state
     @app.get("/api/projects/{identity}/world-state")
-    @guard
+    @guard_read
     def world_state_view(identity: str, chapter: int = 1, q: str = ""):
         return world_state.state(_book(identity), chapter=int(chapter), query=q)
 
@@ -100,7 +145,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
             body.get("fact"), dict) else body)
 
     @app.get("/api/projects/{identity}/world/facts")
-    @guard
+    @guard_read
     def facts(identity: str, chapter: int = 1, domain: str | None = None,
               status: str | None = None):
         if status:
@@ -108,7 +153,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
         return {"facts": world_state.facts_for_chapter(_book(identity), int(chapter), domain=domain)}
 
     @app.get("/api/projects/{identity}/world/facts/pending")
-    @guard
+    @guard_read
     def pending_facts(identity: str):
         return {"facts": world_state.facts_by_status(_book(identity), "pending_confirm")}
 
@@ -139,7 +184,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
                                            reason=str(body.get("reason") or "intentional_or_flashback"))
 
     @app.get("/api/projects/{identity}/world/cards")
-    @guard
+    @guard_read
     def cards(identity: str, pinned: bool = False):
         return {"cards": world_state.list_cards(_book(identity), pinned_only=pinned)}
 
@@ -149,19 +194,19 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
         return world_state.set_card(_book(identity), data or {})
 
     @app.get("/api/projects/{identity}/world/context")
-    @guard
+    @guard_read
     def context(identity: str, chapter: int = 1, q: str = "", budget: int = 24000):
         return world_state.build_context(_book(identity), int(chapter), query=q,
                                          budget_chars=max(200, min(int(budget), 200000)),
                                          persist=False)
 
     @app.get("/api/projects/{identity}/world/conflicts")
-    @guard
+    @guard_read
     def conflicts(identity: str, chapter: int = 1):
         return {"conflicts": world_state.detect_conflicts(_book(identity), int(chapter))}
 
     @app.get("/api/projects/{identity}/world/search")
-    @guard
+    @guard_read
     def world_search(identity: str, q: str = "", chapter: int | None = None, limit: int = 20):
         return {"hits": world_state.search(_book(identity), q, chapter=chapter,
                                            limit=max(1, min(int(limit), 100)))}
@@ -213,7 +258,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
 
     # ---------------------------------------------------------------- tasks
     @app.get("/api/projects/{identity}/tasks")
-    @guard
+    @guard_read
     def tasks(identity: str, state: str | None = None):
         return concurrent_engine.snapshot(_book(identity)) if not state else {
             "tasks": concurrent_engine.list_tasks(_book(identity), state=state)}
@@ -247,11 +292,11 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
     @guard
     def claim_task(identity: str, data: dict | None = None):
         body = data or {}
+        max_slots, max_attempts = parse_claim_bounds(body)
         item = concurrent_engine.claim(_book(identity), _owner(body),
-                                       max_slots=int(body.get("max_slots") or 4),
+                                       max_slots=max_slots,
                                        pause_path=pause_path,
-                                       max_attempts=int(body.get("max_attempts")
-                                                        or concurrent_engine.MAX_ATTEMPTS))
+                                       max_attempts=max_attempts)
         return {"task": item}
 
     @app.post("/api/projects/{identity}/tasks/{task_id}/renew")
@@ -348,27 +393,33 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
                                                        max_attempts=max(1, max_attempts))}
 
     @app.get("/api/projects/{identity}/directives/{directive}/cost")
-    @guard
+    @guard_read
     def directive_cost(identity: str, directive: str):
+        # P3-C09: 校验 directive 归属当前项目，防止跨项目 IDOR 越权查询。
+        _book(identity)
+        room_db = Path(data_dir) / "agent_room.sqlite3"
+        item = agent_room.get_directive(room_db, directive)
+        if str(item.get("project_id") or "") != str(identity):
+            raise agent_room.RoomError("directive_project_mismatch", status=404)
         db_path = Path(data_dir) / "costs.sqlite3"
         return costs.directive_usage(db_path, directive)
 
     # -------------------------------------------------------------- quality
     @app.get("/api/projects/{identity}/quality/dashboard")
-    @guard
+    @guard_read
     def quality_dashboard_alias(identity: str, limit: int = 200, offset: int = 0):
         # 审计 C-26：分页透传，205 章不再只显示 200 且 total 报 200。
         return quality.dashboard(_book(identity), limit=max(1, min(int(limit), 1000)),
                                  offset=max(0, int(offset)))
 
     @app.get("/api/projects/{identity}/quality")
-    @guard
+    @guard_read
     def quality_board(identity: str, limit: int = 200, offset: int = 0):
         return quality.dashboard(_book(identity), limit=max(1, min(int(limit), 1000)),
                                  offset=max(0, int(offset)))
 
     @app.get("/api/projects/{identity}/quality/{chapter}")
-    @guard
+    @guard_read
     def quality_history(identity: str, chapter: int):
         return {"chapter_id": int(chapter), "reviews": quality.history(_book(identity), int(chapter))}
 
@@ -382,7 +433,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
 
     # --------------------------------------------------------- diagnostics
     @app.get("/api/system/diagnostics")
-    @guard
+    @guard_read
     def system_diagnostics():
         return maintenance.system_health(data_dir)
 
@@ -408,12 +459,12 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
         return {"status": "ok", "recovered": [], "message": "没有可自动恢复的卡单"}
 
     @app.get("/api/projects/{identity}/diagnostics")
-    @guard
+    @guard_read
     def diagnostics(identity: str):
         return maintenance.health(_book(identity))
 
     @app.get("/api/projects/{identity}/ledger")
-    @guard
+    @guard_read
     def ledger(identity: str):
         return maintenance.resource_ledger(_book(identity),
                                            costs_db=Path(data_dir) / "costs.sqlite3")

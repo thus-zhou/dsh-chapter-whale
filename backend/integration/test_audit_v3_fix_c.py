@@ -92,11 +92,13 @@ class SchemaSelfHealTest(unittest.TestCase):
             codes = [item["code"] for item in first["issues"]]
             self.assertIn("schema_incomplete", codes)
             self.assertEqual(first["status"], "degraded")
-            self.assertTrue(first["schema"]["current"], "本次请求内应已完成修复")
+            # P1-A14: health() 是纯只读诊断接口，只报告漂移而不隐式执行 DDL 写操作
+            self.assertFalse(first["schema"]["current"], "只读 health() 不应隐式执行 DDL")
+            self.assertEqual(maintenance.self_heal(book, "rebuild_schema")["status"], "healed")
             second = maintenance.health(book)
             self.assertNotIn("schema_incomplete", [item["code"] for item in second["issues"]])
             self.assertEqual(second["status"], "ok")
-            self.assertEqual(maintenance.self_heal(book, "rebuild_schema")["status"], "healed")
+            self.assertTrue(second["schema"]["current"])
 
     def test_schema_report_never_creates_database(self):
         with tempfile.TemporaryDirectory() as folder:

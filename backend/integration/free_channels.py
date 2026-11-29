@@ -88,7 +88,7 @@ HOST_PROCESS_RE = re.compile(r'^(node|nodejs|electron|dsh|deepseek)', re.IGNOREC
 # a port and would then receive the gateway key. Require the kernel-reported
 # executable/command line to carry a DSH-family install path as well.
 OWNER_PATH_MARKERS = ('our-free-model', 'ofm_service.mjs', 'dsh-chapter-whale',
-    'chapter-whale', 'deepseek harness', 'deepseek-harness', 'deepseek')
+    'chapter-whale', 'deepseek harness', 'deepseek-harness')
 _EXE_DSH_RE = re.compile(r'(?:^|[/\\])\.?dsh(?:[/\\]|$)')
 _ARG_DSH_RE = re.compile(r'(?:^|[/\\])\.?dsh[/\\]|[/\\]\.?dsh$')
 
@@ -124,10 +124,17 @@ def _proc_identity(pid):
     return {'exe': exe, 'cmdline': cmdline}
 
 
+def _path_has_owner_marker(token):
+    normalized = str(token or '').replace('\\', '/').casefold()
+    if any(marker in normalized for marker in OWNER_PATH_MARKERS):
+        return True
+    return bool(_ARG_DSH_RE.search(normalized))
+
+
 def _identity_owned(identity):
     if not isinstance(identity, dict):
         return False
-    exe = str(identity.get('exe') or '').casefold()
+    exe = str(identity.get('exe') or '').replace('\\', '/').casefold()
     if any(marker in exe for marker in OWNER_PATH_MARKERS) or _EXE_DSH_RE.search(exe):
         return True
     cmdline = str(identity.get('cmdline') or '').casefold()
@@ -136,8 +143,12 @@ def _identity_owned(identity):
     except ValueError:
         tokens = cmdline.split()
     non_flags = [tok for tok in tokens if tok and not tok.startswith('-')]
-    for tok in non_flags:
-        if any(marker in tok for marker in OWNER_PATH_MARKERS) or _ARG_DSH_RE.search(tok):
+    # P2-B15: inspect only executable / entry script path tokens (not arbitrary
+    # trailing positional arguments like `node /tmp/evil.js deepseek`).
+    for idx, tok in enumerate(non_flags[:2]):
+        if idx == 1 and '/' not in tok and '\\' not in tok and not tok.endswith(('.js', '.mjs', '.cjs')):
+            continue
+        if _path_has_owner_marker(tok):
             return True
     return False
 

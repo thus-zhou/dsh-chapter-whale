@@ -226,17 +226,18 @@ def qualification_contract_matches(project, chapter, receipt, current_hash=None)
     current_hash=creative_contract_hash(project) if current_hash is None else current_hash
     if not isinstance(receipt,dict):return False
     if receipt.get('creative_contract_hash','')==current_hash:return True
-    if type(chapter) is not int or chapter!=51:return False
+    if type(chapter) is not int or chapter <= 0:
+        return False
     try:
         root=Path(project).resolve();folder=root/'.webnovel/qualification_scopes'
-        scope_path=folder/'0051.json'
-        if folder.is_symlink() or scope_path.is_symlink():return False
+        scope_path=folder/f'{chapter:04d}.json'
+        if folder.is_symlink() or scope_path.is_symlink() or not scope_path.is_file():return False
         scope=read_json_strict(scope_path)
         if not isinstance(scope,dict) or scope.get('schema')!=1 or scope.get('approved') is not True:return False
         if scope.get('chapter')!=chapter or scope.get('project')!=str(root):return False
         if scope.get('current_contract')!=current_hash or scope.get('original_contract')!=receipt.get('creative_contract_hash'):return False
         origin_path=Path(scope['origin_record'])
-        if origin_path.is_symlink() or origin_path.resolve()!=folder/'0051-origin.json':return False
+        if origin_path.is_symlink() or origin_path.resolve()!=folder/f'{chapter:04d}-origin.json':return False
         if digest_file(origin_path)!=scope.get('origin_record_sha256'):return False
         origin=read_json_strict(origin_path)
         if origin.get('project')!=str(root) or origin.get('chapter')!=chapter:return False
@@ -398,7 +399,10 @@ def validate_origin_plan(plan, files, book, account):
     """Recheck the reviewed source and queue bytes under the publisher lock."""
     if not isinstance(plan, dict) or plan.get("schema") != 1 or plan.get("book") != book or plan.get("account") != account:
         raise PublicationBlocked("origin_plan_identity_mismatch")
-    project = Path(plan.get("project", "")).resolve()
+    raw_project = plan.get("project")
+    if not isinstance(raw_project, str) or not raw_project.strip():
+        raise PublicationBlocked("origin_plan_project_missing")
+    project = Path(raw_project).resolve()
     receipts = read_json_strict(project / ".webnovel" / "writer_receipts.json")
     contract_hash = creative_contract_hash(project)
     entries = plan.get("chapters", [])

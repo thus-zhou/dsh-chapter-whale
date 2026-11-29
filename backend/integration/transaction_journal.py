@@ -24,6 +24,7 @@ import errno
 import hashlib
 import json
 import os
+import shutil
 import re
 import sqlite3
 import stat
@@ -581,14 +582,18 @@ def prepare(project, steps, tx_id: Optional[str] = None,
     }
     staging = _staging_dir(project_path, canonical)
     staging.mkdir(parents=True, exist_ok=True)
-    for index, payload in payloads.items():
-        staged_name = f"step_{index:03d}.bin"
-        _atomic_write_bytes(staging / staged_name, payload)
-        record["steps"][index]["staged"] = staged_name
     try:
-        _atomic_write_bytes(path, _json_bytes(record))
-    except (TypeError, ValueError) as exc:
-        raise TransactionConflict("meta_not_serializable", str(exc)[:200], tx_id=canonical) from exc
+        for index, payload in payloads.items():
+            staged_name = f"step_{index:03d}.bin"
+            _atomic_write_bytes(staging / staged_name, payload)
+            record["steps"][index]["staged"] = staged_name
+        try:
+            _atomic_write_bytes(path, _json_bytes(record))
+        except (TypeError, ValueError) as exc:
+            raise TransactionConflict("meta_not_serializable", str(exc)[:200], tx_id=canonical) from exc
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     return canonical
 
 
@@ -682,6 +687,12 @@ def _apply_step(project: Path, record: Mapping[str, Any], step: Mapping[str, Any
         target = assert_within(project, step["to_path"])
         target_sha = _file_sha(target)
         if expected and target_sha == expected:
+            if source.exists():
+                source_sha = _file_sha(source)
+                if source_sha == expected:
+                    source.unlink(missing_ok=True)
+                else:
+                    raise TransactionConflict("rename_source_conflict", str(source), step=index)
             return  # 幂等：改名已经完成
         if target.exists() and not target.is_file():
             raise TransactionConflict("target_not_file", str(target), step=index)
@@ -1772,6 +1783,7 @@ class _BackupReader:
         self.kind: Optional[str] = None
         self._zip: Optional[zipfile.ZipFile] = None
         self._infos: Dict[str, zipfile.ZipInfo] = {}
+        self._member_bytes: Dict[str, int] = {}
         self._root: Optional[Path] = None
 
     def __enter__(self):
@@ -1820,7 +1832,7 @@ class _BackupReader:
             total += info.file_size
             if info.file_size > self.max_total_bytes or total > self.max_total_bytes:
                 raise UnsafePath("zip_bomb_total", name)
-            if info.file_size > _SMALL_FILE_BYTES:
+            if info.file_size > 64 * 1024:
                 if info.compress_size <= 0:
                     raise UnsafePath("zip_bomb_ratio", name)
                 if info.file_size / info.compress_size > self.max_ratio:
@@ -1862,7 +1874,25 @@ class _BackupReader:
                 raise UnsafePath("member_too_large", rel)
             assert self._zip is not None
             try:
-                return self._zip.read(info)
+                chunks: List[bytes] = []
+                read_bytes = 0
+                with self._zip.open(info, "r") as stream:
+                    while True:
+                        chunk = stream.read(65536)
+                        if not chunk:
+                            break
+                        read_bytes += len(chunk)
+                        if read_bytes > cap:
+                            raise UnsafePath("zip_bomb_total", rel)
+                        if read_bytes > 64 * 1024 and (
+                                info.compress_size <= 0 or read_bytes / info.compress_size > self.max_ratio):
+                            raise UnsafePath("zip_bomb_ratio", rel)
+                        previous_total = sum(v for k, v in self._member_bytes.items() if k != rel)
+                        if previous_total + read_bytes > self.max_total_bytes:
+                            raise UnsafePath("zip_bomb_total", rel)
+                        chunks.append(chunk)
+                self._member_bytes[rel] = read_bytes
+                return b"".join(chunks)
             except zipfile.BadZipFile as exc:
                 raise UnsafePath("zip_corrupt", rel) from exc
         target = assert_within(self._root, rel)
@@ -1943,14 +1973,27 @@ def _is_protected_system_path(path) -> bool:
     return False
 
 
-def _validate_outside_target(target: Path) -> None:
+def _validate_outside_target(target: Path, *, allowed_outside_roots: Optional[Sequence] = None) -> None:
     if _is_protected_system_path(target):
         raise UnsafePath("protected_path", str(target))
     if target.suffix.lower() not in _DATABASE_SUFFIXES:
         raise UnsafePath("unsafe_outside_target", str(target))
+    if allowed_outside_roots is not None:
+        resolved = target.resolve(strict=False)
+        ok = False
+        for root in allowed_outside_roots:
+            try:
+                resolved.relative_to(Path(root).resolve(strict=False))
+                ok = True
+                break
+            except (ValueError, OSError):
+                continue
+        if not ok:
+            raise UnsafePath("unsafe_outside_target", str(target))
 
 
-def _backup_plan(project: Path, manifest: Mapping[str, Any]) -> List[Dict[str, Any]]:
+def _backup_plan(project: Path, manifest: Mapping[str, Any], *,
+                 allowed_outside_roots: Optional[Sequence] = None) -> List[Dict[str, Any]]:
     plan: List[Dict[str, Any]] = []
     for entry in manifest.get("files") or []:
         if not isinstance(entry, dict):
@@ -1974,7 +2017,7 @@ def _backup_plan(project: Path, manifest: Mapping[str, Any]) -> List[Dict[str, A
             target = assert_within(project, rel)
             outside = False
         if outside:
-            _validate_outside_target(target)
+            _validate_outside_target(target, allowed_outside_roots=allowed_outside_roots)
         if target.exists() and target.is_dir():
             raise TransactionConflict("target_not_file", str(target))
         action = "overwrite" if target.exists() else "create"
@@ -2026,7 +2069,8 @@ def inspect_backup(path, *, max_total_bytes: int = _MAX_TOTAL_BYTES,
 
 def restore_backup(project, backup_path, confirmed: bool = False, *,
                    max_total_bytes: int = _MAX_TOTAL_BYTES,
-                   max_ratio: int = _MAX_RATIO) -> Dict[str, Any]:
+                   max_ratio: int = _MAX_RATIO,
+                   allowed_outside_roots: Optional[Sequence] = None) -> Dict[str, Any]:
     """预览式安全恢复。
 
     ``confirmed=False`` 只返回将写入的目标列表，绝不落盘；``confirmed=True``
@@ -2043,7 +2087,7 @@ def restore_backup(project, backup_path, confirmed: bool = False, *,
     with _BackupReader(backup_path, max_total_bytes=max_total_bytes,
                        max_ratio=max_ratio) as reader:
         manifest = reader.manifest()
-        plan = _backup_plan(project_path, manifest)
+        plan = _backup_plan(project_path, manifest, allowed_outside_roots=allowed_outside_roots)
         problems = reader.verify(manifest)
         problems += _backup_index_problems(reader, manifest)
         problems += _backup_evidence_problems(reader, manifest)
@@ -2071,7 +2115,7 @@ def restore_backup(project, backup_path, confirmed: bool = False, *,
                 raise TransactionConflict("backup_corrupt", f"写入前复验失败：{item['path']}")
             target = Path(item["target"])
             _write_restored_file(target, data, outside_project=item["outside_project"])
-            if item["kind"] == "sqlite" and target.suffix == ".sqlite3":
+            if item["kind"] == "sqlite" and target.suffix.lower() in _DATABASE_SUFFIXES:
                 for suffix in ("-wal", "-shm"):
                     Path(str(target) + suffix).unlink(missing_ok=True)
             restored.append(item["path"])

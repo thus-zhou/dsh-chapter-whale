@@ -32,20 +32,40 @@ class BodyLimitMiddleware:
         if scope['type']!='http':return await self.app(scope,receive,send)
         if scope.get('method') not in {'POST','PUT','PATCH','DELETE'}:
             return await self.app(scope,receive,send)
+        # P3-C12: 优先依据 Content-Length 快速拒绝超大请求，减少无谓内存缓冲。
+        for key, value in scope.get('headers') or ():
+            if key.lower() == b'content-length':
+                try:
+                    if int(value) > self.limit:
+                        return await JSONResponse(
+                            {'code': 'payload_too_large', 'message': '请求体超过32MB上限'},
+                            status_code=413)(scope, receive, send)
+                except ValueError:
+                    return await JSONResponse(
+                        {'code': 'invalid_length', 'message': '请求长度无效'},
+                        status_code=400)(scope, receive, send)
+                break
         # Reject before FastAPI's JSON/multipart parser can turn an exception
         # into a generic 400, including chunked uploads without Content-Length.
-        count=0;chunks=[]
+        count = 0
+        chunks = []
         while True:
-            message=await receive()
-            if message['type']=='http.disconnect':
-                return await send({'type':'http.response.start','status':499,'headers':[(b'content-length',b'0')]})
-            count+=len(message.get('body',b''))
-            if count>self.limit:
+            message = await receive()
+            if message['type'] == 'http.disconnect':
+                try:
+                    await send({'type': 'http.response.start', 'status': 499, 'headers': [(b'content-length', b'0')]})
+                    await send({'type': 'http.response.body', 'body': b'', 'more_body': False})
+                except Exception:
+                    pass
+                return
+            count += len(message.get('body', b''))
+            if count > self.limit:
                 return await JSONResponse(
-                    {'code':'payload_too_large','message':'请求体超过32MB上限'},
-                    status_code=413)(scope,receive,send)
+                    {'code': 'payload_too_large', 'message': '请求体超过32MB上限'},
+                    status_code=413)(scope, receive, send)
             chunks.append(message)
-            if not message.get('more_body',False):break
+            if not message.get('more_body', False):
+                break
         cursor=iter(chunks)
         async def replay():
             return next(cursor,None) or await receive()

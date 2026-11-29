@@ -858,6 +858,11 @@ def validate_queue_origin(book: str, project: Optional[Path] = None,
             # 结果不明的平台写入必须先对账；否则 legacy 发布可能在同一平台
             # 二次写入同一章（E-01D）。
             raise ValueError("该章有结果不明的平台写入，请先对账再发布")
+        if not reconcile_only:
+            world_check = publication_state.world_facts_binding(
+                origin, number, content_sha256=digest_file(source))
+            if not world_check.get("ok"):
+                raise ValueError("该章存在未解决的世界观事实冲突，请先确认或修复后再发布")
         if not (review_eligible(review,body_digest(markdown),origin,number) and
                 receipt.get("destination") == str(source.resolve()) and
                 receipt.get("sha256") == digest_file(source) and
@@ -1098,6 +1103,23 @@ def run_publish(
                 publish_timeout=float(os.getenv('NOVEL_HELPER_PUBLISH_TIMEOUT','1800'))
             except ValueError:
                 publish_timeout=1800.0
+            pending_chapters = []
+            if not reconcile_only:
+                for item in plan["chapters"]:
+                    pend = publication_state.record_pending(
+                        plan["project"], int(item["chapter_id"]),
+                        content_sha256=str(item.get("source_sha256") or ""),
+                        platform="fanqie", account=identity,
+                        platform_book_id=plan["book"],
+                        source="bridge.run_publish", evidence=str(report_path),
+                        reason="publish_subprocess_pending")
+                    if not pend.get("recorded"):
+                        for prev_ch in pending_chapters:
+                            publication_state.clear_pending(
+                                plan["project"], prev_ch,
+                                reason="aborted_before_start", evidence=str(report_path))
+                        raise ValueError(f"发布回执不可写（{pend.get('reason')}），未启动发布子进程")
+                    pending_chapters.append(int(item["chapter_id"]))
             try:
                 publisher_started=True
                 report['publisher_started']=True
@@ -1136,6 +1158,18 @@ def run_publish(
             # Do it before reading the evidence pointer: a corrupt/missing
             # latest report must not discard confirmed facts (E-01E).
             record_confirmed(child)
+            if not reconcile_only and pending_chapters:
+                child_by_ch = {
+                    int(item["chapter_id"]): item
+                    for item in child.get("chapters", [])
+                    if isinstance(item, dict) and item.get("chapter_id") is not None
+                }
+                for ch_num in pending_chapters:
+                    ch_item = child_by_ch.get(ch_num)
+                    if isinstance(ch_item, dict) and ch_item.get("status") in {"blocked_before_submit", "skipped", "refused"}:
+                        publication_state.clear_pending(
+                            plan["project"], ch_num,
+                            reason=str(ch_item.get("status")), evidence=str(report_path))
             atomic_json(report_path, child)
             evidence = latest_publish_report(book, account)
             if not evidence["verified_success"]:

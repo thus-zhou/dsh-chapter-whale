@@ -325,6 +325,8 @@ def validate_chapter_filename(chapter: int, title: str, *, with_temporary: bool 
     by every atomic write must be included in the budget (A-P2-6).
     """
     safe = unicodedata.normalize("NFC", title or "").strip()
+    if safe and (_WINDOWS_BAD.search(safe) or safe.endswith((" ", "."))):
+        raise VersionConflict("invalid_chapter_title")
     name = f"第{int(chapter)}章" + (f"-{safe}" if safe else "") + ".md"
     budget = _FS_NAME_LIMIT
     if with_temporary:
@@ -1508,63 +1510,70 @@ def prune_adopted(project, chapter: Optional[int] = None) -> Dict[str, Any]:
 
 def adopt_legacy(project, chapter: Optional[int] = None) -> List[Dict[str, Any]]:
     """把磁盘上的现有正文登记为版本（只读，不修改 .md）。幂等。"""
-    index = load_index(project)
-    mapping = chapter_map(project)
-    chapters: Iterable[int]
-    if chapter is not None:
-        chapters = [int(chapter)]
-    else:
-        chapters = sorted(mapping)
-    added: List[Dict[str, Any]] = []
-    for number in chapters:
-        path = mapping.get(int(number))
-        if path is None:
-            continue
-        data = path.read_bytes()
-        sha = raw_sha256(data)
-        entry = _chapter_entry(index, number)
-        if any(v.get("sha256") == sha for v in entry["versions"]):
-            if entry.get("current") is None:
-                entry["current"] = sha
-                existing = next((v for v in entry["versions"] if v.get("sha256") == sha), None)
-                entry["current_version_id"] = (existing or {}).get("version_id")
-            continue
-        _store_object(project, data)
-        meta = _register_version(entry, sha256=sha, digest=body_digest(_decode(data)), size=len(data),
-                                 source="legacy-adopted", op_id=None, run_id=None, attempt_id=None,
-                                 parent=entry.get("current"),
-                                 title=_chapter_title(project, number, path),
-                                 note="adopted from 正文 without changing the file")
-        entry["current"] = sha
-        entry["current_version_id"] = meta["version_id"]
-        added.append(meta)
-    if added:
-        _save_index(project, index)
-    return added
+    paths = _ensure(project)
+    with file_lock(paths["lock"]):
+        index = load_index(project)
+        mapping = chapter_map(project)
+        chapters: Iterable[int]
+        if chapter is not None:
+            chapters = [int(chapter)]
+        else:
+            chapters = sorted(mapping)
+        added: List[Dict[str, Any]] = []
+        dirty = False
+        for number in chapters:
+            path = mapping.get(int(number))
+            if path is None:
+                continue
+            data = path.read_bytes()
+            sha = raw_sha256(data)
+            entry = _chapter_entry(index, number)
+            if any(v.get("sha256") == sha for v in entry["versions"]):
+                if entry.get("current") is None:
+                    entry["current"] = sha
+                    existing = next((v for v in entry["versions"] if v.get("sha256") == sha), None)
+                    entry["current_version_id"] = (existing or {}).get("version_id")
+                    dirty = True
+                continue
+            _store_object(project, data)
+            meta = _register_version(entry, sha256=sha, digest=body_digest(_decode(data)), size=len(data),
+                                     source="legacy-adopted", op_id=None, run_id=None, attempt_id=None,
+                                     parent=entry.get("current"),
+                                     title=_chapter_title(project, number, path),
+                                     note="adopted from 正文 without changing the file")
+            entry["current"] = sha
+            entry["current_version_id"] = meta["version_id"]
+            added.append(meta)
+            dirty = True
+        if dirty:
+            _save_index(project, index)
+        return added
 
 
 def adopt_originals(project) -> List[Dict[str, Any]]:
     """引用既有 ``.webnovel/originals/*.md`` 不可变原稿（按哈希去重，不猜章号）。"""
     folder = Path(project) / ".webnovel" / "originals"
-    index = load_index(project)
-    known = {v.get("sha256") for entry in index["chapters"].values() for v in entry.get("versions", [])}
-    known |= {v.get("sha256") for v in index.get("unattributed", [])}
-    added: List[Dict[str, Any]] = []
-    for path in sorted(folder.glob("*.md")) if folder.is_dir() else []:
-        data = path.read_bytes()
-        sha = raw_sha256(data)
-        if sha in known:
-            continue
-        _store_object(project, data)
-        meta = {"seq": None, "sha256": sha, "body_digest": body_digest(_decode(data)), "bytes": len(data),
-                "source": "originals-legacy", "op_id": None, "run_id": None, "attempt_id": None,
-                "parent": None, "title": "", "note": f"original:{path.name}", "created_at": _now()}
-        index["unattributed"].append(meta)
-        known.add(sha)
-        added.append(meta)
-    if added:
-        _save_index(project, index)
-    return added
+    paths = _ensure(project)
+    with file_lock(paths["lock"]):
+        index = load_index(project)
+        known = {v.get("sha256") for entry in index["chapters"].values() for v in entry.get("versions", [])}
+        known |= {v.get("sha256") for v in index.get("unattributed", [])}
+        added: List[Dict[str, Any]] = []
+        for path in sorted(folder.glob("*.md")) if folder.is_dir() else []:
+            data = path.read_bytes()
+            sha = raw_sha256(data)
+            if sha in known:
+                continue
+            _store_object(project, data)
+            meta = {"seq": None, "sha256": sha, "body_digest": body_digest(_decode(data)), "bytes": len(data),
+                    "source": "originals-legacy", "op_id": None, "run_id": None, "attempt_id": None,
+                    "parent": None, "title": "", "note": f"original:{path.name}", "created_at": _now()}
+            index["unattributed"].append(meta)
+            known.add(sha)
+            added.append(meta)
+        if added:
+            _save_index(project, index)
+        return added
 
 
 def link_review_attempts(project, chapter: int) -> List[Dict[str, Any]]:

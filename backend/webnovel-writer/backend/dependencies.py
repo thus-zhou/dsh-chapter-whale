@@ -1,42 +1,21 @@
+import logging
+import os
 from pathlib import Path
 from typing import Optional
-from fastapi import Header, Query, HTTPException
 from urllib.parse import unquote
-import os
+from fastapi import Header, Query, HTTPException
+
+from services.projects_manager import validate_project_root_path
+
+logger = logging.getLogger(__name__)
 
 
 def _validate_project_root(path: Path) -> Path:
-    """校验客户端传入的项目根目录，拒绝盘符根/用户目录/系统目录。
-
-    旧实现直接 `Path(project_root).resolve()` 返回，配合
-    DELETE /api/projects/reset 可对任意路径（含 C:\\ 或用户目录）执行
-    “删除 正文/大纲/设定集 后重建”；这里做最小但必要的边界校验。
-    """
+    """校验客户端传入的项目根目录，强制工作空间白名单与系统目录边界。"""
     try:
-        path = path.expanduser().resolve()
-    except OSError as exc:
-        raise HTTPException(status_code=400, detail=f"项目路径无法解析: {exc}") from None
-    if path.parent == path or path == Path(path.anchor):
-        raise HTTPException(status_code=400, detail="项目路径不能是磁盘根目录")
-    if path == Path.home().resolve() or path == Path.cwd().resolve():
-        raise HTTPException(status_code=400, detail="项目路径不能是用户目录或当前工作目录")
-    system_roots = []
-    for env_name in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
-        value = os.environ.get(env_name)
-        if value:
-            try:
-                system_roots.append(Path(value).resolve())
-            except OSError:
-                pass
-    for system_root in system_roots:
-        try:
-            if path == system_root or system_root in path.parents:
-                raise HTTPException(status_code=400, detail="项目路径不能位于系统目录")
-        except ValueError:
-            continue
-    if len(path.parts) < 3:
-        raise HTTPException(status_code=400, detail="项目路径层级过浅，拒绝作为项目根目录")
-    return path
+        return validate_project_root_path(path, allow_registered=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
 def get_project_root(
@@ -68,8 +47,9 @@ def get_project_root(
                 return path
             except HTTPException:
                 raise
-            except Exception:
-                pass
+            except (ValueError, OSError) as exc:
+                logger.warning("X-Project-Root 解析失败: %s", exc)
+                raise HTTPException(status_code=400, detail=f"无效的 X-Project-Root: {exc}") from None
 
     # 3. 后端全局状态
     try:
@@ -77,7 +57,7 @@ def get_project_root(
         current = projects_manager.get_current_project_path()
 
         if current and current.exists():
-            return current
+            return _validate_project_root(current)
     except ImportError:
         pass
 

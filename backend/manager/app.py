@@ -1095,7 +1095,7 @@ def _persist_ai(config):
 _AI_MIGRATION_TRIED = False
 
 
-def load_ai():
+def load_ai(*, migrate: bool = False):
     global _AI_MIGRATION_TRIED
 
     def read_config(path):
@@ -1107,11 +1107,12 @@ def load_ai():
         return config
     if AI_PATH.is_file():
         config = secret_store.load(AI_PATH.parent, read_config(AI_PATH))
-        plaintext = secret_store.collect({key: value for key, value in config.items() if key != "secret_store"})
-        if plaintext and not _AI_MIGRATION_TRIED and secret_store.codec() is not None:
-            # 迁移只尝试一次：写受保护存储 → 读回校验 → 再移除明文。
-            _AI_MIGRATION_TRIED = True
-            _persist_ai(config)
+        if migrate and not _AI_MIGRATION_TRIED and secret_store.codec() is not None:
+            plaintext = secret_store.collect({key: value for key, value in config.items() if key != "secret_store"})
+            if plaintext:
+                # P3-C06: 仅在显式启动/写路径执行迁移，GET 只读接口不写盘。
+                _AI_MIGRATION_TRIED = True
+                _persist_ai(config)
         return config
     if os.getenv('CHAPTER_WHALE_MANAGED') == '1':
         return {}
@@ -1194,7 +1195,7 @@ def diagnostics():
     return {"checks": checks, "ready": all(x["ok"] for x in checks), "root": str(bridge.COMBINED_ROOT)}
 
 
-def create_app(db_path: Path | None = None, start_dispatcher: bool = True, network_hosts=(), port=8765, device_pairing_required=False):
+def create_app(db_path: Path | None = None, start_dispatcher: bool = True, network_hosts=(), port=8765, device_pairing_required=True):
     store = Store(db_path or DB_PATH)
     ops = Operations(store)
 
@@ -1271,6 +1272,28 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
                         ops.start("daily", ["run", "--job-id", identity], f"job:{identity}", meta)
                     except HTTPException:
                         continue
+                # P3-C02 / C3-01: 轮询已登记项目的 concurrent_engine task_queue 并派发 task-worker。
+                for item in await asyncio.to_thread(store.projects):
+                    if concurrent_engine.global_paused(DATA / "global_pause.json"):
+                        break
+                    proj_path = Path(str(item.get("path") or ""))
+                    if not (proj_path / ".webnovel" / "workbench.sqlite3").is_file():
+                        continue
+                    try:
+                        await asyncio.to_thread(concurrent_engine.recover, proj_path)
+                        pending = await asyncio.to_thread(
+                            concurrent_engine.list_tasks, proj_path, state="pending")
+                        if pending:
+                            ops.start(
+                                "task_worker",
+                                ["task-worker", "--project", str(proj_path), "--max-tasks", "1"],
+                                f"task-queue:{item['id']}",
+                                {"project_id": item["id"], "project_path": str(proj_path),
+                                 "book": project_title(str(proj_path))},
+                            )
+                    except (HTTPException, ValueError, OSError, sqlite3.Error,
+                            concurrent_engine.SchedulerError):
+                        continue
             except (ValueError, KeyError, RuntimeError, OSError, sqlite3.Error) as exc:
                 # Malformed config or a transient DB error must not kill the
                 # dispatcher: an uncaught sqlite3.OperationalError used to end
@@ -1297,6 +1320,10 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
         notify_task = asyncio.create_task(deliver_notifications()) if start_dispatcher else None
         if start_dispatcher:
             def _restore_ofm():
+                try:
+                    load_ai(migrate=True)
+                except Exception:
+                    pass
                 try:
                     from integration import ofm_runtime
                     ofm_runtime.restore_if_enabled()
@@ -1325,12 +1352,16 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
                     project_title=project_title, data_dir=DATA)
     api_v085.install(app, project=project, data_dir=DATA)
     api_v09.install(app, project=project, data_dir=DATA, projects=store.projects)
+    access = device_access.DeviceAccess(network_hosts, port, pairing_required=device_pairing_required)
+    app.state.device_access = access
     # 审计 C-47：并发引擎的唤醒路径 /internal/events/notify 曾完全不存在。
     fanout = concurrent_engine.EventFanout()
     app.state.event_fanout = fanout
 
     @app.post("/internal/events/notify")
     async def internal_events_notify(request: Request):
+        # P3-C05: 内部唤醒端点强制仅限本机回环访问。
+        access.require_local(request)
         expected = os.environ.get("CHAPTER_WHALE_INTERNAL_TOKEN", "")
         actual = request.headers.get("x-internal-token", "")
         if not expected or not hmac.compare_digest(str(actual), str(expected)):
@@ -1342,10 +1373,15 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
             payload = {}
         if not isinstance(payload, dict):
             payload = {"value": payload}
-        dropped = fanout.publish({"kind": "wake", **payload})
+        event_data = {"kind": "wake", **payload}
+        dropped = fanout.publish(event_data)
+        # P3-C08: 桥接内部唤醒事件到 agent_room.broadcaster，打通双通道。
+        try:
+            from integration import agent_room
+            agent_room.broadcaster.publish(event_data)
+        except Exception:
+            pass
         return {"ok": True, "subscribers_dropped": len(dropped)}
-    access = device_access.DeviceAccess(network_hosts, port, pairing_required=device_pairing_required)
-    app.state.device_access = access
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver", *network_hosts])
 
     @app.middleware("http")
@@ -1385,6 +1421,29 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Cache-Control"] = "no-store" if request.url.path.startswith("/api") else "no-cache"
         return response
+
+    from integration import chapter_versions as _chapter_versions, workbench_db as _workbench_db
+
+    async def _version_not_found_handler(request, exc):
+        return JSONResponse({"code": "version_not_found", "message": "版本或章节不存在"}, status_code=404)
+
+    async def _version_conflict_handler(request, exc):
+        return JSONResponse({"code": "version_conflict", "message": "版本冲突，请刷新后重试"}, status_code=409)
+
+    async def _draft_conflict_handler(request, exc):
+        return JSONResponse({"code": "draft_conflict", "message": "草稿冲突，请刷新后重试"}, status_code=409)
+
+    async def _version_corrupt_handler(request, exc):
+        return JSONResponse({"code": "version_corrupt", "message": "版本元数据损坏，请检查诊断页"}, status_code=503)
+
+    async def _version_error_handler(request, exc):
+        return JSONResponse({"code": "version_error", "message": redact(str(exc)) or "版本请求无效"}, status_code=400)
+
+    app.add_exception_handler(_chapter_versions.VersionNotFound, _version_not_found_handler)
+    app.add_exception_handler(_chapter_versions.VersionConflict, _version_conflict_handler)
+    app.add_exception_handler(_workbench_db.DraftConflict, _draft_conflict_handler)
+    app.add_exception_handler(_chapter_versions.VersionCorrupt, _version_corrupt_handler)
+    app.add_exception_handler(_chapter_versions.VersionError, _version_error_handler)
 
     for exception in (ValueError, FileNotFoundError, RuntimeError, KeyError, FileExistsError):
         async def handler(request, exc):
@@ -1657,8 +1716,9 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
                                   work_id: str = "", touch: bool = False):
         path = Path(project(identity)["path"])
         book = work_id or observation.current_work_id(path)
+        # P3-C06: GET 请求严格保持只读，禁止通过 touch 参数触发写副作用。
         return {"cards": observation.list_cards(path, status=status or None,
-                                                chapter=chapter or None, work_id=book, touch=touch),
+                                                chapter=chapter or None, work_id=book, touch=False),
                 "active": observation.active_cards(path, max(1, chapter), work_id=book) if chapter else []}
 
     @app.post("/api/projects/{identity}/readers/observations/expire")
@@ -2119,21 +2179,86 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
         if not public_ai()["configured"]:raise ValueError("请先配置 AI 模型")
         return ops.start("polish",["polish","--project",item["path"],"--chapter",str(chapter)],f"project:{identity}",{"project_id":identity,"book":project_title(item["path"]),"chapter":chapter})
 
+    def _chapter_state_readonly_fallback(path: Path, chapter_num: int, *, degraded: bool = False):
+        """P3-C06: 无库或只读空库时的纯只读章节状态降级，绝不建库或写盘。"""
+        from integration import chapter_editor, chapter_versions as _cv
+        chapter_num = int(chapter_num)
+        if chapter_num <= 0:
+            raise HTTPException(404, "chapter_invalid")
+        chapter_file, duplicate_files = chapter_editor._readable_chapter_path(path, chapter_num)
+        if chapter_file is None:
+            raise HTTPException(404, "chapter_missing")
+        raw = chapter_file.read_bytes()
+        parsed = _cv.parse_chapter_name(chapter_file.name)
+        title = parsed[1] if parsed else ""
+        text = chapter_editor._decode(raw)
+        try:
+            meta = _cv.current_version(path, chapter_num)
+        except Exception:
+            meta = None
+        review_state = chapter_editor._review_state(path, chapter_num, path=chapter_file)
+        payload = {
+            "id": chapter_num,
+            "chapter_uid": "",
+            "title": title,
+            "content": text,
+            "words": chapter_editor._count_words(text),
+            "sha256": chapter_editor._raw_sha(raw),
+            "content_sha256": chapter_editor._raw_sha(raw),
+            "body_digest": chapter_editor._body_digest(text),
+            "version_id": (meta or {}).get("version_id"),
+            "version_seq": (meta or {}).get("version_seq") or (meta or {}).get("seq"),
+            "version_source": (meta or {}).get("source"),
+            "review_state": review_state,
+            "publication": chapter_editor._published_state(path, chapter_num),
+            "annotations_summary": {"open_count": 0, "proposed_count": 0, "pending_previews": 0},
+            "draft": {
+                "exists": False, "draft_id": None, "draft_epoch": 0, "draft_revision": None,
+                "base_version_id": None, "base_sha256": None, "base_content_sha256": None,
+                "base_content": None, "title": None, "content": None, "cursor": {},
+                "updated_at": None, "stale": False,
+            },
+            "reviewed": review_state["reviewed"],
+            "human_review_required": review_state["human_review_required"],
+            "review_status": review_state["review_status"],
+            "auto_review_count": review_state["auto_review_count"],
+        }
+        if duplicate_files:
+            payload["duplicate_chapter_files"] = duplicate_files
+            payload["duplicate_chapter_files_used"] = chapter_file.name
+        if degraded:
+            payload["degraded"] = True
+            payload["degraded_reason"] = "readonly_or_missing_table"
+        return payload
+
     @app.get("/api/projects/{identity}/chapters/{chapter}")
     def chapter(identity: str, chapter: int):
         path = Path(project(identity)["path"])
-        from integration import chapter_editor
+        from integration import chapter_editor, workbench_db as _wb
+        if not _wb.db_path(path).is_file():
+            return _chapter_state_readonly_fallback(path, chapter, degraded=False)
         try:
             return chapter_editor.chapter_state(path, chapter)
         except chapter_editor.ChapterError as exc:
             raise HTTPException(exc.status, exc.code) from None
+        except (sqlite3.OperationalError, sqlite3.DatabaseError) as exc:
+            text = str(exc).lower()
+            if "not a database" in text or "malformed" in text:
+                return JSONResponse(status_code=503,
+                                    content={"code": "db_unavailable",
+                                             "message": "数据库当前不可用，请检查诊断页"})
+            return _chapter_state_readonly_fallback(path, chapter, degraded=True)
         except Exception as exc:
-            # 保持 v0.7.5 的 409/404 语义：章节重复或未找到
-            from integration.chapter_versions import VersionConflict, VersionNotFound
+            # 保持 v0.7.5/E-05 的 409/404/503 语义
+            from integration.chapter_versions import VersionConflict, VersionCorrupt, VersionNotFound
             if isinstance(exc, VersionConflict):
                 raise HTTPException(409, "章节重复，请检查正文文件") from None
             if isinstance(exc, VersionNotFound):
                 raise HTTPException(404, "未找到章节") from None
+            if isinstance(exc, VersionCorrupt):
+                return JSONResponse(status_code=503,
+                                    content={"code": "version_corrupt",
+                                             "message": "版本元数据损坏，请检查诊断页"})
             raise
 
     @app.post("/api/projects/{identity}/chapters/{chapter}/approve-review")
@@ -2834,13 +2959,13 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
         return public_ai()
 
     @app.post("/api/ai/models")
-    def discover_models(data: ModelDiscoveryInput):
+    def discover_models(request: Request, data: ModelDiscoveryInput):
         saved=load_ai()
         if data.role:
             connection=saved.get("roles",{}).get(data.role,{})
             saved={"base_url":connection.get("base_url") or saved.get("base_url","https://api.openai.com/v1"),
                 "api_key":connection.get("api_key") or (saved.get("api_key","") if not connection.get("base_url") or connection.get("base_url")==saved.get("base_url") else "")}
-        return ai_tools.discover(data.base_url, data.api_key, saved)
+        return ai_tools.discover(data.base_url, data.api_key, saved, allow_loopback=access.local(request))
 
     @app.post("/api/ai/test")
     def test_ai():

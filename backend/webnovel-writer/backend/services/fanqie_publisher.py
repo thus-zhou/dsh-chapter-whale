@@ -8,6 +8,8 @@ import time
 import queue
 import asyncio
 import atexit
+import tempfile
+import threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
@@ -24,7 +26,7 @@ _pw_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="playwright"
 # 全局浏览器实例
 _playwright_instance = None
 _browser_instance = None
-_browser_lock = __import__('threading').Lock()
+_browser_lock = threading.Lock()
 
 # 登录会话（登录成功后保持，直到手动关闭）
 _login_context = None
@@ -32,16 +34,44 @@ _login_page = None
 
 # 跟踪所有活跃的浏览器上下文（用于调试/强制关闭）
 _active_contexts = []  # [(name, context)]
-_contexts_lock = __import__('threading').Lock()
+_contexts_lock = threading.Lock()
+
+# 共享状态锁与发布取消令牌
+_login_state_lock = threading.RLock()
+_publish_state_lock = threading.RLock()
+_publish_cancel_event = threading.Event()
+
+
+def _run_on_pw_thread(fn, *args, timeout: float = 15.0):
+    """确保 Playwright Sync API 调用始终在专属单线程中执行。"""
+    if threading.current_thread().name.startswith("playwright"):
+        return fn(*args)
+    future = _pw_executor.submit(fn, *args)
+    return future.result(timeout=timeout)
+
+
+def _cleanup_on_pw_thread():
+    global _playwright_instance, _browser_instance, _login_context, _login_page
+    try:
+        if _login_page:
+            _login_page.close()
+        if _login_context:
+            _login_context.close()
+        if _browser_instance:
+            _browser_instance.close()
+        if _playwright_instance:
+            _playwright_instance.stop()
+    except Exception:
+        pass
+    _login_page = None
+    _login_context = None
+    _browser_instance = None
+    _playwright_instance = None
 
 
 def _cleanup():
-    global _playwright_instance, _browser_instance, _login_context, _login_page
     try:
-        if _login_page: _login_page.close()
-        if _login_context: _login_context.close()
-        if _browser_instance: _browser_instance.close()
-        if _playwright_instance: _playwright_instance.stop()
+        _run_on_pw_thread(_cleanup_on_pw_thread, timeout=10.0)
     except Exception:
         pass
 
@@ -166,37 +196,97 @@ def get_browser_sessions() -> list:
     return sessions
 
 
-def close_all_browsers() -> dict:
-    """关闭所有活跃的浏览器上下文"""
-    global _login_context, _login_page
+def _close_all_browsers_on_pw_thread() -> dict:
+    """在 Playwright 专属线程内关闭所有活跃浏览器上下文。"""
     closed = 0
-    # 关闭登录会话
     if _login_context is not None:
         _close_login_browser_internal()
-        _login_state["active"] = False
-        _login_state["status"] = "idle"
-        _login_state["message"] = ""
-        _login_state["screenshot"] = ""
+        with _login_state_lock:
+            _login_state["active"] = False
+            _login_state["status"] = "idle"
+            _login_state["message"] = ""
+            _login_state["screenshot"] = ""
         closed += 1
-    # 关闭其他活跃上下文
     with _contexts_lock:
-        for name, ctx in _active_contexts:
-            try:
-                ctx.close()
-                closed += 1
-            except Exception:
-                pass
+        contexts = list(_active_contexts)
         _active_contexts.clear()
+    for _name, ctx in contexts:
+        try:
+            ctx.close()
+            closed += 1
+        except Exception:
+            pass
     return {"closed": closed}
+
+
+def close_all_browsers() -> dict:
+    """关闭所有活跃的浏览器上下文（调度至 Playwright 专属线程执行）。"""
+    try:
+        return _run_on_pw_thread(_close_all_browsers_on_pw_thread, timeout=15.0)
+    except Exception:
+        return {"closed": 0}
 
 
 # ─────────── 多账号管理 ───────────
 
+_ACCOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9_\u4e00-\u9fff-]{1,64}$")
+
+
+def _ensure_secure_dir(directory: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+    return directory
+
+
+def _validate_account_name(name: str) -> str:
+    """严格校验账号名，禁止路径分隔符、.. 及非法字符。"""
+    cleaned = (name or "").strip()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\0" in cleaned
+        or not _ACCOUNT_NAME_RE.fullmatch(cleaned)
+    ):
+        raise ValueError("非法的账号名称：仅允许中英文、数字、下划线与连字符（1-64字符）")
+    return cleaned
+
+
 def _account_file(name: str) -> Path:
-    """获取账号状态文件路径"""
-    ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
-    safe_name = re.sub(r'[\\/:*?"<>|]', '_', name)
-    return ACCOUNTS_DIR / f"{safe_name}.json"
+    """获取账号状态文件路径（严格限制在 ACCOUNTS_DIR 目录内）。"""
+    safe_name = _validate_account_name(name)
+    base_dir = _ensure_secure_dir(ACCOUNTS_DIR).resolve()
+    candidate = base_dir / f"{safe_name}.json"
+    if candidate.is_symlink():
+        raise ValueError("拒绝访问符号链接会话文件")
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(base_dir):
+        raise ValueError("账号文件路径越界")
+    return resolved
+
+
+def _save_storage_state_secure(context, state_file: Path) -> None:
+    """以 0o600 权限原子写入 Playwright 登录会话 Cookie 文件。"""
+    _ensure_secure_dir(state_file.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=state_file.name + ".", suffix=".tmp", dir=str(state_file.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        context.storage_state(path=str(tmp_path))
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, state_file)
+        if os.name != "nt":
+            os.chmod(state_file, 0o600)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def list_accounts() -> list:
@@ -334,10 +424,21 @@ def _login_worker(account_name: str):
     """后台登录线程"""
     global _login_state, _login_context, _login_page
 
-    _login_state.update({
-        "active": True, "status": "running", "message": "正在启动浏览器...",
-        "screenshot": "", "error": "", "account_name": account_name, "browser_open": False,
-    })
+    try:
+        account_name = _validate_account_name(account_name)
+    except ValueError as exc:
+        with _login_state_lock:
+            _login_state.update({
+                "active": False, "status": "error", "message": str(exc),
+                "screenshot": "", "error": str(exc), "browser_open": False,
+            })
+        return
+
+    with _login_state_lock:
+        _login_state.update({
+            "active": True, "status": "running", "message": "正在启动浏览器...",
+            "screenshot": "", "error": "", "account_name": account_name, "browser_open": False,
+        })
 
     try:
         browser = _ensure_playwright()
@@ -365,46 +466,54 @@ def _login_worker(account_name: str):
         _login_state["browser_open"] = True
 
         for i in range(150):
-            if not _login_state["active"]:
+            with _login_state_lock:
+                is_active = _login_state["active"]
+            if not is_active:
                 break
 
             try:
                 ss = _take_qr_screenshot(_login_page)
-                _login_state["screenshot"] = base64.b64encode(ss).decode('utf-8')
-                _login_state["message"] = "请使用手机扫描二维码登录"
+                with _login_state_lock:
+                    _login_state["screenshot"] = base64.b64encode(ss).decode('utf-8')
+                    _login_state["message"] = "请使用手机扫描二维码登录"
             except Exception:
                 pass
 
             if _is_logged_in(_login_page):
-                # 保存到多账号目录
+                # 保存到多账号目录（0o600 原子写）
                 state_file = _account_file(account_name)
-                _login_context.storage_state(path=str(state_file))
-                _login_state["status"] = "success"
-                _login_state["message"] = f"账号 [{account_name}] 登录成功，请手动关闭浏览器"
-                # 不关闭 context/page，等用户手动关闭
-                _login_state["active"] = False
+                _save_storage_state_secure(_login_context, state_file)
+                with _login_state_lock:
+                    _login_state["status"] = "success"
+                    _login_state["message"] = f"账号 [{account_name}] 登录成功，请手动关闭浏览器"
+                    # 不关闭 context/page，等用户手动关闭
+                    _login_state["active"] = False
                 return
 
             time.sleep(2)
 
-        _login_state["status"] = "timeout"
-        _login_state["message"] = "登录超时，请重试"
+        with _login_state_lock:
+            _login_state["status"] = "timeout"
+            _login_state["message"] = "登录超时，请重试"
         _close_login_browser_internal()
 
     except Exception as e:
-        _login_state["status"] = "error"
-        _login_state["message"] = str(e)
-        _login_state["error"] = str(e)
+        with _login_state_lock:
+            _login_state["status"] = "error"
+            _login_state["message"] = str(e)
+            _login_state["error"] = str(e)
         _close_login_browser_internal()
 
-    _login_state["active"] = False
+    with _login_state_lock:
+        _login_state["active"] = False
 
 
 def _close_login_browser_internal():
-    """内部：关闭登录浏览器会话"""
+    """内部：必须在 Playwright 专属线程内关闭登录浏览器会话。"""
     global _login_context, _login_page
     try:
-        if _login_page: _login_page.close()
+        if _login_page:
+            _login_page.close()
     except Exception:
         pass
     try:
@@ -415,21 +524,32 @@ def _close_login_browser_internal():
         pass
     _login_page = None
     _login_context = None
-    _login_state["browser_open"] = False
+    with _login_state_lock:
+        _login_state["browser_open"] = False
 
 
 def start_login_background(account_name: str = "默认账号"):
-    # 如果有残留的浏览器会话，先自动关闭
-    if _login_state["browser_open"] and not _login_state["active"]:
-        _close_login_browser_internal()
-    # 强制重置卡死的登录状态（超过5分钟视为卡死）
-    if _login_state["active"]:
-        import threading
-        # 检查执行器中是否真有线程在跑
+    try:
+        account_name = _validate_account_name(account_name)
+    except ValueError as exc:
+        return {"ok": False, "message": str(exc)}
+    with _login_state_lock:
+        need_close = _login_state["browser_open"] and not _login_state["active"]
+        is_active = _login_state["active"]
+    if need_close:
+        try:
+            _run_on_pw_thread(_close_login_browser_internal, timeout=10.0)
+        except Exception:
+            pass
+    if is_active:
         alive = any(t.is_alive() for t in threading.enumerate() if t.name.startswith("playwright"))
         if not alive:
-            _login_state["active"] = False
-            _close_login_browser_internal()
+            with _login_state_lock:
+                _login_state["active"] = False
+            try:
+                _run_on_pw_thread(_close_login_browser_internal, timeout=10.0)
+            except Exception:
+                pass
         else:
             return {"ok": False, "message": "登录进程正在运行，请稍候"}
     _pw_executor.submit(_login_worker, account_name)
@@ -437,29 +557,38 @@ def start_login_background(account_name: str = "默认账号"):
 
 
 def get_login_poll() -> dict:
-    return {
-        "active": _login_state["active"],
-        "status": _login_state["status"],
-        "message": _login_state["message"],
-        "screenshot": _login_state["screenshot"],
-        "error": _login_state["error"],
-        "account_name": _login_state["account_name"],
-        "browser_open": _login_state["browser_open"],
-    }
+    with _login_state_lock:
+        return {
+            "active": _login_state["active"],
+            "status": _login_state["status"],
+            "message": _login_state["message"],
+            "screenshot": _login_state["screenshot"],
+            "error": _login_state["error"],
+            "account_name": _login_state["account_name"],
+            "browser_open": _login_state["browser_open"],
+        }
 
 
 def close_login_browser() -> dict:
-    """手动关闭登录浏览器"""
-    _close_login_browser_internal()
-    _login_state["status"] = "idle"
-    _login_state["message"] = ""
-    _login_state["screenshot"] = ""
+    """手动关闭登录浏览器（调度至 Playwright 专属线程）。"""
+    try:
+        _run_on_pw_thread(_close_login_browser_internal, timeout=10.0)
+    except Exception:
+        pass
+    with _login_state_lock:
+        _login_state["status"] = "idle"
+        _login_state["message"] = ""
+        _login_state["screenshot"] = ""
     return {"success": True}
 
 
 def cancel_login():
-    _login_state["active"] = False
-    _close_login_browser_internal()
+    with _login_state_lock:
+        _login_state["active"] = False
+    try:
+        _run_on_pw_thread(_close_login_browser_internal, timeout=10.0)
+    except Exception:
+        pass
 
 
 def check_login_status() -> dict:
@@ -536,22 +665,28 @@ async def verify_all_accounts() -> list:
 
 def _debug_screenshot_sync(account_name: str) -> dict:
     """截图番茄后台并保存HTML结构"""
-    state_file = _account_file(account_name)
+    safe_name = _validate_account_name(account_name)
+    state_file = _account_file(safe_name)
     if not state_file.exists():
         return {"ok": False, "message": "账号不存在"}
     browser = _ensure_playwright()
     context = browser.new_context(storage_state=str(state_file))
-    _track_context(f"debug:{account_name}", context)
+    _track_context(f"debug:{safe_name}", context)
     page = context.new_page()
     try:
         page.goto(BOOK_MANAGE_URL, timeout=30000)
         time.sleep(4)
-        debug_dir = ACCOUNTS_DIR / "debug"
-        debug_dir.mkdir(exist_ok=True)
-        page.screenshot(path=str(debug_dir / f"page_{account_name}.png"), full_page=True)
+        debug_dir = _ensure_secure_dir(ACCOUNTS_DIR / "debug").resolve()
+        png_path = (debug_dir / f"page_{safe_name}.png").resolve()
+        txt_path = (debug_dir / f"text_{safe_name}.txt").resolve()
+        links_path = (debug_dir / f"links_{safe_name}.json").resolve()
+        for out_path in (png_path, txt_path, links_path):
+            if not out_path.is_relative_to(debug_dir):
+                raise ValueError("调试输出路径越界")
+        page.screenshot(path=str(png_path), full_page=True)
         # 保存页面文本结构
         text = page.evaluate('() => document.body.innerText')
-        (debug_dir / f"text_{account_name}.txt").write_text(text, encoding="utf-8")
+        txt_path.write_text(text, encoding="utf-8")
         # 保存所有"章节管理"链接的上下文
         info = page.evaluate('''() => {
             const results = [];
@@ -569,7 +704,7 @@ def _debug_screenshot_sync(account_name: str) -> dict:
             }
             return results;
         }''')
-        (debug_dir / f"links_{account_name}.json").write_text(
+        links_path.write_text(
             json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
         return {"ok": True, "message": f"截图已保存到 {debug_dir}", "url": page.url}
     except Exception as e:
@@ -584,7 +719,7 @@ def _debug_screenshot_sync(account_name: str) -> dict:
 
 
 async def debug_screenshot(account_name: str) -> dict:
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     return await loop.run_in_executor(_pw_executor, _debug_screenshot_sync, account_name)
 
 
@@ -664,7 +799,7 @@ def _list_books_sync(account_name: str) -> list:
 
 async def list_books(account_name: str = "默认账号") -> list:
     """异步获取书籍列表（在 Playwright 线程池中执行）"""
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     return await loop.run_in_executor(_pw_executor, _list_books_sync, account_name)
 
 
@@ -756,7 +891,7 @@ def _sync_chapters_sync(account_name: str, book_name: str, project_root: str) ->
 
 async def sync_chapters(account_name: str, book_name: str, project_root: str) -> dict:
     """异步同步章节状态"""
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     return await loop.run_in_executor(
         _pw_executor, _sync_chapters_sync, account_name, book_name, project_root
     )
@@ -1122,22 +1257,27 @@ def _publish_chapters_sync(project_root, book_name, account_name, chapter_ids):
             except (TypeError, ValueError):
                 continue
         for idx, cid in enumerate(sorted_ids):
+            if _publish_cancel_event.is_set():
+                break
             if int(cid) in already_published:
                 # 幂等保护：本地已记录发布的章节不再提交，避免重复覆盖线上正文。
                 results.append({"chapter_id": cid, "success": False, "skipped": True,
                                 "message": f"第{cid}章本地记录已发布，已跳过以避免重复提交"})
-                _publish_state["results"] = results
+                with _publish_state_lock:
+                    _publish_state["results"] = list(results)
                 continue
             fp = chapter_files[cid]
             content = fp.read_text(encoding="utf-8")
             cnum, ctitle, body = md_to_plaintext(content, fp.stem)
-            if not cnum: cnum = str(cid)
+            if not cnum:
+                cnum = str(cid)
 
-            _publish_state.update({
-                "current": idx + 1, "total": total,
-                "chapter_title": f"第{cnum}章 {ctitle}",
-                "message": f"正在上传第{cnum}章..."
-            })
+            with _publish_state_lock:
+                _publish_state.update({
+                    "current": idx + 1, "total": total,
+                    "chapter_title": f"第{cnum}章 {ctitle}",
+                    "message": f"正在上传第{cnum}章..."
+                })
 
             r = _publish_single_chapter(page, context, book_name, cnum, ctitle, body, book_id=book_id)
             if r["success"]:
@@ -1151,21 +1291,29 @@ def _publish_chapters_sync(project_root, book_name, account_name, chapter_ids):
                 fail_count += 1
                 results.append({"chapter_id": cid, "success": False, "message": r["message"]})
 
-            _publish_state["results"] = results
+            with _publish_state_lock:
+                _publish_state["results"] = list(results)
+            if _publish_cancel_event.is_set():
+                break
             page.wait_for_timeout(1000)
 
     except Exception as e:
         results.append({"chapter_id": 0, "success": False, "message": f"发布出错: {str(e)}"})
     finally:
-        try: page.close(); context.close()
-        except Exception: pass
+        try:
+            page.close()
+            context.close()
+        except Exception:
+            pass
         _untrack_context(context)
-        _publish_state.update({
-            "active": False, "status": "done",
-            "success_count": success_count, "fail_count": fail_count,
-            "total": total, "results": results,
-            "message": f"上传完成：成功 {success_count} 章，失败 {fail_count} 章"
-        })
+        with _publish_state_lock:
+            if not _publish_cancel_event.is_set():
+                _publish_state.update({
+                    "active": False, "status": "done",
+                    "success_count": success_count, "fail_count": fail_count,
+                    "total": total, "results": list(results),
+                    "message": f"上传完成：成功 {success_count} 章，失败 {fail_count} 章"
+                })
 
 
 # 发布状态（轮询）
@@ -1177,29 +1325,40 @@ _publish_state = {
 
 
 def start_publish_background(project_root, book_name, account_name, chapter_ids):
-    if _publish_state["active"]:
-        return {"ok": False, "message": "发布任务正在运行"}
-    _publish_state.update({
-        "active": True, "status": "running", "message": "准备上传...",
-        "current": 0, "total": len(chapter_ids), "chapter_title": "",
-        "success_count": 0, "fail_count": 0, "results": []
-    })
+    try:
+        account_name = _validate_account_name(account_name)
+    except ValueError as exc:
+        return {"ok": False, "message": str(exc)}
+    with _publish_state_lock:
+        if _publish_state["active"]:
+            return {"ok": False, "message": "发布任务正在运行"}
+        _publish_cancel_event.clear()
+        _publish_state.update({
+            "active": True, "status": "running", "message": "准备上传...",
+            "current": 0, "total": len(chapter_ids), "chapter_title": "",
+            "success_count": 0, "fail_count": 0, "results": []
+        })
     _pw_executor.submit(_publish_chapters_sync, project_root, book_name, account_name, chapter_ids)
     return {"ok": True, "message": "发布任务已启动"}
 
 
 def stop_publish() -> dict:
     """强制停止发布任务并重置状态"""
-    was_active = _publish_state["active"]
-    _publish_state.update({
-        "active": False, "status": "idle", "message": "",
-        "current": 0, "total": 0, "chapter_title": "",
-        "success_count": 0, "fail_count": 0, "results": []
-    })
-    # 同时关闭所有浏览器会话
+    _publish_cancel_event.set()
+    with _publish_state_lock:
+        was_active = _publish_state["active"]
+        _publish_state.update({
+            "active": False, "status": "idle", "message": "",
+            "current": 0, "total": 0, "chapter_title": "",
+            "success_count": 0, "fail_count": 0, "results": []
+        })
+    # 通过 Playwright 专属线程关闭所有浏览器会话
     close_all_browsers()
     return {"ok": True, "message": "已停止" if was_active else "无运行中的任务"}
 
 
 def get_publish_poll() -> dict:
-    return dict(_publish_state)
+    with _publish_state_lock:
+        snap = dict(_publish_state)
+        snap["results"] = list(_publish_state.get("results", []))
+        return snap

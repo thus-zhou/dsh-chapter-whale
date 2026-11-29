@@ -668,7 +668,8 @@ def clear_adapter() -> None:
 
 
 def publish_once(adapter, project, *, book_id: str, chapter: int,
-                 body_sha256: str, replace: bool = False) -> Dict[str, Any]:
+                 body_sha256: str, replace: bool = False,
+                 require_login: bool = False) -> Dict[str, Any]:
     """真实投递：先落意图账本，再写一次，再回读；未知结果只进对账。
 
     幂等键用「作品 + 章 + 正文摘要」。同一章已有别的正文摘要时**默认拒绝**：
@@ -682,6 +683,12 @@ def publish_once(adapter, project, *, book_id: str, chapter: int,
         return {"status": "refused", "reason": "缺少授权依据（target 未记录授权）", "writes": 0}
     if adapter is None:
         return {"status": "unavailable", "reason": "adapter_unavailable", "writes": 0}
+    login_file = state_dir(project) / LOGIN_NAME
+    if require_login or login_file.exists():
+        login = login_state(project)
+        if login.get("status") != "valid":
+            return {"status": "refused", "writes": 0, "login": login,
+                    "reason": f"浏览器登录态不可用（{login.get('status')}）：请先完成登录后再投递"}
     body = str(body_sha256 or "").strip().lower()
     if not SHA256_RE.match(body):
         raise BrowserTargetError("body_sha256 必须是 64 位十六进制摘要")
@@ -699,6 +706,12 @@ def publish_once(adapter, project, *, book_id: str, chapter: int,
                 "previous": {"key": previous.get("key"), "state": previous.get("state"),
                              "body_sha256": previous.get("body_sha256")}}
     if previous and replace:
+        prev_state = str(previous.get("state") or "")
+        if prev_state in ("unknown", "intent", "needs_human", "mismatch"):
+            return {"status": "refused", "writes": 0,
+                    "reason": f"旧版本投递记录处于未决状态（{prev_state}），即使 replace=True 也必须先人工对账",
+                    "previous": {"key": previous.get("key"), "state": prev_state,
+                                 "body_sha256": previous.get("body_sha256")}}
         _ledger_write(project, str(previous.get("key") or ""),
                       dict(previous, state="superseded", superseded_at=_now()))
         append_journal(project, {"kind": "publish", "key": previous.get("key"),

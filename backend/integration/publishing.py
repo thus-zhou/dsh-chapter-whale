@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -87,6 +88,34 @@ def _read(path: Path, default: Any, *, strict: bool = False) -> Any:
         if strict:
             raise PublishError(f"台账无法读取：{path.name}（{error.__class__.__name__}）") from error
         return default
+
+
+def _read_ledger_strict(path: Path) -> Dict[str, Any]:
+    if not path.exists():
+        return {}
+    data = _read(path, None, strict=True)
+    if not isinstance(data, dict):
+        raise PublishError(f"意图台账格式损坏（根节点非对象）：{path.name}")
+    return data
+
+
+def _claim_intent(path: Path, data: Dict[str, Any]) -> bool:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except FileExistsError:
+        return False
+    try:
+        os.write(fd, payload)
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+    return True
 
 
 def _write(path: Path, data: Any) -> None:
@@ -664,10 +693,18 @@ def submit_chapter(project, *, platform: str, account: str, platform_book_id: st
                 "writes": 0, "version_id": content.get("version_id"),
                 "quality": quality,
                 "reason": "v0.9 质量审查结论为 block：先修订并重新审查当前稿再提交"}
+    world_check = publication_state.world_facts_binding(
+        project, chapter, content_sha256=content["content_sha256"])
+    if not world_check.get("ok"):
+        return {"platform": platform, "chapter": int(chapter), "status": "refused",
+                "writes": 0, "version_id": content.get("version_id"),
+                "world_facts": world_check,
+                "reason": f"世界观事实门禁未通过（{world_check.get('reason')}）："
+                          "请先处理冲突或未确认的高危设定再提交"}
     built = format_chapter(chapter, content["title"], content["text"], platform=platform)
     path = _ledger_path(project, platform, account, platform_book_id, count := int(chapter),
                         built["sha256"])
-    entry = _read(path, {})
+    entry = _read_ledger_strict(path)
     state = str(entry.get("state") or "")
     if state in ("intent", "accepted"):
         return {"platform": platform, "chapter": count, "status": "duplicate",
@@ -686,7 +723,15 @@ def submit_chapter(project, *, platform: str, account: str, platform_book_id: st
               "version_id": content.get("version_id"),
               "state": "intent", "attempts": int(entry.get("attempts") or 0) + 1,
               "created_at": entry.get("created_at") or _now(), "updated_at": _now()}
-    _write(path, intent)
+    if entry and state == "abandoned":
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            raise PublishError(f"旧意图台账不可清理：{error}") from error
+    if not _claim_intent(path, intent):
+        return {"platform": platform, "chapter": count, "status": "duplicate",
+                "writes": 0, "reason": "并发提交已占位该章该版本意图台账：请先对账",
+                "ledger": str(path)}
     # E-01D：在真正调用适配器前先落“结果待核对”回执。回执写不进去时拒绝
     # 调用平台，避免出现“平台已写入、本地仍可删除”的无回执窗口。
     pending = publication_state.record_pending(

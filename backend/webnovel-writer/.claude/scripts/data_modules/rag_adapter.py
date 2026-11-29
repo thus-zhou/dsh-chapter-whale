@@ -90,9 +90,12 @@ class RAGAdapter:
 
     @contextmanager
     def _get_conn(self):
-        """获取数据库连接（确保关闭，避免 Windows 下文件句柄泄漏）"""
-        conn = sqlite3.connect(str(self.config.vector_db))
+        """获取数据库连接（启用 WAL + busy_timeout 并确保关闭）。"""
+        conn = sqlite3.connect(str(self.config.vector_db), timeout=20.0)
         try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=20000")
             yield conn
         finally:
             conn.close()
@@ -408,22 +411,25 @@ class RAGAdapter:
                         doc_scores[chunk_id] = 0
                     doc_scores[chunk_id] += score
 
-            # 获取文档内容
+            # 先按 BM25 分数截取 top_k，再批量 IN 查询正文，消除 N+1 查询
+            top_items = sorted(doc_scores.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
             results = []
-            for chunk_id, score in doc_scores.items():
-                cursor.execute("""
-                    SELECT chapter, scene_index, content
-                    FROM vectors
-                    WHERE chunk_id = ?
-                """, (chunk_id,))
-                row = cursor.fetchone()
-                if row:
+            if top_items:
+                top_ids = [cid for cid, _ in top_items]
+                score_map = dict(top_items)
+                placeholders = ",".join(["?"] * len(top_ids))
+                cursor.execute(
+                    f"SELECT chunk_id, chapter, scene_index, content FROM vectors WHERE chunk_id IN ({placeholders})",
+                    tuple(top_ids),
+                )
+                for row in cursor.fetchall():
+                    cid = row[0]
                     results.append(SearchResult(
-                        chunk_id=chunk_id,
-                        chapter=row[0],
-                        scene_index=row[1],
-                        content=row[2],
-                        score=score,
+                        chunk_id=cid,
+                        chapter=row[1],
+                        scene_index=row[2],
+                        content=row[3],
+                        score=score_map.get(cid, 0.0),
                         source="bm25"
                     ))
 

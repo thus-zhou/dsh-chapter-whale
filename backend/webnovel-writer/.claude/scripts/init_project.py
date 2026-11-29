@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 # 安全修复：导入安全工具函数
-from security_utils import sanitize_commit_message, atomic_write_json, is_git_available
+from security_utils import sanitize_commit_message, sanitize_filename, atomic_write_json, is_git_available
 
 
 # Windows 编码兼容性修复
@@ -68,8 +68,8 @@ def _ensure_state_schema(state: Dict[str, Any]) -> Dict[str, Any]:
     state.setdefault("relationships", {})  # update_state.py 需要此字段
     state.setdefault("disambiguation_warnings", [])
     state.setdefault("disambiguation_pending", [])
-    
-    if state.get("world_settings") is None: 
+
+    if state.get("world_settings") is None:
         state["world_settings"] = {"power_system": [], "factions": [], "locations": []}
     state.setdefault("world_settings", {"power_system": [], "factions": [], "locations": []})
 
@@ -143,10 +143,12 @@ def _build_master_outline(target_chapters: int, *, chapters_per_volume: int = 50
 
 
 def _safe_entity_filename(name: str) -> str:
-    """清理实体文件名，避免非法路径字符。"""
+    """清理实体文件名，复用 security_utils.sanitize_filename 防止路径遍历。"""
     text = (name or "").strip()
-    text = re.sub(r"[\\/:*?\"<>|]", "", text)
-    return text
+    if not text:
+        return ""
+    cleaned = sanitize_filename(text)
+    return "" if cleaned in ("", ".", "..", "unnamed_entity") else cleaned
 
 
 def _build_protagonist_profile(name: str) -> str:
@@ -299,7 +301,21 @@ def init_project(
         "修仙/玄幻": "修仙",
         "玄幻": "修仙",
     }.get(genre_key, genre_key)
-    genre_template = _read_text_if_exists(templates_dir / "genres" / f"{genre_template_key}.md")
+    genre_template = ""
+    genres_dir = (templates_dir / "genres").resolve()
+    if (
+        genre_template_key
+        and ".." not in genre_template_key
+        and "/" not in genre_template_key
+        and "\\" not in genre_template_key
+        and "\0" not in genre_template_key
+    ):
+        safe_genre_key = sanitize_filename(genre_template_key)
+        candidate_tpl = (genres_dir / f"{safe_genre_key}.md")
+        if not candidate_tpl.is_symlink():
+            resolved_tpl = candidate_tpl.resolve()
+            if resolved_tpl.is_relative_to(genres_dir):
+                genre_template = _read_text_if_exists(resolved_tpl)
     golden_finger_templates = _read_text_if_exists(templates_dir / "golden-finger-templates.md")
 
     # 基础文件（只在缺失时生成，避免覆盖已有内容）
@@ -484,7 +500,7 @@ def init_project(
         else:
             print("\nInitializing Git repository...")
             try:
-                subprocess.run(["git", "init"], cwd=project_path, check=True, capture_output=True, text=True)
+                subprocess.run(["git", "init"], cwd=project_path, check=True, capture_output=True, text=True, timeout=60)
 
                 gitignore_file = project_path / ".gitignore"
                 if not gitignore_file.exists():
@@ -512,7 +528,7 @@ __pycache__/
                         encoding="utf-8",
                     )
 
-                subprocess.run(["git", "add", "."], cwd=project_path, check=True, capture_output=True)
+                subprocess.run(["git", "add", "."], cwd=project_path, check=True, capture_output=True, timeout=60)
                 # 安全修复：清理 title 防止命令注入
                 safe_title = sanitize_commit_message(title)
                 subprocess.run(
@@ -520,9 +536,10 @@ __pycache__/
                     cwd=project_path,
                     check=True,
                     capture_output=True,
+                    timeout=60,
                 )
                 print("Git initialized.")
-            except subprocess.CalledProcessError as e:
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
                 print(f"Git init failed (non-fatal): {e}")
 
     print(f"\nProject initialized at: {project_path}")

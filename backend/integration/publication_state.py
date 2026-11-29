@@ -47,13 +47,23 @@ def load_receipts(project) -> Dict[str, Any]:
     return value
 
 
-def chapter_receipt(project, chapter: int) -> Dict[str, Any]:
-    """只读单章回执；损坏/旧格式一律按空回执处理，不影响调用方。"""
+def chapter_receipt(project, chapter: int, *, strict: bool = False) -> Dict[str, Any]:
+    """读取单章回执；``strict=True`` 时损坏或非对象 JSON 抛出 ``ValueError`` (E-01F)。"""
     try:
-        value = load_receipts(project).get(str(int(chapter)))
-    except (OSError, ValueError, TypeError):
+        receipts = load_receipts(project)
+    except (OSError, ValueError, TypeError, safety.PublicationBlocked):
+        if strict:
+            raise ValueError("receipts_corrupt")
         return {}
-    return value if isinstance(value, dict) else {}
+    key = str(int(chapter))
+    if key not in receipts:
+        return {}
+    value = receipts.get(key)
+    if not isinstance(value, dict):
+        if strict:
+            raise ValueError("receipt_not_object")
+        return {}
+    return value
 
 
 def _resolve_binding(project, chapter, content_sha256: str,
@@ -219,27 +229,32 @@ def clear_pending(project, chapter: int, *, reason: str = "",
     except (TypeError, ValueError):
         return {"recorded": False, "cleared": False, "reason": "chapter_invalid",
                 "chapter": chapter}
-    before = chapter_receipt(project, number)
-    stage = before.get("stage") if isinstance(before.get("stage"), dict) else {}
-    pending = before.get("publish_pending") if isinstance(before.get("publish_pending"), dict) else {}
-    had_pending = bool(pending or stage.get("kind") == "publish_pending")
-    if not had_pending:
-        return {"recorded": True, "cleared": False, "chapter": number}
-    if evidence and str(pending.get("evidence") or "") != str(evidence):
-        return {"recorded": True, "cleared": False, "chapter": number,
-                "reason": "pending_belongs_to_other_attempt"}
+    outcome: Dict[str, Any] = {"cleared": False, "skip_reason": ""}
 
     def mutate(entry: Dict[str, Any]) -> None:
+        stage = entry.get("stage") if isinstance(entry.get("stage"), dict) else {}
+        pending = entry.get("publish_pending") if isinstance(entry.get("publish_pending"), dict) else {}
+        had_pending = bool(pending or stage.get("kind") == "publish_pending")
+        if not had_pending:
+            outcome["cleared"] = False
+            return
+        if evidence and str(pending.get("evidence") or "") != str(evidence):
+            outcome["cleared"] = False
+            outcome["skip_reason"] = "pending_belongs_to_other_attempt"
+            return
         entry.pop("publish_pending", None)
-        current = entry.get("stage")
-        if isinstance(current, dict) and current.get("kind") == "publish_pending":
+        if isinstance(stage, dict) and stage.get("kind") == "publish_pending":
             entry.pop("staged_at", None)
             entry.pop("staged_sha256", None)
             entry.pop("stage", None)
+        outcome["cleared"] = True
 
     result = _update(project, number, mutate)
-    result.update({"chapter": number, "cleared": bool(result.get("recorded"))})
-    if reason:
+    cleared = bool(result.get("recorded")) and bool(outcome["cleared"])
+    result.update({"chapter": number, "cleared": cleared})
+    if outcome["skip_reason"]:
+        result["reason"] = outcome["skip_reason"]
+    elif reason and cleared:
         result["reason"] = str(reason)
     return result
 
@@ -347,10 +362,15 @@ def quality_advisory(project, chapter: int, *, content_sha256: str = "",
         ) if value]
         from . import quality  # local import: keep publication_state importable early
         rows = quality.history(project, number)
+        # P2-B01: A-local zero-AI heuristics are advisory only and must never
+        # satisfy or override the B-track publication quality gate.
+        b_rows = [
+            row for row in rows
+            if isinstance(row, dict)
+            and str(row.get("reviewer") or "").strip() not in ("", "A-local")
+        ]
         match = None
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
+        for row in b_rows:
             stored = str(row.get("version_id") or "")
             if stored and stored in keys:
                 match = row
@@ -358,8 +378,8 @@ def quality_advisory(project, chapter: int, *, content_sha256: str = "",
         if match is None:
             return {"available": True, "verdict": None, "total": None,
                     "version_id": None, "current_version_id": current_id,
-                    "stale": bool(rows), "gate": "unknown",
-                    "reason": "quality_stale" if rows else "quality_unreviewed"}
+                    "stale": bool(b_rows), "gate": "unknown",
+                    "reason": "quality_stale" if b_rows else "quality_unreviewed"}
         verdict = str(match.get("verdict") or "")
         return {"available": True, "verdict": verdict or None,
                 "total": match.get("total"), "version_id": match.get("version_id"),
@@ -373,22 +393,89 @@ def quality_advisory(project, chapter: int, *, content_sha256: str = "",
                 "verdict": None, "gate": "unknown"}
 
 
+def world_facts_binding(project, chapter: int, *, content_sha256: str = "") -> Dict[str, Any]:
+    """检查章节世界观事实门禁（P2-B07 / C3-01）。
+
+    未初始化 ``workbench.sqlite3`` 的旧项目返回 ``ok=True, available=False`` 保持兼容；
+    已启用世界状态引擎时，调用 ``world_state.facts_for_chapter`` 并拦截该章存在
+    ``conflicted`` / ``needs_review`` 或高危 ``pending_confirm`` 事实的发布。
+    """
+    try:
+        number = int(chapter)
+    except (TypeError, ValueError):
+        return {"ok": False, "available": False, "reason": "chapter_invalid", "blocking": []}
+    from . import workbench_db as wb
+    if not wb.db_path(project).exists():
+        return {"ok": True, "available": False, "reason": "world_state_not_initialized",
+                "active_count": 0, "blocking": []}
+    from . import world_state
+    try:
+        active = world_state.facts_for_chapter(project, number)
+        conflicted = world_state.facts_by_status(project, "conflicted")
+        needs_review = world_state.facts_by_status(project, "needs_review")
+        pending = world_state.facts_by_status(project, "pending_confirm")
+    except Exception as exc:  # noqa: BLE001 - fail-closed when world DB is corrupt
+        return {"ok": False, "available": False, "reason": "world_state_unavailable",
+                "error": type(exc).__name__, "blocking": []}
+
+    def _applies(fact: Dict[str, Any]) -> bool:
+        narr = fact.get("narrative_chapter")
+        v_from = fact.get("valid_from_chapter")
+        v_until = fact.get("valid_until_chapter")
+        if narr is not None and int(narr) == number:
+            return True
+        if v_from is not None or v_until is not None:
+            lo = int(v_from) if v_from is not None else 0
+            hi = int(v_until) if v_until is not None else 10**9
+            return lo <= number <= hi
+        return narr is None
+
+    blocking = []
+    for fact in conflicted + needs_review:
+        if _applies(fact):
+            blocking.append({
+                "fact_id": fact.get("fact_id"),
+                "status": fact.get("status"),
+                "subject": fact.get("subject"),
+                "predicate": fact.get("predicate"),
+                "object": fact.get("object"),
+            })
+    for fact in pending:
+        if _applies(fact) and str(fact.get("predicate") or "") in world_state.HIGH_RISK_PREDICATES:
+            blocking.append({
+                "fact_id": fact.get("fact_id"),
+                "status": fact.get("status"),
+                "subject": fact.get("subject"),
+                "predicate": fact.get("predicate"),
+                "object": fact.get("object"),
+            })
+    if blocking:
+        return {"ok": False, "available": True, "reason": "world_facts_conflict",
+                "active_count": len(active), "blocking": blocking}
+    return {"ok": True, "available": True, "active_count": len(active), "blocking": []}
+
+
 def review_binding(project, chapter: int, *, content_sha256: str, text: str) -> Dict[str, Any]:
     """校验回执是否绑定“这份正文 + 这个版本”，供 publish/submit 门禁使用。
 
     ``ok=False`` 的 reason 是稳定短码，可直接进 API 说明；不返回正文。
-    若 legacy 回执完全没有 review，则允许同版本、同正文的 v0.9 质量
-    ``pass`` 作为等效事实源（E-01G）；legacy 回执存在但结论不合格时仍按
-    legacy 结论拒绝，避免两套结论互相洗白。
+    若 legacy 回执完全没有 review，则允许同版本、同正文的 v0.9 B 轨质量
+    ``pass`` 作为等效事实源（E-01G）；A 轨本地启发式（A-local）绝不放行。
+    回执文件损坏或非对象 JSON 时一律 fail-closed 阻断（E-01F）。
     """
-    entry = chapter_receipt(project, chapter)
+    try:
+        entry = chapter_receipt(project, chapter, strict=True)
+    except ValueError as exc:
+        return {"ok": False, "reason": str(exc) or "receipts_corrupt"}
     review = entry.get("review")
     if not isinstance(review, dict):
         quality = quality_advisory(project, chapter, content_sha256=content_sha256)
-        if quality.get("gate") == "pass":
+        reviewer = str(quality.get("reviewer") or "").strip()
+        if quality.get("gate") == "pass" and reviewer not in ("", "A-local"):
             return {"ok": True,
                     "review": {"success": True, "review_decision": "pass",
                                "source": "quality.reviews",
+                               "reviewer": reviewer,
                                "version_id": quality.get("version_id"),
                                "total": quality.get("total")},
                     "version_id": quality.get("version_id"),

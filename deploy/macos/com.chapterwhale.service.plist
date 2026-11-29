@@ -1,5 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  安全说明（P4-D03）：
+  1. 仅允许安装为用户级 LaunchAgent（~/Library/LaunchAgents/），严禁作为 root LaunchDaemon 安装到 /Library/LaunchDaemons/。
+  2. 数据目录默认位于 /Users/Shared/chapter-whale，安装后必须执行 chmod 0700（或改为 ~/Library/Application Support/ChapterWhale/resident）；UMask=63（八进制 0077）确保新建正稿、配置与日志仅属主可读。
+  3. 如需进一步锁定解释器，请将 ProgramArguments[0] 替换为固定虚拟环境的 python3 绝对路径。
+-->
 <plist version="1.0">
 <dict>
   <key>Label</key>
@@ -52,6 +58,10 @@
 
   <key>ProcessType</key>
   <string>Background</string>
+
+  <!-- 八进制 0077（十进制 63）：限制新建数据、密钥配置与日志仅当前用户可读写。 -->
+  <key>UMask</key>
+  <integer>63</integer>
 
   <key>StandardOutPath</key>
   <string>/Users/Shared/chapter-whale/logs/launchd.out.log</string>

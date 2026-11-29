@@ -630,6 +630,9 @@ def create_approval(db_path=None, *, session_id: str, project_id: Optional[str],
     # author channel must claim it explicitly before the card can be resolved.
     capability = secrets.token_urlsafe(32)
     created_by = str(requester or "author")
+    # P2-B08: non-author cards start with an unclaimed sentinel hash so
+    # issue_capability() can enforce single-use claiming without schema changes.
+    stored_hash = _capability_hash(capability) if created_by == "author" else "__unclaimed__"
     initialize(db_path)
     with write_tx(db_path) as db:
         db.execute(
@@ -638,7 +641,7 @@ def create_approval(db_path=None, *, session_id: str, project_id: Optional[str],
             "status, created_at, capability_hash, created_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (approval_id, session_id, project_id, directive_id, int(directive_revision), task_id,
              kind, title, artifact_fingerprint, approved_scope_hash, expires, json.dumps(detail, ensure_ascii=False),
-             "pending", stamp, _capability_hash(capability), created_by),
+             "pending", stamp, stored_hash, created_by),
         )
     append_event(
         db_path, session_id=session_id, topic_id="default", project_id=project_id,
@@ -785,8 +788,10 @@ def issue_capability(db_path=None, approval_id: str = "") -> Dict[str, Any]:
     capability = secrets.token_urlsafe(32)
     stamp = now_iso()
     with write_tx(db_path) as db:
-        row = db.execute("SELECT status, expires_at FROM agent_approvals WHERE id=?",
-                         (approval_id,)).fetchone()
+        row = db.execute(
+            "SELECT status, expires_at, created_by, capability_hash FROM agent_approvals WHERE id=?",
+            (approval_id,),
+        ).fetchone()
         if not row:
             raise RoomError("approval_missing", status=404)
         if str(row["status"]) != "pending":
@@ -795,8 +800,19 @@ def issue_capability(db_path=None, approval_id: str = "") -> Dict[str, Any]:
             db.execute("UPDATE agent_approvals SET status='expired', resolved_at=? WHERE id=?",
                        (stamp, approval_id))
             raise RoomError("approval_expired", status=409)
-        db.execute("UPDATE agent_approvals SET capability_hash=? WHERE id=? AND status='pending'",
-                   (_capability_hash(capability), approval_id))
+        if str(row["created_by"] or "author") == "author":
+            raise RoomError("capability_not_claimable", status=403,
+                            detail={"message": "作者自建审批卡不可重复领用 capability"})
+        if str(row["capability_hash"] or "") != "__unclaimed__":
+            raise RoomError("capability_already_issued", status=409,
+                            detail={"message": "该审批卡的 capability 已被领用，禁止重复重铸"})
+        cur = db.execute(
+            "UPDATE agent_approvals SET capability_hash=? "
+            "WHERE id=? AND status='pending' AND created_by!='author' AND capability_hash='__unclaimed__'",
+            (_capability_hash(capability), approval_id),
+        )
+        if not cur.rowcount:
+            raise RoomError("capability_already_issued", status=409)
     return {"approval_id": approval_id, "capability": capability,
             "capability_delivery": "author_channel"}
 
@@ -812,9 +828,13 @@ def recreate_approval(db_path=None, approval_id: str = "", *, ttl_minutes: int =
         row = db.execute("SELECT * FROM agent_approvals WHERE id=?", (approval_id,)).fetchone()
     if not row:
         raise RoomError("approval_missing", status=404)
-    if str(row["status"]) == "pending":
+    status_val = str(row["status"] or "")
+    if status_val == "pending":
         raise RoomError("approval_already_pending", status=409,
                         detail={"message": "待审批卡无需重建；请直接审批或先作废"})
+    if status_val not in ("expired", "superseded"):
+        raise RoomError("approval_terminal_cannot_recreate", status=409,
+                        detail={"message": f"终态审批卡（{status_val}）禁止重建复活"})
     revision = int(row["directive_revision"] or 1)
     directive_id = row["directive_id"]
     if directive_id:
@@ -977,7 +997,6 @@ class BoundedBroadcaster:
         self._subscribers: Dict[str, Tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = {}
         self._filters: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
         self._last_seq: Dict[str, int] = {}
-        self._closed: set = set()
         self._lock = threading.RLock()
 
     def subscribe(self, loop: Optional[asyncio.AbstractEventLoop] = None,
@@ -987,7 +1006,6 @@ class BoundedBroadcaster:
         token = uuid.uuid4().hex
         queue: asyncio.Queue = asyncio.Queue(maxsize=self.maxsize)
         with self._lock:
-            self._closed.discard(token)
             self._subscribers[token] = (loop, queue)
             self._filters[token] = (project_id, session_id)
             self._last_seq[token] = 0
@@ -995,7 +1013,6 @@ class BoundedBroadcaster:
 
     def unsubscribe(self, token: str) -> None:
         with self._lock:
-            self._closed.add(token)
             self._subscribers.pop(token, None)
             self._filters.pop(token, None)
             self._last_seq.pop(token, None)
@@ -1010,7 +1027,7 @@ class BoundedBroadcaster:
         if not isinstance(seq, int) or seq <= 0:
             return
         with self._lock:
-            if token not in self._closed and token in self._subscribers:
+            if token in self._subscribers:
                 self._last_seq[token] = max(self._last_seq.get(token, 0), int(seq))
 
     def publish(self, event: Dict[str, Any]) -> int:
@@ -1033,7 +1050,7 @@ class BoundedBroadcaster:
                     continue
             def put(event=event, queue=queue, token=token):
                 with self._lock:
-                    if token in self._closed:
+                    if token not in self._subscribers:
                         return
                 try:
                     queue.put_nowait(event)

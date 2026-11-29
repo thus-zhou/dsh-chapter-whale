@@ -73,6 +73,9 @@ function bridge(port) {
       const request = {
         method,
         url,
+        // P4-D05：isLoopbackRemote 改为 fail-closed，夹具必须显式声明套接字对端，
+        // 否则会被作者通道守卫提前 403（真实服务端请求总是带 remoteAddress）。
+        socket: { remoteAddress: '127.0.0.1' },
         headers: {
           host: '127.0.0.1:62100',
           ...(token ? { 'x-novel-helper-token': TOKEN } : {}),

@@ -1,4 +1,4 @@
- 
+
 # projects_manager.py - 多项目管理服务
 import json
 import os
@@ -7,7 +7,7 @@ import threading
 import uuid
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Union
 from services.genre_catalog import canonical_genre_id, canonical_substyle_id
 from services.project_prompt_store import ensure_project_prompts
 
@@ -23,6 +23,119 @@ _PROJECTS_LOCK = threading.RLock()
 def _ensure_config_dir():
     """确保全局配置目录存在"""
     GLOBAL_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(GLOBAL_CONFIG_DIR, 0o700)
+        except OSError:
+            pass
+
+
+_POSIX_FORBIDDEN_ROOTS = (
+    "/etc", "/usr", "/bin", "/sbin", "/var", "/System", "/Library",
+    "/proc", "/sys", "/dev", "/boot", "/root", "/run", "/lib", "/lib64",
+)
+_SENSITIVE_HOME_DIRS = (".ssh", ".gnupg", ".aws", ".kube")
+
+
+def _get_allowed_workspace_roots() -> List[Path]:
+    """读取受管工作空间根目录白名单（NOVEL_HELPER_WORKS_ROOT / WEBNOVEL_WORKS_ROOT）。"""
+    roots: List[Path] = []
+    for env_name in ("NOVEL_HELPER_WORKS_ROOT", "WEBNOVEL_WORKS_ROOT"):
+        raw = (os.environ.get(env_name) or "").strip()
+        if not raw:
+            continue
+        for part in raw.split(os.pathsep):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                roots.append(Path(part).expanduser().resolve())
+            except OSError:
+                continue
+    return roots
+
+
+def _get_registered_project_paths() -> List[Path]:
+    """只读获取已登记项目路径集合（不触发自动发现写盘）。"""
+    if not PROJECTS_FILE.exists():
+        return []
+    try:
+        value = json.loads(PROJECTS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            return []
+        result: List[Path] = []
+        for item in value.get("projects", []):
+            if isinstance(item, dict) and item.get("path"):
+                try:
+                    result.append(Path(item["path"]).expanduser().resolve())
+                except OSError:
+                    continue
+        return result
+    except (OSError, ValueError):
+        return []
+
+
+def validate_project_root_path(path: Union[str, Path], *, allow_registered: bool = True) -> Path:
+    """统一校验项目根目录边界：拒绝符号链接、系统目录、敏感目录与白名单外路径。"""
+    raw_str = str(path or "").strip()
+    if not raw_str or "\0" in raw_str:
+        raise ValueError("项目路径无效")
+    raw_path = Path(raw_str).expanduser()
+    if raw_path.is_symlink():
+        raise ValueError("项目路径不能是符号链接目录")
+    try:
+        resolved = raw_path.resolve()
+    except OSError as exc:
+        raise ValueError(f"项目路径无法解析: {exc}") from None
+    if resolved.parent == resolved or resolved == Path(resolved.anchor):
+        raise ValueError("项目路径不能是磁盘根目录")
+    home_resolved = Path.home().resolve()
+    cwd_resolved = Path.cwd().resolve()
+    if resolved == home_resolved or resolved == cwd_resolved:
+        raise ValueError("项目路径不能是用户目录或当前工作目录")
+    if len(resolved.parts) < 3:
+        raise ValueError("项目路径层级过浅，拒绝作为项目根目录")
+
+    # 系统目录拦截（Windows + POSIX）
+    system_roots: List[Path] = []
+    for env_name in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+        value = os.environ.get(env_name)
+        if value:
+            try:
+                system_roots.append(Path(value).resolve())
+            except OSError:
+                pass
+    if os.name != "nt":
+        for posix_root in _POSIX_FORBIDDEN_ROOTS:
+            p_root = Path(posix_root)
+            system_roots.append(p_root)
+            try:
+                if p_root.exists():
+                    system_roots.append(p_root.resolve())
+            except OSError:
+                pass
+    for sys_root in system_roots:
+        if resolved == sys_root or resolved.is_relative_to(sys_root):
+            raise ValueError("项目路径不能位于系统目录")
+
+    # 拦截用户敏感目录（~/.ssh 等）
+    for sensitive in _SENSITIVE_HOME_DIRS:
+        s_dir = (home_resolved / sensitive).resolve()
+        if resolved == s_dir or resolved.is_relative_to(s_dir):
+            raise ValueError("项目路径不能位于敏感用户目录")
+
+    # 工作空间白名单校验（配置了 NOVEL_HELPER_WORKS_ROOT / WEBNOVEL_WORKS_ROOT 时强制生效）
+    allowed_roots = _get_allowed_workspace_roots()
+    if allowed_roots:
+        in_workspace = any(
+            resolved != allowed and resolved.is_relative_to(allowed)
+            for allowed in allowed_roots
+        )
+        is_registered = allow_registered and resolved in _get_registered_project_paths()
+        if not in_workspace and not is_registered:
+            raise ValueError("项目路径超出允许的工作空间根目录范围")
+
+    return resolved
 
 
 def _write_json_atomic(path: Path, data: Any) -> None:
@@ -66,7 +179,7 @@ def _load_projects_data() -> Dict[str, Any]:
             raise ValueError(
                 f"projects.json 损坏（已备份为 {backup.name}），请修复后重试；未覆盖现有项目登记"
             ) from exc
-    
+
     # 自动发现根目录项目 (兼容旧版本) - 仅当没有任何项目时
     if not data["projects"]:
         # 注意：此处不应盲目将根目录设为项目，除非它确实包含正文/大纲目录
@@ -82,7 +195,7 @@ def _load_projects_data() -> Dict[str, Any]:
                     name = "默认项目"
             except Exception:
                 name = "默认项目"
-            
+
             default_project = {
                 "id": str(uuid.uuid4()),
                 "name": name,
@@ -96,18 +209,18 @@ def _load_projects_data() -> Dict[str, Any]:
             if not data["current_project"]:
                 data["current_project"] = default_project["path"]
             _save_projects_data(data)
-            
+
     return data
 
 def find_project_by_path(path: Path) -> Optional[Dict[str, Any]]:
     """根据路径回溯查找所属项目"""
     data = _load_projects_data()
     path = path.expanduser().resolve()
-    
+
     # 尝试匹配路径或其父目录
     best_match = None
     max_len = -1
-    
+
     for p in data.get("projects", []):
         p_path = Path(p["path"]).expanduser().resolve()
         try:
@@ -118,7 +231,7 @@ def find_project_by_path(path: Path) -> Optional[Dict[str, Any]]:
                     best_match = p
         except ValueError:
             continue
-            
+
     return best_match
 
 def _save_projects_data(data: Dict[str, Any]):
@@ -188,9 +301,27 @@ def list_projects() -> List[Dict[str, Any]]:
             p["total_chapters"] = 0
             p["total_words"] = 0
 
-    # 如果有更新，保存回 projects.json
+    # 如果有更新，持锁重读并合并写回，避免与 create/delete/switch 并发覆盖
     if updated:
-        _save_projects_data(data)
+        synced_meta = {
+            p["id"]: (p.get("name"), p.get("genre"))
+            for p in projects if p.get("id")
+        }
+        with _PROJECTS_LOCK:
+            latest_data = _load_projects_data()
+            changed_in_lock = False
+            for item in latest_data.get("projects", []):
+                pid = item.get("id")
+                if pid in synced_meta:
+                    new_name, new_genre = synced_meta[pid]
+                    if new_name and new_name != item.get("name"):
+                        item["name"] = new_name
+                        changed_in_lock = True
+                    if new_genre and new_genre != item.get("genre"):
+                        item["genre"] = new_genre
+                        changed_in_lock = True
+            if changed_in_lock:
+                _save_projects_data(latest_data)
 
     return projects
 
@@ -208,9 +339,10 @@ def get_current_project() -> Optional[Dict[str, Any]]:
 
 def set_current_project(path: Path):
     """设置当前项目路径"""
+    validated = validate_project_root_path(path, allow_registered=True)
     with _PROJECTS_LOCK:
         data = _load_projects_data()
-        abs_path = str(path.expanduser().resolve())
+        abs_path = str(validated)
 
         # 确保保存为绝对路径
         data["current_project"] = abs_path
@@ -233,7 +365,10 @@ def get_current_project_path() -> Optional[Path]:
 
 def create_project(name: str, path: str, genre: str = "修仙", substyle: str = "") -> Dict[str, Any]:
     """新建项目"""
-    project_path = Path(path).expanduser().resolve()
+    try:
+        project_path = validate_project_root_path(path, allow_registered=False)
+    except ValueError as exc:
+        return {"error": str(exc)}
     genre = canonical_genre_id(genre) or "玄幻"
     substyle = canonical_substyle_id(genre, substyle)
 
@@ -303,8 +438,11 @@ def switch_project(project_id: str) -> Dict[str, Any]:
 
 def import_project(path: str) -> Dict[str, Any]:
     """导入现有项目"""
-    project_path = Path(path).expanduser().resolve()
-    if not project_path.exists():
+    try:
+        project_path = validate_project_root_path(path, allow_registered=True)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    if not project_path.exists() or not project_path.is_dir():
         return {"error": "路径不存在"}
 
     # 尝试读取项目信息
@@ -362,21 +500,19 @@ def import_project(path: str) -> Dict[str, Any]:
 
 
 def _deletion_problem(target: Path) -> str:
-    """递归删除前的安全校验，防止误删盘符根/用户目录/普通目录。"""
+    """递归删除前的安全校验，防止误删符号链接/盘符根/用户目录/系统目录/普通目录。"""
+    raw_target = target.expanduser()
+    if raw_target.is_symlink():
+        return "拒绝删除符号链接目录"
     try:
-        target = target.expanduser().resolve()
-    except OSError:
-        return "项目路径无法解析，拒绝删除"
-    if not target.is_dir():
+        resolved = validate_project_root_path(raw_target, allow_registered=True)
+    except ValueError as exc:
+        return f"拒绝删除：{exc}"
+    if not resolved.is_dir():
         return "项目目录不存在，未从列表移除"
-    if target.parent == target or target == Path(target.anchor):
-        return "拒绝删除磁盘根目录"
-    if target == Path.home().resolve() or target == Path.cwd().resolve():
-        return "拒绝删除用户目录或当前工作目录"
-    if len(target.parts) < 3:
-        return "拒绝删除层级过浅的目录"
-    if not (target / ".webnovel").is_dir():
-        return "拒绝删除：目录缺少 .webnovel 标记（可能不是小说项目）"
+    marker = resolved / ".webnovel"
+    if not marker.is_dir() or marker.is_symlink():
+        return "拒绝删除：目录缺少有效的 .webnovel 标记（可能不是小说项目）"
     return ""
 
 
@@ -390,12 +526,14 @@ def delete_project(project_id: str, delete_files: bool = False) -> Dict[str, Any
             removed = p
             if delete_files:
                 import shutil
-                target = Path(removed["path"])
+                target = Path(removed["path"]).expanduser()
                 problem = _deletion_problem(target)
                 if problem:
                     return {"error": problem}
+                if target.is_symlink():
+                    return {"error": "拒绝删除符号链接目录"}
                 try:
-                    shutil.rmtree(target.resolve())
+                    shutil.rmtree(target)
                 except Exception as exc:
                     # 删除失败时保留登记，避免“列表没了、文件还在”无法再管理
                     return {"error": f"文件删除失败，未从项目列表移除: {exc}"}

@@ -492,6 +492,13 @@ def polish_existing(project,chapter,min_words=0,preview=False):
         for record in bridge.load_manifest().get("books",{}).values():
             if Path(record.get("project_root","")).resolve()==project and record.get("chapters",{}).get(str(chapter),{}).get("status")=="published":
                 raise ValueError("已发布章节不自动改写，请在平台另行确认编辑流程")
+        try:
+            chapter_entry = publication_state.chapter_receipt(project, chapter, strict=True)
+        except ValueError as exc:
+            raise ValueError("回执文件损坏，拒绝自动改写") from exc
+        pub_block = chapter_entry.get("publish") if isinstance(chapter_entry.get("publish"), dict) else {}
+        if chapter_entry.get("published_sha256") or pub_block.get("sha256") or chapter_entry.get("publish_pending"):
+            raise ValueError("已发布或存在待核对写入的章节不自动改写，请在平台另行确认")
         files=[p for p,c in writer._chapter_files(project) if c==chapter]
         if len(files)!=1:raise ValueError("章节不存在或不唯一")
         source=files[0]
@@ -552,7 +559,8 @@ def polish_existing(project,chapter,min_words=0,preview=False):
         # publication layer; polishing only changes the review snapshot.
         publication_state._update(project, chapter, lambda entry: entry.update(receipt))
         receipts=writer.strict_json(receipts_path,{})
-        post=asyncio.run(writer._sync_committed_artifacts(executor,chapter,rewritten,receipt,receipts,receipts_path))
+        merged_receipt=receipts.get(str(chapter), receipt)
+        post=asyncio.run(writer._sync_committed_artifacts(executor,chapter,rewritten,merged_receipt,receipts,receipts_path))
         return {"status":"polished","chapter_id":chapter,
                 "post_save":post,"backup_saved":True,
                 "review_decision":(review or {}).get("review_decision") if isinstance(review,dict) else "",

@@ -745,39 +745,51 @@ def restore(root: Optional[Path] = None, source: Optional[Path] = None, *,
 def _restore_into(base: Path, source: Path, force: bool,
                   manifest: Dict[str, Any]) -> int:
     source_root = source.resolve()
+    base_root = base.resolve()
     items: List[tuple] = []
     contents = manifest.get("contents")
-    if isinstance(contents, list) and contents:
-        # Validate the whole manifest *before* writing anything: a corrupted
-        # or tampered backup must be refused instead of quietly restored
-        # (A-P3-06).
-        for entry in contents:
-            if not isinstance(entry, dict):
-                raise ValueError("备份清单条目无效")
-            relative = str(entry.get("path") or "")
-            candidate = Path(relative)
-            if (not relative or candidate.is_absolute() or ".." in candidate.parts
-                    or relative == "backup.json"):
-                raise ValueError(f"备份清单路径不安全：{relative}")
-            if entry.get("sha256") is None or entry.get("bytes") is None:
-                raise ValueError(f"备份清单缺少校验信息：{relative}")
-            path = source / relative
-            try:
-                path.resolve().relative_to(source_root)
-            except (OSError, ValueError):
-                raise ValueError(f"备份清单路径越界：{relative}") from None
-            if not path.is_file():
-                raise ValueError(f"备份文件缺失：{relative}")
-            data = path.read_bytes()
-            if len(data) != int(entry.get("bytes")) or _digest(data) != str(entry.get("sha256")):
-                raise ValueError(f"备份已损坏（哈希不符）：{relative}")
-            items.append((Path(relative), data))
-    else:
-        for path in sorted(source.rglob("*")):
-            if not path.is_file() or path.name == "backup.json":
-                continue
-            relative = path.relative_to(source)
-            items.append((relative, path.read_bytes()))
+    if not isinstance(contents, list):
+        raise ValueError("备份清单缺少 contents 校验表，拒绝无校验还原")
+    if not contents:
+        if manifest.get("files") == 0:
+            return 0
+        raise ValueError("备份清单 contents 为空，拒绝绕过完整性校验")
+    # Validate the whole manifest *before* writing anything: a corrupted
+    # or tampered backup must be refused instead of quietly restored
+    # (A-P3-06 / P2-B16).
+    for entry in contents:
+        if not isinstance(entry, dict):
+            raise ValueError("备份清单条目无效")
+        relative = str(entry.get("path") or "")
+        candidate = Path(relative)
+        if (not relative or candidate.is_absolute() or ".." in candidate.parts
+                or relative == "backup.json"):
+            raise ValueError(f"备份清单路径不安全：{relative}")
+        if entry.get("sha256") is None or entry.get("bytes") is None:
+            raise ValueError(f"备份清单缺少校验信息：{relative}")
+        path = source / relative
+        if path.is_symlink():
+            raise ValueError(f"备份文件禁止为符号链接：{relative}")
+        probe = path.parent
+        while probe != source and source in probe.parents:
+            if probe.is_symlink():
+                raise ValueError(f"备份目录包含符号链接：{relative}")
+            probe = probe.parent
+        try:
+            path.resolve().relative_to(source_root)
+        except (OSError, ValueError):
+            raise ValueError(f"备份清单路径越界：{relative}") from None
+        if not path.is_file():
+            raise ValueError(f"备份文件缺失：{relative}")
+        data = path.read_bytes()
+        if len(data) != int(entry.get("bytes")) or _digest(data) != str(entry.get("sha256")):
+            raise ValueError(f"备份已损坏（哈希不符）：{relative}")
+        target_out = base / relative
+        try:
+            target_out.resolve().relative_to(base_root)
+        except (OSError, ValueError):
+            raise ValueError(f"还原目标路径越界：{relative}") from None
+        items.append((Path(relative), data))
     # Refuse before touching any target so a half-restore cannot happen.
     for relative, _data in items:
         out = base / relative

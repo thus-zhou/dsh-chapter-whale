@@ -110,7 +110,21 @@ def _evidence_dir(project, name: str) -> Path:
 
 
 def _snapshot_path(project, digest: str) -> Path:
-    return _evidence_dir(project, "snapshots") / f"{digest}.txt"
+    value = str(digest or "")
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise AnnotationError("invalid_snapshot_id", status=400)
+    folder = _evidence_dir(project, "snapshots")
+    path = folder / f"{value}.txt"
+    try:
+        if path.is_symlink():
+            raise AnnotationError("unsafe_evidence_store", status=409)
+        resolved_folder = folder.resolve()
+        resolved_path = path.resolve()
+    except OSError as exc:
+        raise AnnotationError("unsafe_evidence_store", status=409) from exc
+    if resolved_path.parent != resolved_folder:
+        raise AnnotationError("invalid_snapshot_id", status=400)
+    return path
 
 
 def save_snapshot(project, text: str) -> str:
@@ -375,11 +389,12 @@ def list_annotations(project, chapter: int, *, against: str = "draft") -> Dict[s
                 item["relocated"] = {"status": "snapshot_missing", "reason": exc.code,
                                      "start": None, "end": None}
                 item["range"] = {"start": None, "end": None}
-                item["status"] = "relocated_needed"
+                if item.get("status") not in {"accepted", "rejected"}:
+                    item["status"] = "relocated_needed"
                 continue
             item["relocated"] = located
             item["range"] = {"start": located.get("start"), "end": located.get("end")}
-            if located["status"] == "relocated_needed":
+            if located["status"] == "relocated_needed" and item.get("status") not in {"accepted", "rejected"}:
                 item["status"] = "relocated_needed"
         else:
             item["range"] = None
@@ -477,24 +492,26 @@ def triage(project, chapter: int, annotations: Sequence[Dict[str, Any]]) -> Dict
     coupled: List[List[str]] = []
     independent: List[str] = []
     for index, (item, start, end, p_start, p_end) in enumerate(rows):
-        joined = False
+        conflict_hit = False
+        near_other = None
         for other_index in range(index):
             other, o_start, o_end, o_pstart, o_pend = rows[other_index]
             overlap = start < o_end and o_start < end
             near = abs(p_start - o_pstart) <= 3 or abs(p_end - o_pend) <= 3
             if overlap and item.get("instruction") != other.get("instruction"):
                 conflicts.append([other["id"], item["id"]])
-                joined = True
-                break
-            if near:
-                target = next((group for group in coupled if other["id"] in group), None)
-                if target is None:
-                    coupled.append([other["id"], item["id"]])
-                elif item["id"] not in target:
-                    target.append(item["id"])
-                joined = True
-                break
-        if not joined and not any(item["id"] in group for group in conflicts):
+                conflict_hit = True
+            elif near and near_other is None:
+                near_other = other
+        if conflict_hit:
+            continue
+        if near_other is not None:
+            target = next((group for group in coupled if near_other["id"] in group), None)
+            if target is None:
+                coupled.append([near_other["id"], item["id"]])
+            elif item["id"] not in target:
+                target.append(item["id"])
+        elif not any(item["id"] in group for group in conflicts):
             independent.append(item["id"])
     # ``coupled_batch`` members must not also appear in ``independent`` or an
     # outer orchestrator could execute them twice (B-21).
@@ -1070,16 +1087,28 @@ def _apply_hunks_impl(project, chapter: int, data: Dict[str, Any], *,
             if item["status"] in {"applied", "already_applied"}:
                 group_id = (chosen or {}).get("group_id")
                 if group_id:
+                    base_start = int(item.get("base_start", item.get("start")) or 0)
+                    base_end = int(item.get("base_end", item.get("end")) or 0)
+                    if base_start == base_end:
+                        overlap_sql = (
+                            "((char_start = char_end AND char_start = ?) "
+                            "OR (char_start <= ? AND ? < char_end))"
+                        )
+                        overlap_args = (base_start, base_start, base_start)
+                    else:
+                        overlap_sql = (
+                            "((char_start < ? AND ? < char_end) "
+                            "OR (char_start = char_end AND ? <= char_start AND char_start < ?))"
+                        )
+                        overlap_args = (base_end, base_start, base_start, base_end)
                     overlapped = [row[0] for row in db.execute(
                         "SELECT preview_id FROM annotation_hunks WHERE group_id=? AND id<>? "
-                        "AND status='pending' AND char_start < ? AND ? < char_end",
-                        (group_id, hunk_id, int(item.get("end") or 0), int(item.get("start") or 0)))]
+                        "AND status='pending' AND " + overlap_sql,
+                        (group_id, hunk_id, *overlap_args))]
                     db.execute(
                         "UPDATE annotation_hunks SET status='superseded', updated_at=? "
-                        "WHERE group_id=? AND id<>? AND status='pending' "
-                        "AND char_start < ? AND ? < char_end",
-                        (stamp, group_id, hunk_id,
-                         int(item.get("end") or 0), int(item.get("start") or 0)))
+                        "WHERE group_id=? AND id<>? AND status='pending' AND " + overlap_sql,
+                        (stamp, group_id, hunk_id, *overlap_args))
                     superseded_previews.update(value for value in overlapped if value)
         preview_ids = {row.get("preview_id") for row in rows if row.get("preview_id")}
         preview_ids |= superseded_previews

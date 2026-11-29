@@ -183,12 +183,12 @@ export function isLoopbackAuthority(authority) {
 }
 
 /**
- * 审计 C-44：Host 头可以被 LAN 客户端伪造成 127.0.0.1；真正的回环判定
- * 必须看套接字的对端地址。测试用的假 request 没有 socket，按本机处理。
+ * 审计 C-44 / P4-D05：Host 头可以被 LAN 客户端伪造成 127.0.0.1；真正的回环判定
+ * 必须看套接字的对端地址，缺少 remoteAddress 时按 fail-closed 拒绝。
  */
 export function isLoopbackRemote(request) {
   const address = request?.socket?.remoteAddress;
-  if (address === undefined || address === null) return true;
+  if (address === undefined || address === null || address === '') return false;
   const normalized = String(address).replace(/^::ffff:/i, '');
   return normalized === '127.0.0.1' || normalized === '::1';
 }
@@ -382,7 +382,6 @@ const WRITE_ROUTES = [
   'POST /api/ai/test',
   'POST /api/ai/roles/:role/test',
   'POST /api/ai/roles/test',
-  'GET /api/ai/providers',
   'POST /api/ai/providers',
   'PUT /api/ai/providers/:identity',
   'DELETE /api/ai/providers/:identity',
@@ -392,15 +391,11 @@ const WRITE_ROUTES = [
   'PUT /api/ai/bindings',
   'POST /api/ai/providers/migrate',
   'POST /api/ai/providers/dsh/import',
-  'GET /api/ai/free-channels',
   'POST /api/ai/free-channels/scan',
   'POST /api/ai/free-channels/import',
-  'GET /api/ai/role-checks',
   'PUT /api/settings',
   'PUT /api/costs/pricing',
-  'GET /api/free-model/status',
   'POST /api/free-model/start',
-  'GET /api/free-model/summary',
   'POST /api/free-model/refresh',
   'POST /api/free-model/rpc',
   'PUT /api/free-model/pool',
@@ -606,7 +601,7 @@ function ownsService(pid, health, config) {
   return spawnedMeta.healthPid === pid;
 }
 
-function terminateSpawnedTree(child, healthPid) {
+function terminateSpawnedTree(child, healthPid, sig = 'SIGTERM') {
   if (!child) return;
   if (process.platform === 'win32') {
     const pids = [child.pid];
@@ -631,17 +626,17 @@ function terminateSpawnedTree(child, healthPid) {
     return;
   }
   try {
-    process.kill(-child.pid, 'SIGTERM');
+    process.kill(-child.pid, sig);
   } catch {
     try {
-      child.kill('SIGTERM');
+      child.kill(sig);
     } catch {
       /* already exited */
     }
   }
   if (Number.isInteger(healthPid) && healthPid !== child.pid) {
     try {
-      process.kill(healthPid, 'SIGTERM');
+      process.kill(healthPid, sig);
     } catch {
       /* already exited */
     }
@@ -774,6 +769,13 @@ async function ensureStarted(config, signal) {
     if (signal?.aborted) return abortedResult();
     const logs = lastSpawnedLog(config);
     const died = child.exitCode !== null;
+    if (!died) {
+      terminateSpawnedTree(child, null);
+      if (spawnedChild === child) {
+        spawnedChild = null;
+        spawnedMeta = null;
+      }
+    }
     return {
       started: false,
       pid: child.pid,
@@ -843,11 +845,31 @@ async function stopService(config, signal) {
     }
     if (signal?.aborted) return { stopped: false, running: true, pid, aborted: true };
   }
+  if (process.platform !== 'win32') {
+    try {
+      terminateSpawnedTree(spawnedChild, pid, 'SIGKILL');
+    } catch {
+      /* already exited or cannot escalate */
+    }
+    const killDeadline = Date.now() + 2000;
+    while (Date.now() < killDeadline) {
+      await delay(200);
+      const afterKill = await probe(config, signal).catch(() => ({ running: true }));
+      if (!afterKill.running) {
+        if (spawnedChild) {
+          spawnedChild = null;
+          spawnedMeta = null;
+        }
+        return { stopped: true, running: false, pid, forced: true };
+      }
+      if (signal?.aborted) return { stopped: false, running: true, pid, aborted: true };
+    }
+  }
   return {
     stopped: false,
     running: true,
     pid,
-    error: `已发送 SIGTERM，但 ${Math.round(STOP_WAIT_MS / 1000)} 秒内仍未退出`,
+    error: `已发送 SIGTERM${process.platform !== 'win32' ? ' 并尝试 SIGKILL 兜底' : ''}，但 ${Math.round(STOP_WAIT_MS / 1000)} 秒内仍未退出`,
   };
 }
 
@@ -915,7 +937,13 @@ async function forward(request, response, config, context, targetPath, search) {
   // The manager refuses writes without its own marker. The marker is not a
   // credential: gate 4 already decided this exact method+path may mutate, and
   // gate 3 authenticated the caller. Only mutations carry it upstream.
-  if (!SAFE_METHODS.has(method)) headers['x-novel-helper'] = '1';
+  if (!SAFE_METHODS.has(method)) {
+    headers['x-novel-helper'] = '1';
+    // P4-D02 / B4-02: Authenticated local DSH panel writes (Gate 1–4 passed)
+    // carry the author-channel marker; Agent tool calls use requestUpstream()
+    // and never set this header.
+    headers['x-novel-author'] = '1';
+  }
 
   // 审计 C-41：监听器必须在 await readBody 之前注册。Node 26 在请求体
   // 读完时立即触发 request 'close'，旧实现注册太晚，客户端断开后上游仍跑。
@@ -1265,6 +1293,9 @@ function assertToolPath(path, method) {
   const segments = decoded.split('?')[0].split('/').filter(Boolean);
   if (segments.some((part) => part === '.' || part === '..' || part === '')) {
     throw new Error('path 不允许包含上级目录引用或空段');
+  }
+  if (segments.some((part) => part.includes('%') || part.includes('?'))) {
+    throw new Error('path 不允许包含二次编码或查询分隔符');
   }
   if (method === 'GET') {
     if (!allowsRead(segments)) throw new Error(`不支持的读取路径：${path}`);

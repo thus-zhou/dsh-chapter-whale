@@ -101,13 +101,23 @@ def _ensure(project, *, create: bool = True) -> bool:
             raise SchedulerError("db_unavailable", status=503,
                                  detail={"reason": type(exc).__name__}) from None
         return True
+    if not create:
+        # 审计 P1-A16：只读读路径绝不触发 ensure_schema/WAL 写操作；
+        # 只读打开并确认核心表存在即可直接读取归档库已有任务。
+        try:
+            with wb.connect(project, readonly=True) as db:
+                tables = {str(row[0]) for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('task_queue', 'task_pauses')")}
+        except sqlite3.Error as exc:
+            raise SchedulerError("db_unavailable", status=503,
+                                 detail={"reason": type(exc).__name__}) from None
+        return {"task_queue", "task_pauses"}.issubset(tables)
     from integration import maintenance
     try:
         maintenance.ensure_schema(project)
         wb.initialize(project)
     except sqlite3.Error as exc:
-        if not create and _is_readonly_error(exc):
-            return False
         raise SchedulerError("db_unavailable", status=503,
                              detail={"reason": type(exc).__name__}) from None
     return True
@@ -134,7 +144,7 @@ def _row_signature(item: Dict[str, Any]) -> str:
 
 
 def _blocker_edges(project) -> Dict[str, set]:
-    with wb.connect(project) as db:
+    with wb.connect(project, readonly=True) as db:
         edges: Dict[str, set] = {}
         for row in db.execute("SELECT task_id, blocked_by_json FROM task_queue"):
             try:
@@ -184,11 +194,20 @@ def _validate_blockers(project, task_id: str, blockers: List[str]) -> List[str]:
     return unique
 
 
-def _blocked_reason(project, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _get_with_db(project, task_id: str, db=None) -> Dict[str, Any]:
+    if db is not None:
+        row = db.execute("SELECT * FROM task_queue WHERE task_id=?", (task_id,)).fetchone()
+        if not row:
+            raise SchedulerError("task_missing", status=404)
+        return _row(row)
+    return get(project, task_id)
+
+
+def _blocked_reason(project, item: Dict[str, Any], *, db=None) -> Optional[Dict[str, Any]]:
     """Why ``_ready`` refuses this task; also surfaced by ``snapshot`` (C3-15)."""
     for blocker in item.get("blocked_by") or []:
         try:
-            other = get(project, blocker)
+            other = _get_with_db(project, blocker, db=db)
         except SchedulerError:
             return {"task_id": blocker, "reason": "missing", "action": "resubmit_blocker"}
         if other.get("state") == "failed":
@@ -242,7 +261,19 @@ def submit(project, payload: Dict[str, Any], *, priority: str = "P2",
     state = "pending"
     hold = None
     if parent_task_id:
+        if str(parent_task_id) == tid:
+            raise SchedulerError("invalid_parent_task", status=400)
         parent = get(project, parent_task_id)
+        seen_parents = {tid, str(parent_task_id)}
+        cursor = parent.get("parent_task_id")
+        while cursor:
+            if str(cursor) in seen_parents:
+                raise SchedulerError("invalid_parent_task", status=400)
+            seen_parents.add(str(cursor))
+            try:
+                cursor = get(project, str(cursor)).get("parent_task_id")
+            except SchedulerError:
+                break
         if parent.get("hold_amendment_id") and amendment_fallback == "wait":
             state = "held"
             hold = parent["hold_amendment_id"]
@@ -270,7 +301,7 @@ def submit(project, payload: Dict[str, Any], *, priority: str = "P2",
 def get(project, task_id: str) -> Dict[str, Any]:
     if not _ensure(project, create=False):
         raise SchedulerError("task_missing", status=404)
-    with wb.connect(project) as db:
+    with wb.connect(project, readonly=True) as db:
         row = db.execute("SELECT * FROM task_queue WHERE task_id=?", (task_id,)).fetchone()
     if not row:
         raise SchedulerError("task_missing", status=404)
@@ -282,14 +313,16 @@ def list_tasks(project, *, state: Optional[str] = None) -> List[Dict[str, Any]]:
         return []
     query = "SELECT * FROM task_queue" + (" WHERE state=?" if state else "") + \
             " ORDER BY CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, created_at"
-    with wb.connect(project) as db:
+    with wb.connect(project, readonly=True) as db:
         rows = db.execute(query, ((state,) if state else ())).fetchall()
     return [_row(row) for row in rows]
 
 
-def _paused(project, scope: str) -> bool:
-    with wb.connect(project) as db:
+def _paused(project, scope: str, *, db=None) -> bool:
+    if db is not None:
         return db.execute("SELECT 1 FROM task_pauses WHERE scope=?", (scope,)).fetchone() is not None
+    with wb.connect(project, readonly=True) as conn:
+        return conn.execute("SELECT 1 FROM task_pauses WHERE scope=?", (scope,)).fetchone() is not None
 
 
 def configure_global_pause(path, *, scope: str = "default") -> None:
@@ -335,26 +368,27 @@ def set_global_pause(paused: bool, reason: str = "", *, path=None) -> Dict[str, 
     target.parent.mkdir(parents=True, exist_ok=True)
     data = {"paused": bool(paused), "reason": str(reason or ""),
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    temporary = target.with_name(target.name + ".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    os.replace(temporary, target)
+    from fanqie_auto_publish import publication_safety as safety
+    safety.atomic_json(target, data)
     return {"status": "paused" if paused else "resumed", "scope": "global", **data}
 
 
-def _task_paused(project, item: Dict[str, Any], pause_path=None) -> bool:
+def _task_paused(project, item: Dict[str, Any], pause_path=None, *, db=None) -> bool:
     if global_paused(pause_path):
         return True
-    if _paused(project, "global") or _paused(project, "project:" + str(Path(project).resolve())):
+    if _paused(project, "global", db=db) or _paused(project, "project:" + str(Path(project).resolve()), db=db):
         return True
+    seen = set()
     task_id = item["task_id"]
-    while task_id:
-        if _paused(project, "task:" + task_id):
+    while task_id and task_id not in seen:
+        seen.add(task_id)
+        if _paused(project, "task:" + task_id, db=db):
             return True
         parent = item.get("parent_task_id")
         if not parent:
             break
         try:
-            item = get(project, parent)
+            item = _get_with_db(project, parent, db=db)
         except SchedulerError:
             break
         task_id = item["task_id"]
@@ -411,24 +445,27 @@ def resume(project, scope: str) -> Dict[str, Any]:
 def paused_scopes(project) -> List[Dict[str, Any]]:
     if not _ensure(project, create=False):
         return []
-    with wb.connect(project) as db:
+    with wb.connect(project, readonly=True) as db:
         rows = db.execute("SELECT * FROM task_pauses ORDER BY scope").fetchall()
     return [dict(row) for row in rows]
 
 
-def project_paused(project) -> bool:
+def project_paused(project, *, pause_path=None) -> bool:
     """True when this project's task queue is paused (project or global scope).
 
     审计 C-09：v0.8 的 ops/scheduler 在派发前也要看这里，否则「全站急停」
     只拦住一个没有消费者的 v0.9 队列。
     审计 C3-23：暂停表损坏/被锁时按“已暂停”处理（fail-closed），不能因为
     SQLite 错误让作者以为自动化仍在受控状态。
+    审计 P1-A28：同时检查全站急停文件 ``global_paused()``。
     """
+    if global_paused(pause_path):
+        return True
     target = Path(project)
     if not target.is_dir() or not wb.db_path(target).exists():
         return False
     try:
-        with wb.connect(target) as db:
+        with wb.connect(target, readonly=True) as db:
             row = db.execute("SELECT 1 FROM task_pauses WHERE scope IN ('global', ?) LIMIT 1",
                              ("project:" + str(target.resolve()),)).fetchone()
     except sqlite3.Error:
@@ -451,14 +488,14 @@ def _hold_active(item: Dict[str, Any]) -> bool:
     return str(item.get("amendment_fallback") or "wait") != "continue"
 
 
-def _ready(project, item: Dict[str, Any], pause_path=None) -> bool:
+def _ready(project, item: Dict[str, Any], pause_path=None, *, db=None) -> bool:
     if item["state"] != "pending":
         return False
     if _hold_active(item):
         return False
-    if _blocked_reason(project, item) is not None:
+    if _blocked_reason(project, item, db=db) is not None:
         return False
-    return not _task_paused(project, item, pause_path=pause_path)
+    return not _task_paused(project, item, pause_path=pause_path, db=db)
 
 
 def claim(project, owner: str, *, max_slots: int = 4, lease_seconds: float = LEASE_SECONDS,
@@ -479,7 +516,7 @@ def claim(project, owner: str, *, max_slots: int = 4, lease_seconds: float = LEA
             "WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, created_at")]
         chosen = None
         for item in candidates:
-            if not _ready(project, item, pause_path=pause_path):
+            if not _ready(project, item, pause_path=pause_path, db=db):
                 continue
             if item["priority"] == "P2" and p2_running >= max(0, max_slots - 1):
                 continue
@@ -618,9 +655,9 @@ def fail(project, task_id: str, *, owner: str = "", error: str = "",
         return item
     if item.get("state") not in {"running", "committing"}:
         raise SchedulerError("task_not_running", status=409)
-    # 审计 C-33：调用者必须持有该租约，否则任何人都能打断别人的任务。
+    # 审计 C-33 / P1-A11：调用者必须提供且持有该租约，空 owner 不得绕过校验。
     expected_owner = str(item.get("lease_owner") or "")
-    if owner and owner != expected_owner:
+    if not owner or owner != expected_owner:
         raise SchedulerError("lease_owner_mismatch")
     state = "pending" if int(item.get("attempts") or 0) < int(max_attempts) else "failed"
     with wb.write_tx(project) as db:
@@ -654,7 +691,7 @@ def recover(project, *, max_attempts: int = MAX_ATTEMPTS) -> List[Dict[str, Any]
     """
     _ensure(project)
     rows = []
-    with wb.connect(project) as db:
+    with wb.connect(project, readonly=True) as db:
         expired = [dict(row) for row in db.execute(
             "SELECT * FROM task_queue WHERE state='running' AND lease_expires IS NOT NULL "
             "AND lease_expires < ?", (_now(),))]
@@ -754,7 +791,7 @@ def release_amendment(project, amendment_id: str) -> Dict[str, Any]:
     released = []
     if not _ensure(project, create=False):
         return {"status": "released", "amendment_id": amendment_id, "released_task_ids": []}
-    with wb.connect(project) as db:
+    with wb.connect(project, readonly=True) as db:
         rows = [dict(row) for row in db.execute(
             "SELECT task_id, state FROM task_queue WHERE hold_amendment_id=? "
             "AND (state='held' OR hold_requested=1 OR amendment_fallback='continue')",

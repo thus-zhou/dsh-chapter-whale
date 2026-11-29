@@ -235,7 +235,12 @@ def dashboard(project, *, limit: int = 200, offset: int = 0) -> Dict[str, Any]:
     # 审计 C3-27：averages/reviewed 必须是全书聚合，不能随分页窗口变化。
     # stale 判定对全书只做一次，窗口渲染直接复用。
     stale_by_chapter: Dict[int, bool] = {}
-    full_rows = []
+    b_track_rows = []
+    local_checked = 0
+    b_track_reviewed = 0
+    passed_count = 0
+    blocked_count = 0
+    revise_count = 0
     for chapter in order:
         row = latest.get(chapter)
         if not row:
@@ -245,12 +250,24 @@ def dashboard(project, *, limit: int = 200, offset: int = 0) -> Dict[str, Any]:
         stale = bool(current_key and stored_key != current_key)
         stale_by_chapter[chapter] = stale
         if not stale:
+            reviewer_name = str(row.get("reviewer") or "").strip()
+            if reviewer_name in ("", "A-local"):
+                local_checked += 1
+                continue
+            b_track_reviewed += 1
+            verdict_val = str(row.get("verdict") or "")
+            if verdict_val == "pass":
+                passed_count += 1
+            elif verdict_val == "block":
+                blocked_count += 1
+            elif verdict_val == "revise":
+                revise_count += 1
             try:
                 scores = json.loads(row.get("scores_json") or "{}")
             except ValueError:
                 scores = {}
             if isinstance(scores, dict):
-                full_rows.append(scores)
+                b_track_rows.append(scores)
     window = order[offset:offset + limit]
     chapters = []
     for chapter in window:
@@ -283,11 +300,14 @@ def dashboard(project, *, limit: int = 200, offset: int = 0) -> Dict[str, Any]:
         item["flags"] = [DIMENSION_LABELS[dim] for dim in DIMENSIONS
                          if item["scores"].get(dim, 100) < THRESHOLD]
         chapters.append(item)
-    averages = {dim: round(sum(row.get(dim, 0) for row in full_rows) / max(1, len(full_rows)), 2)
+    averages = {dim: round(sum(row.get(dim, 0) for row in b_track_rows) / max(1, len(b_track_rows)), 2)
                 for dim in DIMENSIONS}
     return {"chapters": chapters, "averages": averages,
             "labels": DIMENSION_LABELS, "weights": dict(WEIGHTS),
-            "reviewed": len(full_rows), "unreviewed": max(0, total_chapters - len(full_rows)),
+            "reviewed": b_track_reviewed, "b_track_reviewed": b_track_reviewed,
+            "local_checked": local_checked, "passed": passed_count,
+            "blocked": blocked_count, "revise": revise_count,
+            "unreviewed": max(0, total_chapters - b_track_reviewed),
             "total": total_chapters, "total_chapters": total_chapters,
             "returned": len(chapters), "offset": offset, "limit": limit,
             "truncated": offset + len(chapters) < total_chapters}

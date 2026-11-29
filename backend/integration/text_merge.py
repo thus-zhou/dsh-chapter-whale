@@ -142,11 +142,9 @@ def relocate_anchor(base_text: str, current_text: str, anchor: Dict[str, Any]) -
             return {"status": "exact", "start": start, "end": end, "score": 1.0,
                     "level": 1, "quote": quote}
 
-    prefix_a, suffix_a = context_of(base, start, end)
-    anchor["prefix_ctx"] = anchor.get("prefix_ctx") or prefix_a
-    anchor["suffix_ctx"] = anchor.get("suffix_ctx") or suffix_a
-    prefix_a = str(anchor.get("prefix_ctx") or prefix_a)
-    suffix_a = str(anchor.get("suffix_ctx") or suffix_a)
+    fallback_prefix, fallback_suffix = context_of(base, start, end)
+    prefix_a = str(anchor.get("prefix_ctx") or fallback_prefix)
+    suffix_a = str(anchor.get("suffix_ctx") or fallback_suffix)
 
     # Level 2a: map through an unchanged block.
     mapped = _map_range(base, current, start, end)
@@ -157,7 +155,7 @@ def relocate_anchor(base_text: str, current_text: str, anchor: Dict[str, Any]) -
             score = context_similarity(prefix_a, suffix_a, p_b, s_b)
             # Diff-mapping through an unchanged block is strong evidence; the
             # 0.78 threshold is reserved for free-text candidate search below.
-            if score >= 0.5 or not str(anchor.get("prefix_ctx") or anchor.get("suffix_ctx") or ""):
+            if score >= 0.5 or not (prefix_a or suffix_a):
                 return {"status": "relocated", "start": m_start, "end": m_end,
                         "score": score, "level": 2, "quote": quote}
 
@@ -248,7 +246,7 @@ def _overlaps(start: int, end: int, ranges: Iterable[Tuple[int, int]]) -> bool:
                 if start == left:
                     return True
                 continue
-            if left <= start < max(right, left + 1):
+            if start <= left < end:
                 return True
             continue
         if start == end:
@@ -410,12 +408,12 @@ def apply_hunks(base_text: str, current_text: str, hunks: Sequence[Dict[str, Any
     current = normalize_lf(current_text)
     intermediate = build_intermediate_base(base, already_applied, ledger=ledger,
                                            base_snapshot_id=base_snapshot_id)
-    # Author-independent change ΔU = diff(B' → U), expressed as base coordinates.
+    # Author-independent change ΔU = diff(B' → U), expressed in current (U) coordinates.
     delta_ranges = []
-    for tag, i1, i2, _j1, _j2 in difflib.SequenceMatcher(
+    for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(
             None, to_codepoints(intermediate), to_codepoints(current), autojunk=False).get_opcodes():
         if tag != "equal":
-            delta_ranges.append((i1, i2))
+            delta_ranges.append((j1, j2))
     if author_windows:
         delta_ranges.extend((int(a), int(b)) for a, b in author_windows)
 

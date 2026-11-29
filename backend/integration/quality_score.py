@@ -28,6 +28,8 @@ ALIASES = {
 DEFAULT_WEIGHTS = {"setting": 15, "plot": 20, "character": 15, "prose": 15, "dialogue": 15, "style": 20}
 DEFAULT_TOTAL = 85
 DEFAULT_ITEM = 70
+CORE_DIMENSIONS = frozenset({"setting", "plot", "prose"})
+MAX_NOT_APPLICABLE = 2
 SEVERITIES = ("critical", "high", "advisory")
 SEVERITY_ALIASES = {
     "critical": "critical", "严重": "critical", "阻断": "critical", "致命": "critical", "p0": "critical",
@@ -99,7 +101,8 @@ def _balanced_object(text):
     start = text.find("{")
     while start != -1:
         depth = 0
-        for index in range(start, len(text)):
+        index = start
+        while index < len(text):
             char = text[index]
             if char == '"':
                 index += 1
@@ -112,6 +115,7 @@ def _balanced_object(text):
                 if depth == 0:
                     yield text[start:index + 1]
                     break
+            index += 1
         start = text.find("{", start + 1)
 
 
@@ -168,8 +172,9 @@ def extract(payload):
             result["scores"][key] = score
     for name in source.get("not_applicable") or []:
         key = _dimension_key(name)
-        if key and key not in result["scores"]:
-            result["not_applicable"].append(key)
+        if key and key not in result["scores"] and key not in result["not_applicable"]:
+            if key not in CORE_DIMENSIONS and len(result["not_applicable"]) < MAX_NOT_APPLICABLE:
+                result["not_applicable"].append(key)
     for item in source.get("issues") or []:
         if not isinstance(item, dict):
             continue
@@ -214,9 +219,11 @@ def compute(payload, values=None):
     values = settings() if values is None else values
     parsed = extract(payload) if not (isinstance(payload, dict) and "scores" in payload and "format" in payload) else payload
     scores = dict(parsed.get("scores") or {})
-    applicable = [key for key, _ in DIMENSIONS if key in parsed.get("not_applicable", []) or key in scores]
+    raw_na = [key for key in (parsed.get("not_applicable") or [])
+              if key not in CORE_DIMENSIONS and key not in scores][:MAX_NOT_APPLICABLE]
+    applicable = [key for key, _ in DIMENSIONS if key in raw_na or key in scores]
     scored = [key for key, _ in DIMENSIONS if key in scores]
-    missing = [key for key, _ in DIMENSIONS if key not in scores and key not in parsed.get("not_applicable", [])]
+    missing = [key for key, _ in DIMENSIONS if key not in scores and key not in raw_na]
     weight_sum = sum(values["weights"][key] for key in scored)
     total = None
     if scored and weight_sum > 0:
@@ -229,7 +236,7 @@ def compute(payload, values=None):
         "scores": {key: scores[key] for key in scored},
         "names": {key: NAMES[key] for key in scored},
         "missing": missing,
-        "not_applicable": list(parsed.get("not_applicable") or []),
+        "not_applicable": list(raw_na),
         "incomplete": bool(missing),
         "complete": not missing and bool(scored),
         "issues": parsed.get("issues", []),

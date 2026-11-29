@@ -1,4 +1,4 @@
-﻿"""版本历史、最佳版本推荐与恢复（离线，不调用模型）。"""
+"""版本历史、最佳版本推荐与恢复（离线，不调用模型）。"""
 from __future__ import annotations
 
 import tempfile

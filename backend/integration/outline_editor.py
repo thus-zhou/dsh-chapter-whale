@@ -655,86 +655,112 @@ def write_file(project, filename: str, *, content: str, revision: Optional[str] 
                 raise OutlineError("outline_conflict", status=409,
                                    detail={"current_revision": current_rev})
             _backup(project, path)
-            old_visible, old_plan = _strip_plan_comment(_decode(current_raw))
-            old_numbers = {row["id"] for row in _parse_visible(old_visible)}
-            new_rows = _parse_visible(normalized)
-            if not new_rows and old_numbers:
-                raise OutlineError("missing_chapter_headings", status=409,
-                                   detail={"missing_chapters": sorted(old_numbers)})
-            new_numbers = {row["id"] for row in new_rows}
-            removed = sorted(old_numbers - new_numbers)
-            confirmed = {int(x) for x in (confirm_removed_chapters or [])}
-            missing = [number for number in removed if number not in confirmed]
-            if missing:
-                raise OutlineError("missing_chapter_headings", status=409,
-                                   detail={"missing_chapters": missing})
-            meta = load_meta(project)
-            meta["_project"] = str(project)
-            chapters, _ = _merge_chapters(meta)
-            tombstones = _tombstones(old_plan)
-            stamp = _now()
-            payload_chapters = []
-            for row in new_rows:
-                key = str(row["id"])
-                old_item = next((item for item in _chapter_items((old_plan or {}).get("chapters"))
-                                 if isinstance(item, dict) and str(item.get("id")) == key), {})
-                if old_item.get("deleted"):
-                    # Re-adding a deleted chapter must outrank *every* stale
-                    # tombstone copy (the same file, a synced duplicate, or a
-                    # merged index); equal revs used to delete it again
-                    # (A-P2-09).
-                    rev = max(
-                        int(old_item.get("chapter_rev") or 0),
-                        int((chapters.get(key) or {}).get("chapter_rev") or 0),
-                        _max_tombstone_rev(project, row["id"]),
-                    ) + 1
+            is_ai_plan = path.name.startswith("AI规划-")
+            if not is_ai_plan:
+                # 审计 P1-A02：手工大纲（如 总纲.md / 卷一.md）不含章节标题，
+                # 必须原样保留正文写回，绝不套用 AI 规划章节重构或清空全文。
+                raw_out = normalized.encode("utf-8")
+                if len(raw_out) > MAX_FILE_BYTES:
+                    raise OutlineError("outline_too_large", status=413)
+                temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+                try:
+                    with temporary.open("xb") as stream:
+                        stream.write(raw_out)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    safety.replace_with_retry(temporary, path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                response = {"status": "saved", "name": path.name, "revision": _revision_of(path),
+                            "chapter_revs": {}, "tombstones": [], "removed_chapters": [],
+                            "plan": None, "op_id": op_id}
+            else:
+                old_visible, old_plan = _strip_plan_comment(_decode(current_raw))
+                old_numbers = {row["id"] for row in _parse_visible(old_visible)}
+                new_rows = _parse_visible(normalized)
+                if not new_rows and old_numbers:
+                    raise OutlineError("missing_chapter_headings", status=409,
+                                       detail={"missing_chapters": sorted(old_numbers)})
+                new_numbers = {row["id"] for row in new_rows}
+                removed = sorted(old_numbers - new_numbers)
+                confirmed = {int(x) for x in (confirm_removed_chapters or [])}
+                missing = [number for number in removed if number not in confirmed]
+                if missing:
+                    raise OutlineError("missing_chapter_headings", status=409,
+                                       detail={"missing_chapters": missing})
+                meta = load_meta(project)
+                meta["_project"] = str(project)
+                chapters, _ = _merge_chapters(meta)
+                tombstones = _tombstones(old_plan)
+                stamp = _now()
+                payload_chapters = []
+                for row in new_rows:
+                    key = str(row["id"])
+                    old_item = next((item for item in _chapter_items((old_plan or {}).get("chapters"))
+                                     if isinstance(item, dict) and str(item.get("id")) == key), {})
+                    if old_item.get("deleted"):
+                        # Re-adding a deleted chapter must outrank *every* stale
+                        # tombstone copy (the same file, a synced duplicate, or a
+                        # merged index); equal revs used to delete it again
+                        # (A-P2-09).
+                        rev = max(
+                            int(old_item.get("chapter_rev") or 0),
+                            int((chapters.get(key) or {}).get("chapter_rev") or 0),
+                            _max_tombstone_rev(project, row["id"]),
+                        ) + 1
+                    else:
+                        rev = max(_chapter_rev(old_plan, row["id"]),
+                                  int((chapters.get(key) or {}).get("chapter_rev") or 0)) + 1
+                    payload_chapters.append({
+                        "id": row["id"], "title": row["title"], "outline": row["outline"],
+                        "key_scene": bool((chapters.get(key) or {}).get("key_scene")),
+                        "chapter_rev": rev, "outline_sha256": _sha(row["outline"]),
+                        "author_edited": True,
+                    })
+                for number in confirmed:
+                    if number in old_numbers:
+                        tombstones[number] = {"id": number, "deleted": True,
+                                              "chapter_rev": _chapter_rev(old_plan, number) + 1}
+                for number, item in tombstones.items():
+                    if number not in new_numbers:
+                        payload_chapters.append(item)
+                payload = {
+                    "schema_version": 2,
+                    "chapters": payload_chapters,
+                    "meta_revision": int(meta.get("meta_revision") or 0),
+                    "updated_at": stamp,
+                }
+                if new_rows:
+                    first_heading = _PLAN_HEADING.search(normalized)
+                    preamble = normalized[:first_heading.start()].rstrip("\n") if first_heading else ""
+                    body = "\n\n".join(
+                        f"## 第{row['id']}章 {row['title']}".rstrip() + "\n" + row["outline"]
+                        for row in new_rows
+                    ).rstrip()
+                    visible = ((preamble + "\n\n" + body) if preamble else body) + "\n"
                 else:
-                    rev = max(_chapter_rev(old_plan, row["id"]),
-                              int((chapters.get(key) or {}).get("chapter_rev") or 0)) + 1
-                payload_chapters.append({
-                    "id": row["id"], "title": row["title"], "outline": row["outline"],
-                    "key_scene": bool((chapters.get(key) or {}).get("key_scene")),
-                    "chapter_rev": rev, "outline_sha256": _sha(row["outline"]),
-                    "author_edited": True,
-                })
-            for number in confirmed:
-                if number in old_numbers:
-                    tombstones[number] = {"id": number, "deleted": True,
-                                          "chapter_rev": _chapter_rev(old_plan, number) + 1}
-            for number, item in tombstones.items():
-                if number not in new_numbers:
-                    payload_chapters.append(item)
-            payload = {
-                "schema_version": 2,
-                "chapters": payload_chapters,
-                "meta_revision": int(meta.get("meta_revision") or 0),
-                "updated_at": stamp,
-            }
-            visible = "\n\n".join(
-                f"## 第{row['id']}章 {row['title']}".rstrip() + "\n" + row["outline"]
-                for row in new_rows
-            ).rstrip() + "\n"
-            comment = "<!-- novel-plan:" + json.dumps(payload, ensure_ascii=False).replace("-->", "--\\u003e") + " -->\n\n"
-            if len((comment + visible).encode("utf-8")) > MAX_FILE_BYTES:
-                raise OutlineError("outline_too_large", status=413)
-            temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-            try:
-                with temporary.open("xb") as stream:
-                    stream.write((comment + visible).encode("utf-8"))
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                safety.replace_with_retry(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
-            # 权威 .md 已落盘，再刷新派生索引；若此处崩溃，recover_plan 从 .md 重建。
-            meta.pop("_project", None)
-            if not _story_plan_path(project).is_file():
-                meta["plan_revision"] = int(meta.get("meta_revision") or 0)
-            rebuild = recover_plan(project, persist=True)
-        response = {"status": "saved", "name": path.name, "revision": _revision_of(path),
-                    "chapter_revs": {str(c["id"]): c["chapter_rev"] for c in payload_chapters if not c.get("deleted")},
-                    "tombstones": sorted(tombstones), "removed_chapters": removed,
-                    "plan": rebuild, "op_id": op_id}
+                    visible = normalized
+                comment = "<!-- novel-plan:" + json.dumps(payload, ensure_ascii=False).replace("-->", "--\\u003e") + " -->\n\n"
+                if len((comment + visible).encode("utf-8")) > MAX_FILE_BYTES:
+                    raise OutlineError("outline_too_large", status=413)
+                temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+                try:
+                    with temporary.open("xb") as stream:
+                        stream.write((comment + visible).encode("utf-8"))
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    safety.replace_with_retry(temporary, path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                # 权威 .md 已落盘，再刷新派生索引；若此处崩溃，recover_plan 从 .md 重建。
+                meta.pop("_project", None)
+                if not _story_plan_path(project).is_file():
+                    meta["plan_revision"] = int(meta.get("meta_revision") or 0)
+                rebuild = recover_plan(project, persist=True)
+                response = {"status": "saved", "name": path.name, "revision": _revision_of(path),
+                            "chapter_revs": {str(c["id"]): c["chapter_rev"] for c in payload_chapters if not c.get("deleted")},
+                            "tombstones": sorted(tombstones), "removed_chapters": removed,
+                            "plan": rebuild, "op_id": op_id}
     except Exception:
         if op:
             try:

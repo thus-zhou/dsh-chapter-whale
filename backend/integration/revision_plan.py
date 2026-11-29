@@ -149,7 +149,8 @@ def check_scope(before: str, after: str, patch_report: Optional[Dict[str, Any]],
     report = patch_report if isinstance(patch_report, dict) else {}
     applied = report.get("applied") if isinstance(report.get("applied"), list) else []
     if edits is not None:
-        _, applied = apply_edits(before, edits)
+        _, edit_report = apply_edits(before, edits)
+        applied = edit_report.get("applied") if isinstance(edit_report, dict) and isinstance(edit_report.get("applied"), list) else []
     if not applied:
         return {"ok": False, "reason": "no_applicable_edit"}
     if body_digest(before) == body_digest(after):
@@ -308,7 +309,19 @@ def previews_dir(project) -> Path:
 
 
 def _preview_path(project, chapter: int, preview_id: str) -> Path:
-    return previews_dir(project) / f"{int(chapter):04d}-{preview_id}.json"
+    safe_id = chapter_versions._require_id(str(preview_id or ""), "invalid_preview_id")
+    folder = previews_dir(project)
+    path = folder / f"{int(chapter):04d}-{safe_id}.json"
+    try:
+        if path.is_symlink():
+            raise chapter_versions.VersionConflict("invalid_preview_id")
+        resolved_folder = folder.resolve()
+        resolved_path = path.resolve()
+    except OSError as exc:
+        raise chapter_versions.VersionConflict("invalid_preview_id") from exc
+    if resolved_path.parent != resolved_folder:
+        raise chapter_versions.VersionConflict("invalid_preview_id")
+    return path
 
 
 def save_preview(project, chapter: int, before: str, after: str, *, base_sha256: Optional[str] = None,

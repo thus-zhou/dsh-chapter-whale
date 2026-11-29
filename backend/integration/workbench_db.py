@@ -116,8 +116,42 @@ def _backoff(attempt: int) -> None:
 
 @contextmanager
 def connect(project, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
-    """Open one configured connection; never share a connection across threads."""
+    """Open one configured connection; never share a connection across threads.
+
+    审计 P1-A10：``readonly=True`` 时绝不创建目录或数据库文件，也不执行会改写
+    文件头的 ``PRAGMA journal_mode=WAL``，改用 SQLite URI ``?mode=ro`` 只读打开。
+    """
     path = db_path(project)
+    if readonly:
+        if not path.is_file():
+            raise sqlite3.OperationalError("unable to open database file")
+        base_uri = path.resolve(strict=False).as_uri()
+        db = sqlite3.connect(base_uri + "?mode=ro", uri=True, timeout=15.0, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA busy_timeout=15000")
+            db.execute("PRAGMA query_only=ON")
+            try:
+                db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            except sqlite3.OperationalError as exc:
+                text = str(exc).lower()
+                if any(tok in text for tok in ("readonly", "read-only", "unable to open")):
+                    db.close()
+                    db = sqlite3.connect(
+                        base_uri + "?mode=ro&immutable=1",
+                        uri=True,
+                        timeout=15.0,
+                        isolation_level=None,
+                    )
+                    db.row_factory = sqlite3.Row
+                    db.execute("PRAGMA busy_timeout=15000")
+                    db.execute("PRAGMA query_only=ON")
+                else:
+                    raise
+            yield db
+        finally:
+            db.close()
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(str(path), timeout=15.0, isolation_level=None)
     db.row_factory = sqlite3.Row
@@ -133,8 +167,6 @@ def connect(project, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
         db.execute("PRAGMA busy_timeout=15000")
         db.execute("PRAGMA synchronous=NORMAL")
         db.execute("PRAGMA foreign_keys=ON")
-        if readonly:
-            db.execute("PRAGMA query_only=ON")
         yield db
     finally:
         db.close()
@@ -628,7 +660,11 @@ def _ensure(project) -> None:
 
 def _meta(project, key: str, default: Optional[str] = None) -> Optional[str]:
     _ensure(project)
-    with connect(project) as db:
+    frame = _active_frame(project)
+    if frame is not None:
+        row = frame["db"].execute("SELECT value FROM workbench_meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else default
+    with connect(project, readonly=True) as db:
         row = db.execute("SELECT value FROM workbench_meta WHERE key=?", (key,)).fetchone()
     return row[0] if row else default
 
@@ -656,8 +692,12 @@ def ensure_chapter_meta(project, chapter: int) -> Dict[str, Any]:
     if chapter <= 0:
         raise ValueError("chapter_number_invalid")
     _ensure(project)
-    with connect(project) as db:
-        row = db.execute("SELECT * FROM chapter_meta WHERE chapter_id=?", (chapter,)).fetchone()
+    frame = _active_frame(project)
+    if frame is not None:
+        row = frame["db"].execute("SELECT * FROM chapter_meta WHERE chapter_id=?", (chapter,)).fetchone()
+    else:
+        with connect(project, readonly=True) as db:
+            row = db.execute("SELECT * FROM chapter_meta WHERE chapter_id=?", (chapter,)).fetchone()
     if row:
         return dict(row)
     stamp = now_iso()
@@ -678,7 +718,10 @@ def chapter_uid(project, chapter: int) -> str:
 
 def list_chapter_meta(project) -> List[Dict[str, Any]]:
     _ensure(project)
-    with connect(project) as db:
+    frame = _active_frame(project)
+    if frame is not None:
+        return [dict(r) for r in frame["db"].execute("SELECT * FROM chapter_meta ORDER BY chapter_id")]
+    with connect(project, readonly=True) as db:
         return [dict(r) for r in db.execute("SELECT * FROM chapter_meta ORDER BY chapter_id")]
 
 
@@ -700,8 +743,12 @@ def draft_epoch(project, chapter: int) -> int:
 
 def get_draft(project, chapter: int) -> Optional[Dict[str, Any]]:
     _ensure(project)
-    with connect(project) as db:
-        row = db.execute("SELECT * FROM chapter_drafts WHERE chapter_id=?", (int(chapter),)).fetchone()
+    frame = _active_frame(project)
+    if frame is not None:
+        row = frame["db"].execute("SELECT * FROM chapter_drafts WHERE chapter_id=?", (int(chapter),)).fetchone()
+    else:
+        with connect(project, readonly=True) as db:
+            row = db.execute("SELECT * FROM chapter_drafts WHERE chapter_id=?", (int(chapter),)).fetchone()
     if not row:
         return None
     item = dict(row)
@@ -866,6 +913,25 @@ def idempotency_begin(project, *, actor: str, project_id: str, action: str, op_i
         ).fetchone()
         if row:
             item = dict(row)
+            if item["state"] == "completed":
+                expired = False
+                raw_exp = item.get("expires_at")
+                if raw_exp:
+                    try:
+                        exp_dt = datetime.fromisoformat(str(raw_exp).replace("Z", "+00:00"))
+                        if exp_dt.tzinfo is None:
+                            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                        expired = exp_dt <= datetime.now(timezone.utc)
+                    except ValueError:
+                        expired = str(raw_exp) < stamp
+                if expired:
+                    db.execute(
+                        "UPDATE idempotency_keys SET state='in_progress', params_hash=?, operation_id=?, "
+                        "response_json=NULL, created_at=?, expires_at=? "
+                        "WHERE actor=? AND project_id=? AND action=? AND op_id=?",
+                        (digest, operation_id, stamp, expires, actor, project_id, action, op_id),
+                    )
+                    return {"status": "new"}
             if item["params_hash"] != digest:
                 return {"status": "mismatch", "record": item}
             if item["state"] == "completed":
@@ -1042,12 +1108,12 @@ def search(project, query: str, *, limit: int = 20, chapter: Optional[int] = Non
     _ensure(project)
     needles = _search_needles(query)
     raw_limit = max(64, min(1000, int(limit) * 8))
-    with connect(project) as db:
+    def _run_search(db):
         exists = db.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='search_fts'"
         ).fetchone()
         if not exists:
-            return []
+            return None
         where = "search_fts MATCH ?"
         params: List[Any] = [expr]
         if chapter is not None:
@@ -1057,12 +1123,21 @@ def search(project, query: str, *, limit: int = 20, chapter: Optional[int] = Non
             where += " AND (d.chapter_id IS NULL OR d.chapter_id<=?)"
             params.append(int(max_chapter))
         params.append(raw_limit)
-        rows = db.execute(
+        return db.execute(
             "SELECT d.doc_key, d.kind, d.chapter_id, d.title, d.content, d.updated_at, "
             "bm25(search_fts) AS rank FROM search_fts JOIN search_docs d ON d.doc_key=search_fts.doc_key "
             "WHERE " + where + " ORDER BY rank LIMIT ?",
             tuple(params),
         ).fetchall()
+
+    frame = _active_frame(project)
+    if frame is not None:
+        rows = _run_search(frame["db"])
+    else:
+        with connect(project, readonly=True) as db:
+            rows = _run_search(db)
+    if rows is None:
+        return []
     matched = []
     folded_query = str(query or "").casefold()
     compact_query = _compact_cjk(query)

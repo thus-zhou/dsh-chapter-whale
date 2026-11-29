@@ -41,6 +41,8 @@ def transform(raw, encrypt=True):
     try:
         return ctypes.string_at(target.pbData, target.cbData)
     finally:
+        if target.pbData and target.cbData:
+            ctypes.memset(target.pbData, 0, target.cbData)
         ctypes.windll.kernel32.LocalFree.argtypes = [ctypes.c_void_p]
         ctypes.windll.kernel32.LocalFree(ctypes.cast(target.pbData, ctypes.c_void_p))
 
@@ -75,7 +77,7 @@ def main(argv=None):
         if mode == 'encrypt':
             sys.stdout.buffer.write(base64.b64encode(transform(raw, True)))
         else:
-            sys.stdout.buffer.write(transform(base64.b64decode(raw, validate=True), False))
+            sys.stdout.buffer.write(transform(base64.b64decode(raw.strip(), validate=True), False))
         sys.stdout.buffer.flush()
         return 0
     except BaseException as error:

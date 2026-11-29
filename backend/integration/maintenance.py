@@ -205,18 +205,26 @@ def collect_garbage(project, *, dry_run: bool = True, min_age_seconds: int = 7 *
 def register_artifact(project, path, *, kind: str = "history", ref_count: int = 0,
                       protected: bool = False) -> Dict[str, Any]:
     wb.initialize(project)
+    root = Path(project).resolve()
     file_path = Path(path)
     if not file_path.is_absolute():
-        file_path = Path(project) / file_path
-    if not file_path.is_file():
+        file_path = root / file_path
+    try:
+        if file_path.is_symlink():
+            raise MaintenanceError("unsafe_artifact_path")
+        resolved = file_path.resolve()
+        rel = resolved.relative_to(root)
+    except (OSError, ValueError) as exc:
+        raise MaintenanceError("unsafe_artifact_path") from exc
+    if not resolved.is_file():
         raise MaintenanceError("artifact_missing")
     artifact_id = wb.new_id("art")
     with wb.write_tx(project) as db:
         db.execute("INSERT OR REPLACE INTO artifact_refs(artifact_id, path, kind, ref_count, bytes, "
                    "protected, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
-                   (artifact_id, str(file_path.relative_to(Path(project))), kind, int(ref_count),
-                    file_path.stat().st_size, 1 if protected else 0, _now(), _now()))
-    return {"artifact_id": artifact_id, "path": str(file_path), "bytes": file_path.stat().st_size}
+                   (artifact_id, str(rel), kind, int(ref_count),
+                    resolved.stat().st_size, 1 if protected else 0, _now(), _now()))
+    return {"artifact_id": artifact_id, "path": str(resolved), "bytes": resolved.stat().st_size}
 
 
 def resource_ledger(project, costs_db=None) -> Dict[str, Any]:
@@ -226,18 +234,12 @@ def resource_ledger(project, costs_db=None) -> Dict[str, Any]:
     if not wb.db_path(project).exists():
         return {"states": states, "tasks": {}, "artifacts": {"count": 0, "bytes": 0},
                 "total_tokens": 0, "total_cost_cny": 0.0}
-    try:
-        wb.initialize(project)
-    except sqlite3.Error:
-        # 审计 C3-05：只读项目/归档书仍可导出诊断包（哈希/计数），
-        # 数据库只读时后续查询各自降级为空，而不是让导出 500。
-        pass
     budget_db = Path(costs_db) if costs_db is not None and Path(costs_db).is_file() else None
     if budget_db is None:
         candidate = wb.db_path(project)
         probe = None
         try:
-            probe = sqlite3.connect(str(candidate))
+            probe = sqlite3.connect(candidate.resolve(strict=False).as_uri() + "?mode=ro", uri=True)
             if probe.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='request_budget'").fetchone():
                 budget_db = candidate
         except sqlite3.Error:
@@ -248,7 +250,7 @@ def resource_ledger(project, costs_db=None) -> Dict[str, Any]:
     if budget_db is not None:
         db = None
         try:
-            db = sqlite3.connect(str(budget_db))
+            db = sqlite3.connect(budget_db.resolve(strict=False).as_uri() + "?mode=ro", uri=True)
             for row in db.execute("SELECT state, COUNT(*), COALESCE(SUM(tokens),0), "
                                   "COALESCE(SUM(cost_cny),0) FROM request_budget GROUP BY state"):
                 state = str(row[0])
@@ -262,14 +264,14 @@ def resource_ledger(project, costs_db=None) -> Dict[str, Any]:
                 db.close()
     tasks = {}
     try:
-        with wb.connect(project) as db:
+        with wb.connect(project, readonly=True) as db:
             for row in db.execute("SELECT state, COUNT(*) FROM task_queue GROUP BY state"):
                 tasks[str(row[0])] = int(row[1])
     except sqlite3.Error:
         pass
     artifacts = {"count": 0, "bytes": 0}
     try:
-        with wb.connect(project) as db:
+        with wb.connect(project, readonly=True) as db:
             row = db.execute("SELECT COUNT(*), COALESCE(SUM(bytes),0) FROM artifact_refs").fetchone()
             artifacts = {"count": int(row[0]), "bytes": int(row[1])}
     except sqlite3.Error:
@@ -428,15 +430,21 @@ def schema_report(project) -> Dict[str, Any]:
         return base
     key = str(path.resolve())
     try:
-        with wb.connect(project) as db:
+        with wb.connect(project, readonly=True) as db:
             stamp = int(db.execute("PRAGMA schema_version").fetchone()[0])
+            try:
+                meta_row = db.execute("SELECT value FROM workbench_meta WHERE key='schema_version'").fetchone()
+                meta_version = str(meta_row[0]) if meta_row else None
+            except sqlite3.Error:
+                meta_version = None
+            cache_key = (stamp, meta_version)
             cached = _SCHEMA_CACHE.get(key)
-            if cached is not None and cached[0] == stamp:
+            if cached is not None and cached[0] == cache_key:
                 return {**base, **dict(cached[1])}
             report = _inspect_schema(db)
     except sqlite3.Error as exc:
         return {**base, "error": str(exc)}
-    _SCHEMA_CACHE[key] = (stamp, report)
+    _SCHEMA_CACHE[key] = (cache_key, report)
     return {**base, **report}
 
 
@@ -469,43 +477,79 @@ def ensure_schema(project, *, create: bool = False) -> Dict[str, Any]:
         return report
     definitions = _schema_definitions()
     create_statements = _schema_create_statements()
+    has_rebuild = bool(report.get("constraint_mismatches"))
     try:
-        with wb.write_tx(project) as db:
-            for statement in (part.strip() for part in str(wb.SCHEMA).split(";") if part.strip()):
-                db.execute(statement)
-            for table, columns in (report.get("missing_columns") or {}).items():
-                actual = {str(row[1]) for row in db.execute(f"PRAGMA table_info({table})")}
-                for column in columns:
-                    if column in actual:
-                        continue
-                    definition = definitions.get(table, {}).get(column)
-                    if not definition:
-                        continue
-                    db.execute(f"ALTER TABLE {table} ADD COLUMN {_addable_column(definition)}")
-            # 审计 C4-03：主键/约束不一致时 ADD COLUMN 无法修复，必须重建表。
-            # 先重命名旧表，再按 SCHEMA 建新表并复制公共列（重复主键 OR IGNORE）。
-            for table in list(report.get("constraint_mismatches") or {}):
-                statement = create_statements.get(table)
-                if not statement:
-                    continue
-                old_columns = {str(row[1]) for row in db.execute(f"PRAGMA table_info({table})")}
-                common = [name for name in definitions.get(table, {}) if name in old_columns]
-                temporary = f"{table}__fixc_{wb.new_id('r')[:8]}"
-                db.execute(f"ALTER TABLE {table} RENAME TO {temporary}")
-                db.execute(statement)
-                if common:
-                    columns_sql = ", ".join(common)
-                    db.execute(f"INSERT OR IGNORE INTO {table}({columns_sql}) "
-                               f"SELECT {columns_sql} FROM {temporary}")
-                db.execute(f"DROP TABLE {temporary}")
-            # 重建会随旧表一起删掉索引；再执行一次 SCHEMA 的 IF NOT EXISTS 索引。
-            for statement in (part.strip() for part in str(wb.SCHEMA).split(";") if part.strip()):
-                db.execute(statement)
-            db.execute("INSERT INTO workbench_meta(key, value) VALUES('schema_version', ?) "
-                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                       (str(wb.SCHEMA_VERSION),))
-            db.execute("INSERT OR IGNORE INTO workbench_meta(key, value) "
-                       "VALUES('commit_generation', '0')")
+        if has_rebuild:
+            # 审计 P1-A14：SQLite 官方 12 步表重建规程要求在事务外关闭
+            # PRAGMA foreign_keys，重建后执行 PRAGMA foreign_key_check，再恢复开启。
+            with wb.connect(project) as db:
+                db.execute("PRAGMA foreign_keys=OFF")
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        for statement in (part.strip() for part in str(wb.SCHEMA).split(";") if part.strip()):
+                            db.execute(statement)
+                        for table, columns in (report.get("missing_columns") or {}).items():
+                            actual = {str(row[1]) for row in db.execute(f"PRAGMA table_info({table})")}
+                            for column in columns:
+                                if column in actual:
+                                    continue
+                                definition = definitions.get(table, {}).get(column)
+                                if not definition:
+                                    continue
+                                db.execute(f"ALTER TABLE {table} ADD COLUMN {_addable_column(definition)}")
+                        for table in list(report.get("constraint_mismatches") or {}):
+                            statement = create_statements.get(table)
+                            if not statement:
+                                continue
+                            old_columns = {str(row[1]) for row in db.execute(f"PRAGMA table_info({table})")}
+                            common = [name for name in definitions.get(table, {}) if name in old_columns]
+                            temporary = f"{table}__fixc_{wb.new_id('r')[:8]}"
+                            db.execute(f"ALTER TABLE {table} RENAME TO {temporary}")
+                            db.execute(statement)
+                            if common:
+                                columns_sql = ", ".join(common)
+                                db.execute(f"INSERT OR IGNORE INTO {table}({columns_sql}) "
+                                           f"SELECT {columns_sql} FROM {temporary}")
+                            db.execute(f"DROP TABLE {temporary}")
+                        for statement in (part.strip() for part in str(wb.SCHEMA).split(";") if part.strip()):
+                            db.execute(statement)
+                        db.execute("INSERT INTO workbench_meta(key, value) VALUES('schema_version', ?) "
+                                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                   (str(wb.SCHEMA_VERSION),))
+                        db.execute("INSERT OR IGNORE INTO workbench_meta(key, value) "
+                                   "VALUES('commit_generation', '0')")
+                        fk_violations = db.execute("PRAGMA foreign_key_check").fetchall()
+                        if fk_violations:
+                            raise sqlite3.IntegrityError(f"foreign_key_check_failed:{len(fk_violations)}")
+                        db.execute("COMMIT")
+                    except Exception:
+                        if db.in_transaction:
+                            db.execute("ROLLBACK")
+                        raise
+                finally:
+                    try:
+                        db.execute("PRAGMA foreign_keys=ON")
+                    except sqlite3.Error:
+                        pass
+        else:
+            with wb.write_tx(project) as db:
+                for statement in (part.strip() for part in str(wb.SCHEMA).split(";") if part.strip()):
+                    db.execute(statement)
+                for table, columns in (report.get("missing_columns") or {}).items():
+                    actual = {str(row[1]) for row in db.execute(f"PRAGMA table_info({table})")}
+                    for column in columns:
+                        if column in actual:
+                            continue
+                        definition = definitions.get(table, {}).get(column)
+                        if not definition:
+                            continue
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {_addable_column(definition)}")
+                db.execute("INSERT INTO workbench_meta(key, value) VALUES('schema_version', ?) "
+                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           (str(wb.SCHEMA_VERSION),))
+                db.execute("INSERT OR IGNORE INTO workbench_meta(key, value) "
+                           "VALUES('commit_generation', '0')")
     except sqlite3.Error as exc:
         return {**schema_report(project), "repair_error": str(exc)}
     _SCHEMA_CACHE.pop(str(path.resolve()), None)
@@ -528,8 +572,8 @@ def health(project) -> Dict[str, Any]:
     integrity = "missing"
     schema: Dict[str, Any] = {"current": False, "exists": db_ready}
     if db_ready:
-        # 审计 C3-03：只检查 9 张表的旧自愈逻辑会把缺表/缺列的库报成健康。
-        # 先如实报告，再按 SCHEMA 修复；本次响应仍保留 P0 让作者知道发生过。
+        # 审计 P1-A14：health() 是只读诊断接口，绝不隐式执行 DDL 或 wb.initialize()；
+        # Schema 漂移只如实报告，修复交由显式 self_heal(project, "rebuild_schema")。
         schema = schema_report(project)
         if not schema.get("current"):
             issues.append({"code": "schema_incomplete", "severity": "P0",
@@ -537,33 +581,20 @@ def health(project) -> Dict[str, Any]:
                            "missing_columns": dict(schema.get("missing_columns") or {}),
                            "constraint_mismatches": dict(schema.get("constraint_mismatches") or {}),
                            "detail": schema.get("error") or ""})
-            schema = ensure_schema(project)
         try:
-            wb.initialize(project)
-        except sqlite3.Error as exc:
-            return {"status": "degraded", "integrity": "error", "issues": [
-                {"code": "db_open_failed", "severity": "P0", "detail": str(exc)}],
-                "chapters": 0, "versions": 0, "drafts": 0, "schema": schema,
-                "counts": {"P0": 1, "P1": 0, "P2": 0}, "disk_free_bytes": 0,
-                "checked_at": _now()}
-        db = None
-        try:
-            db = sqlite3.connect(str(db_path))
-            integrity = str(db.execute("PRAGMA integrity_check").fetchone()[0])
-            if integrity != "ok":
-                issues.append({"code": "db_integrity", "severity": "P0", "detail": integrity})
+            with wb.connect(project, readonly=True) as db:
+                integrity = str(db.execute("PRAGMA integrity_check").fetchone()[0])
+                if integrity != "ok":
+                    issues.append({"code": "db_integrity", "severity": "P0", "detail": integrity})
         except sqlite3.Error as exc:
             integrity = "error"
             issues.append({"code": "db_open_failed", "severity": "P0", "detail": str(exc)})
-        finally:
-            if db is not None:
-                db.close()
     mapping = versions.chapter_map(project)
     indexed: Set[str] = set()
     drafts = 0
     if db_ready:
         try:
-            with wb.connect(project) as db:
+            with wb.connect(project, readonly=True) as db:
                 indexed = {str(row[0]) for row in db.execute("SELECT chapter_id FROM chapter_meta")}
                 drafts = int(db.execute("SELECT COUNT(*) FROM chapter_drafts").fetchone()[0])
         except sqlite3.Error:

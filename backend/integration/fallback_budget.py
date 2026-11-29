@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 from . import costs
 
 
-def reserve(db_path, project, price, messages, max_tokens):
+def reserve(db_path, project, price, messages, max_tokens, *, limit_cny=None):
     if not db_path or not project:
         raise ValueError('成本记录不完整，禁止自动付费回退')
     # Only this project's recent unresolved gaps may close its fallback path.
@@ -35,7 +35,8 @@ def reserve(db_path, project, price, messages, max_tokens):
         db.execute('CREATE TABLE IF NOT EXISTS fallback_reservations(id TEXT PRIMARY KEY,project TEXT,day TEXT,amount TEXT,state TEXT)')
         db.execute('BEGIN IMMEDIATE')
         rows=db.execute("SELECT amount FROM fallback_reservations WHERE project=? AND day=? AND state!='cancelled'",(str(project),day)).fetchall()
-        if sum((Decimal(row[0]) for row in rows),Decimal(0))+amount > Decimal(20):raise ValueError('每日20元自动回退预算不足')
+        cap = Decimal(20) if limit_cny is None else Decimal(str(limit_cny))
+        if sum((Decimal(row[0]) for row in rows),Decimal(0))+amount > cap:raise ValueError(f'每日{cap}元自动回退预算不足')
         identity=uuid.uuid4().hex
         db.execute('INSERT INTO fallback_reservations VALUES (?,?,?,?,?)',(identity,str(project),day,str(amount),'reserved'))
         db.commit();return identity
@@ -99,10 +100,18 @@ def status(db_path,project=None,limit_cny='20'):
         rows=db.execute('SELECT project,amount,state FROM fallback_reservations WHERE day=?'+(' AND project=?' if project else ''),(day,str(project)) if project else (day,)).fetchall()
         groups={}
         for row in rows:
-            entry=groups.setdefault(row['project'],{'project':row['project'],'day':day,'limit_cny':limit_cny,'reserved_cny':Decimal(0),'settled_cny':Decimal(0)})
-            entry['settled_cny' if row['state']=='settled' else 'reserved_cny']+=Decimal(row['amount'])
+            entry=groups.setdefault(row['project'],{'project':row['project'],'day':day,'limit_cny':limit_cny,'reserved_cny':Decimal(0),'active_reserved_cny':Decimal(0),'cancelled_cny':Decimal(0),'settled_cny':Decimal(0)})
+            amt=Decimal(row['amount'])
+            if row['state']=='settled':
+                entry['settled_cny']+=amt
+            elif row['state']=='cancelled':
+                entry['cancelled_cny']+=amt
+                entry['reserved_cny']+=amt
+            else:
+                entry['reserved_cny']+=amt
+                entry['active_reserved_cny']+=amt
         for entry in groups.values():
-            entry['remaining_cny']=None if limit_cny is None else str(max(Decimal(0),Decimal(limit_cny)-entry['reserved_cny']-entry['settled_cny']))
-            for key in ('reserved_cny','settled_cny'):entry[key]=str(entry[key])
+            entry['remaining_cny']=None if limit_cny is None else str(max(Decimal(0),Decimal(limit_cny)-entry['active_reserved_cny']-entry['settled_cny']))
+            for key in ('reserved_cny','active_reserved_cny','cancelled_cny','settled_cny'):entry[key]=str(entry[key])
         return list(groups.values())
     finally:db.close()

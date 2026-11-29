@@ -391,9 +391,12 @@ def reserve_request(db_path, project, chapter, stage, *, tokens=0, cost_cny=None
                                      {'limit': 'budget_cap_cny', 'limit_value': str(cap),
                                       'used': str(usage['cost_cny'])})
         identity = uuid.uuid4().hex
+        stored_tokens = tokens
+        if count_only and stored_tokens == 0 and guard_tokens is not None and int(guard_tokens or 0) > 0:
+            stored_tokens = int(guard_tokens)
         db.execute('INSERT INTO request_budget VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                    (identity, datetime.now(timezone.utc).isoformat(), project, int(chapter or 0), str(stage or 'other'),
-                    day, 'reserved', tokens, str(reserve_amount), unknown_cost,
+                    day, 'reserved', stored_tokens, str(reserve_amount), unknown_cost,
                     str(operation or '')))
         if directive_id:
             db.execute('INSERT INTO directive_budget_links(request_id, directive_id, op_id, agent_role, created_at) '
@@ -585,7 +588,8 @@ def adopt_reservation(db_path, identity: str, *, tokens=None, cost_cny=None) -> 
         db.close()
 
 
-def settle_request(db_path, identity, *, tokens=None, cost_cny=None, state='settled', project=None):
+def settle_request(db_path, identity, *, tokens=None, cost_cny=None, state='settled', project=None,
+                   allow_dispatched_release=False):
     """请求结束后结算这次预留；未知金额保持未知并带 unknown_cost 标记。"""
     if not db_path or not identity:
         return None
@@ -611,7 +615,8 @@ def settle_request(db_path, identity, *, tokens=None, cost_cny=None, state='sett
             # reservation.  If the provider already reported cost/tokens, the
             # failure is still billable and must not be erased; an interrupted
             # request may likewise have been billed upstream.
-            if state == 'failed' and cost_cny is None and not tokens:
+            if (state == 'failed' and cost_cny is None and not tokens
+                    and (row['state'] == 'reserved' or allow_dispatched_release)):
                 state = 'released'
             elif cost_cny is not None:
                 state = 'settled'
@@ -1032,7 +1037,13 @@ class Attempt:
                 settle_request(self.db_path, self.reservation, tokens=int(self.event.get("input_tokens") or 0)+int(self.event.get("output_tokens") or 0),
                                cost_cny=self.event.get("cost_cny"),
                                project=self.event.get("project"),
-                               state={"success":"settled","interrupted":"cancelled"}.get(self.event["status"],"failed"))
+                               state={"success":"settled","interrupted":"cancelled"}.get(self.event["status"],"failed"),
+                               allow_dispatched_release=(
+                                   self.event.get("price") is None
+                                   and not self.output_chars
+                                   and self.usage is None
+                                   and not self.completed
+                               ))
         except Exception:
             project = self.event.get("project") if self.event else None
             if project:

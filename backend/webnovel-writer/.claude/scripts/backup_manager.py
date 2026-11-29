@@ -46,6 +46,7 @@ Git 提交规范：
   ✅ 原子性操作，要么全部成功，要么全部失败
 """
 
+import re
 import subprocess
 import json
 import os
@@ -66,6 +67,29 @@ if sys.platform == 'win32':
     import io
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8')
+
+_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+_CHAPTER_TAG_RE = re.compile(r"^ch(\d+)$")
+
+
+def validate_branch_name(branch_name: str) -> str:
+    """校验 Git 分支名，防止以 '-' 开头的参数注入 (CWE-88) 及非法引用名。"""
+    cleaned = (branch_name or "").strip()
+    if (
+        not cleaned
+        or cleaned.startswith("-")
+        or cleaned.startswith("/")
+        or cleaned.endswith("/")
+        or cleaned.endswith(".")
+        or cleaned.endswith(".lock")
+        or ".." in cleaned
+        or "//" in cleaned
+        or "@{" in cleaned
+        or not _BRANCH_NAME_RE.fullmatch(cleaned)
+    ):
+        raise ValueError(f"非法的 Git 分支名: {branch_name!r}")
+    return cleaned
+
 
 class GitBackupManager:
     """基于 Git 的备份管理器（支持优雅降级）"""
@@ -296,10 +320,11 @@ __pycache__/
 
             print(f"✅ 备份分支已创建: {backup_branch}")
 
-            # 切换回 master
-            success, output = self._run_git_command(["checkout", "master"], check=False)
+            # 动态检测并切换回默认分支（兼容 main / master）
+            default_branch = self._detect_default_branch()
+            success, output = self._run_git_command(["checkout", default_branch], check=False)
             if not success:
-                print(f"⚠️  切换回 master 失败，请手动检查当前分支: {output}")
+                print(f"⚠️  切换回 {default_branch} 失败，请手动检查当前分支: {output}")
 
         # 执行回滚
         success, output = self._run_git_command(["checkout", tag_name])
@@ -361,9 +386,13 @@ __pycache__/
 
         tags = sorted(tags_output.strip().split('\n'))
 
+        valid_tags = []
         for tag in tags:
-            # 提取章节号
-            chapter_num = int(tag[2:])
+            m = _CHAPTER_TAG_RE.match(tag.strip())
+            if not m:
+                continue
+            valid_tags.append(tag)
+            chapter_num = int(m.group(1))
 
             # 获取该 tag 的提交信息
             success, commit_info = self._run_git_command(
@@ -373,7 +402,7 @@ __pycache__/
             if success:
                 print(f"📖 {tag} | {commit_info.strip()}")
 
-        print(f"\n总计：{len(tags)} 个备份")
+        print(f"\n总计：{len(valid_tags)} 个备份")
 
         # 显示最近 5 次提交
         print("\n📜 最近提交历史：\n")
@@ -384,22 +413,40 @@ __pycache__/
         if success:
             print(log_output)
 
+    def _detect_default_branch(self) -> str:
+        """检测仓库默认分支（优先 main/master）。"""
+        for candidate in ("main", "master"):
+            ok, _ = self._run_git_command(["show-ref", "--verify", f"refs/heads/{candidate}"], check=False)
+            if ok:
+                return candidate
+        return "master"
+
     def create_branch(self, chapter_num: int, branch_name: str) -> bool:
         """从指定章节创建分支（Git branch）"""
+        try:
+            branch_name = validate_branch_name(branch_name)
+        except ValueError as exc:
+            print(f"❌ {exc}")
+            return False
+
+        ok_ref, _ = self._run_git_command(["check-ref-format", "--branch", branch_name], check=False)
+        if self.git_available and not ok_ref:
+            print(f"❌ Git 拒绝该分支名: {branch_name}")
+            return False
 
         tag_name = f"ch{chapter_num:04d}"
 
         print(f"🌿 从第 {chapter_num} 章创建分支: {branch_name}")
 
         # 检查 tag 是否存在
-        success, _ = self._run_git_command(["rev-parse", tag_name], check=False)
+        success, _ = self._run_git_command(["rev-parse", "--verify", f"refs/tags/{tag_name}"], check=False)
 
         if not success:
             print(f"❌ Tag '{tag_name}' 不存在")
             return False
 
-        # 创建分支
-        success, output = self._run_git_command(["branch", branch_name, tag_name])
+        # 创建分支（使用 -- 阻断参数注入）
+        success, output = self._run_git_command(["branch", "--", branch_name, tag_name])
 
         if not success:
             print(f"❌ 创建分支失败: {output}")

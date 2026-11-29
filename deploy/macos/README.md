@@ -43,6 +43,7 @@ python scripts/build-macos-service.py --arch amd64 --verify .tmp/macos-service/d
 sudo mkdir -p /opt/chapter-whale /Users/Shared/chapter-whale/logs
 sudo tar -xzf dsh-chapter-whale-service-macos-arm64-<version>.tar.gz -C /opt/chapter-whale
 sudo chown -R "$(id -un)":"$(id -gn)" /Users/Shared/chapter-whale
+sudo chmod 0700 /Users/Shared/chapter-whale /Users/Shared/chapter-whale/logs
 mkdir -p ~/Library/LaunchAgents
 cp /opt/chapter-whale/deploy/macos/com.chapterwhale.service.plist ~/Library/LaunchAgents/
 launchctl bootstrap gui/"$(id -u)" ~/Library/LaunchAgents/com.chapterwhale.service.plist
@@ -50,6 +51,8 @@ launchctl bootstrap gui/"$(id -u)" ~/Library/LaunchAgents/com.chapterwhale.servi
 
 > `launchctl bootstrap` 需要 plist 里 `ProgramArguments`、`WorkingDirectory` 指向的路径真实存在；
 > 解包后目录名若不是 `/opt/chapter-whale`，先改 plist 再 bootstrap，否则会反复重启。
+>
+> **安全边界提示**：`/Users/Shared` 默认为全局可写目录（`1777`），务必对数据目录与日志目录执行 `chmod 0700`（或在生产环境中将数据卷迁至用户私有目录 `~/Library/Application Support/ChapterWhale/resident`）；`plist` 已内置 `UMask` `0077`（十进制 `63`）。**严禁**将此 `plist` 安装至 `/Library/LaunchDaemons/` 以 `root` 身份运行（其使用 `/usr/bin/env python3` 与 Homebrew `PATH`），如需更强隔离请将 `ProgramArguments[0]` 固定为专用虚拟环境的 `python3` 绝对路径。
 
 ## 启动、健康、停止
 

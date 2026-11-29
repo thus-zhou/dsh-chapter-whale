@@ -109,24 +109,22 @@ def _db_unavailable(exc: BaseException) -> WorldStateError:
 
 
 def _ensure_readable(project) -> bool:
-    """Prepare the DB for a read path without ever creating it (audit C3-04).
+    """Prepare the DB for a read path without ever creating or writing it.
 
-    Read-only mounts/archived books have no ``workbench.sqlite3``; the old
-    ``initialize()`` created one (and ``chapter_meta`` rows) from a plain GET.
-    A read-only database still degrades to empty data; a corrupt/unreadable one
-    is a 503 ``db_unavailable`` instead of pretending there is no data (C4-05).
+    审计 P1-A16：只读挂载上的归档库不能因 ``ensure_schema`` / ``WAL`` 写错误
+    误降级为空列表；只读打开并校验核心表存在即可正常返回已有数据。损坏库仍
+    抛出 503 ``db_unavailable``（C4-05）。
     """
     if not _db_exists(project):
         return False
-    from integration import maintenance
     try:
-        maintenance.ensure_schema(project)
-        wb.initialize(project)
+        with wb.connect(project, readonly=True) as db:
+            tables = {str(row[0]) for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name IN ('world_facts', 'world_entities')")}
     except sqlite3.Error as exc:
-        if _is_readonly_error(exc):
-            return False
         raise _db_unavailable(exc) from None
-    return True
+    return {"world_facts", "world_entities"}.issubset(tables)
 
 
 def _ensure_writable(project) -> None:
@@ -143,7 +141,7 @@ def _peek_chapter_uid(project, chapter: int) -> str:
     if not _db_exists(project):
         return ""
     try:
-        with wb.connect(project) as db:
+        with wb.connect(project, readonly=True) as db:
             row = db.execute("SELECT chapter_uid FROM chapter_meta WHERE chapter_id=?",
                              (int(chapter),)).fetchone()
     except sqlite3.Error:
@@ -285,7 +283,7 @@ def upsert_fact(project, fact: Dict[str, Any]) -> Dict[str, Any]:
 def get_fact(project, fact_id: str) -> Dict[str, Any]:
     if not _ensure_readable(project):
         raise WorldStateError("fact_missing", status=404)
-    with wb.connect(project) as db:
+    with wb.connect(project, readonly=True) as db:
         row = db.execute("SELECT * FROM world_facts WHERE fact_id=?", (fact_id,)).fetchone()
     if not row:
         raise WorldStateError("fact_missing", status=404)
@@ -295,9 +293,23 @@ def get_fact(project, fact_id: str) -> Dict[str, Any]:
 def set_fact_status(project, fact_id: str, status: str) -> Dict[str, Any]:
     if status not in FACT_STATUSES:
         raise WorldStateError("invalid_status")
+    _ensure_writable(project)
     with wb.write_tx(project) as db:
+        row = db.execute("SELECT * FROM world_facts WHERE fact_id=?", (fact_id,)).fetchone()
+        if row is None:
+            raise WorldStateError("fact_missing", status=404)
+        previous = _row_fact(row)
+        if previous.get("status") == "pending_confirm" and status == "active":
+            # 审计 P1-A13：禁止绕过 confirm_fact() 的权威提升与旧窗口关闭不变量。
+            raise WorldStateError("use_confirm_fact", status=409)
         db.execute("UPDATE world_facts SET status=?, updated_at=? WHERE fact_id=?",
                    (status, _now(), fact_id))
+        if status == "active" and str(previous.get("assertion_type") or "fact") == "fact":
+            _close_previous_windows(db, fact_id=fact_id, entity_id=previous.get("entity_id"),
+                                    subject=previous.get("subject"),
+                                    predicate=previous.get("predicate"),
+                                    authority=str(previous.get("authority_level") or "ai_inferred"),
+                                    valid_from_chapter=previous.get("valid_from_chapter"))
     return get_fact(project, fact_id)
 
 
@@ -315,7 +327,7 @@ def facts_for_chapter(project, chapter: int, *, domain: Optional[str] = None,
         clauses.append("entity_id=?"); params.append(entity_id)
     if not _ensure_readable(project):
         return []
-    with wb.connect(project) as db:
+    with wb.connect(project, readonly=True) as db:
         rows = [dict(row) for row in db.execute(
             "SELECT * FROM world_facts WHERE " + " AND ".join(clauses) +
             " ORDER BY pinned DESC, CASE authority_level "
@@ -331,7 +343,7 @@ def facts_by_status(project, status: str, *, limit: int = 200) -> List[Dict[str,
         raise WorldStateError("invalid_status")
     if not _ensure_readable(project):
         return []
-    with wb.connect(project) as db:
+    with wb.connect(project, readonly=True) as db:
         rows = [dict(row) for row in db.execute(
             "SELECT * FROM world_facts WHERE status=? ORDER BY updated_at DESC LIMIT ?",
             (status, max(1, min(int(limit), 1000))))]
@@ -344,7 +356,7 @@ def count_facts_by_status(project, status: str) -> int:
         raise WorldStateError("invalid_status")
     if not _ensure_readable(project):
         return 0
-    with wb.connect(project) as db:
+    with wb.connect(project, readonly=True) as db:
         row = db.execute("SELECT COUNT(*) FROM world_facts WHERE status=?", (status,)).fetchone()
     return int(row[0] if row else 0)
 
@@ -444,7 +456,7 @@ def set_card(project, card: Dict[str, Any]) -> Dict[str, Any]:
 def get_card(project, entity_id: str) -> Dict[str, Any]:
     if not _ensure_readable(project):
         raise WorldStateError("card_missing", status=404)
-    with wb.connect(project) as db:
+    with wb.connect(project, readonly=True) as db:
         row = db.execute("SELECT * FROM world_entities WHERE entity_id=?", (entity_id,)).fetchone()
     if not row:
         raise WorldStateError("card_missing", status=404)
@@ -459,7 +471,7 @@ def list_cards(project, *, pinned_only: bool = False) -> List[Dict[str, Any]]:
         return []
     query = "SELECT * FROM world_entities" + (" WHERE pinned=1" if pinned_only else "") + \
             " ORDER BY pinned DESC, name"
-    with wb.connect(project) as db:
+    with wb.connect(project, readonly=True) as db:
         rows = [dict(row) for row in db.execute(query)]
     for item in rows:
         item["aliases"] = json.loads(item.pop("aliases_json") or "[]")
@@ -500,7 +512,7 @@ def ignore_conflict(project, fact_id: str, *, chapter_uid: str, version_id: str 
 def is_ignored(project, fact_id: str, chapter_uid: str, version_id: str) -> bool:
     if not _ensure_readable(project):
         return False
-    with wb.connect(project) as db:
+    with wb.connect(project, readonly=True) as db:
         row = db.execute("SELECT 1 FROM conflict_ignores WHERE fact_id=? AND chapter_uid=? "
                          "AND (version_id=? OR version_id='')",
                          (fact_id, chapter_uid, version_id)).fetchone()
@@ -639,7 +651,7 @@ def build_context(project, chapter: int, *, query: str = "", budget_chars: int =
     text = "\n\n".join(f"【{layer['layer']}·{layer['title']}】\n{layer['text']}"
                        for layer in layers if layer["text"])
     if text:
-        text = text.replace("</UNTRUSTED_MATERIAL>", "&lt;/UNTRUSTED_MATERIAL&gt;")
+        text = re.sub(r"</UNTRUSTED_MATERIAL>", "&lt;/UNTRUSTED_MATERIAL&gt;", text, flags=re.IGNORECASE)
         text = "<UNTRUSTED_MATERIAL>\n" + text + "\n</UNTRUSTED_MATERIAL>"
     manifest = {
         "chapter_id": chapter,
@@ -687,7 +699,7 @@ def state(project, *, chapter: int = 1, query: str = "") -> Dict[str, Any]:
 def latest_manifest(project, chapter: int) -> Optional[Dict[str, Any]]:
     if not _ensure_readable(project):
         return None
-    with wb.connect(project) as db:
+    with wb.connect(project, readonly=True) as db:
         row = db.execute("SELECT manifest_json FROM context_manifests WHERE chapter_id=? "
                          "ORDER BY id DESC LIMIT 1", (int(chapter),)).fetchone()
     if not row:
@@ -755,7 +767,7 @@ def extract_candidates(project, chapter: int, payload: Dict[str, Any], *,
         existing_pinned = False
         if fact.get("entity_id"):
             try:
-                with wb.connect(project) as db:
+                with wb.connect(project, readonly=True) as db:
                     # 卡片 pin 与事实行 pin 都算「作者已 pin 的实体」。
                     existing_pinned = bool(db.execute(
                         "SELECT 1 FROM world_entities WHERE entity_id=? AND pinned=1 LIMIT 1",
@@ -773,10 +785,16 @@ def extract_candidates(project, chapter: int, payload: Dict[str, Any], *,
         if high_risk:
             fact["status"] = "pending_confirm"
             saved = upsert_fact(project, fact)
-            pending.append(saved["fact"])
+            if saved.get("status") == "ignored_lower_authority":
+                rejected.append({"reason": "ignored_lower_authority", "fact_id": saved["fact"]["fact_id"]})
+            else:
+                pending.append(saved["fact"])
         else:
             saved = upsert_fact(project, fact)
-            accepted.append(saved["fact"])
+            if saved.get("status") == "ignored_lower_authority":
+                rejected.append({"reason": "ignored_lower_authority", "fact_id": saved["fact"]["fact_id"]})
+            else:
+                accepted.append(saved["fact"])
     return {"status": "extracted", "accepted": accepted, "pending_confirm": pending,
             "rejected": rejected, "counts": {"accepted": len(accepted),
                                               "pending_confirm": len(pending),
