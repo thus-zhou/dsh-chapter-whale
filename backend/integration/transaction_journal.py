@@ -255,10 +255,26 @@ def _rename_posix_exclusive(source: Path, target: Path) -> bool:
     raise OSError(code, os.strerror(code), str(source), None, str(target))
 
 
+def _case_alias_name(source: Path, target: Path) -> Optional[str]:
+    """Identify the one directory entry behind two case-variant paths."""
+    if (source.parent != target.parent or source.name == target.name
+            or source.name.casefold() != target.name.casefold() or not target.exists()):
+        return None
+    if not source.samefile(target):
+        return None
+    names = {source.name, target.name}.intersection(os.listdir(source.parent))
+    return names.pop() if len(names) == 1 else None
+
+
 def rename_no_replace(source: Path, target: Path) -> None:
     """Move a file without replacing an existing destination."""
     for attempt in range(6):
         try:
+            if _case_alias_name(source, target) == source.name:
+                # Both spellings address the same entry on this volume. A
+                # link/unlink move could remove the only name or be rejected.
+                os.rename(source, target)
+                return
             if os.name == "nt":
                 os.rename(source, target)
                 return
@@ -757,11 +773,13 @@ def _apply_step(project: Path, record: Mapping[str, Any], step: Mapping[str, Any
         target = assert_within(project, step["to_path"])
         target = target.with_name(PurePosixPath(step["to_path"]).name)
         target_sha = _file_sha(target)
-        same_path = source == target
         if expected and target_sha == expected:
-            if not source.exists():
+            if not source.exists() or (source == target and source.name == target.name):
                 return
-            if not same_path:
+            alias_name = _case_alias_name(source, target)
+            if alias_name == target.name:
+                return
+            if alias_name is None:
                 if _file_sha(source) != expected:
                     raise TransactionConflict("rename_source_conflict", str(source), step=index)
                 if os.name == "nt" or not source.samefile(target):
@@ -769,8 +787,6 @@ def _apply_step(project: Path, record: Mapping[str, Any], step: Mapping[str, Any
                 # An interrupted POSIX move already linked this very file.
                 source.unlink()
                 _fsync_dir(source.parent)
-                return
-            if source.name == target.name:
                 return
         elif target.exists() and not target.is_file():
             raise TransactionConflict("target_not_file", str(target), step=index)

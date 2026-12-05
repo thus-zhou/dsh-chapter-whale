@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -259,16 +260,23 @@ class WatchdogTest(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows coordinator recovery only")
     def test_stale_idle_coordinator_with_brackets_in_install_path(self):
-        root = self.root / "backend [copy]"
+        root = self.root.resolve() / "backend [copy]"
         script = root / "integration" / "serial_service.py"
         script.parent.mkdir(parents=True)
-        script.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+        ready = script.with_suffix(".ready")
+        script.write_text("from pathlib import Path\nimport time\n"
+                          "Path(__file__).with_suffix('.ready').touch()\ntime.sleep(60)\n",
+                          encoding="utf-8")
         started = datetime.now(timezone.utc)
         process = subprocess.Popen(
             [sys._base_executable, "-X", "utf8", "-u", str(script)],
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
         try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready.is_file(), "The coordinator fixture did not start")
             state_file = root / "serial.json"
             state_file.write_text(json.dumps({
                 "pid": process.pid,

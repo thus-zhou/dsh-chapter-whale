@@ -64,7 +64,7 @@ class LegacyBatchRecoveryTest(unittest.TestCase):
 
         for scenario in ("within_window", "before_window", "no_durable_end"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as folder:
-                project = make_project(folder)
+                project = make_project(folder).resolve()
                 batch_id = "b" * 32
                 record = studio.project_file(project, "batches", batch_id)
                 payload = b"Persisted local chapter"
@@ -81,7 +81,7 @@ class LegacyBatchRecoveryTest(unittest.TestCase):
                                             "max_revisions": 0, "status": "partial" if finished else "running",
                                             "created_at": started, "finished_at": finished})
                 writer.atomic_json(project / ".webnovel" / "writer_receipts.json", {"1": {
-                    "op_id": op_id, "version_id": commit["version_id"], "destination": str(path),
+                    "op_id": op_id, "version_id": commit["version_id"], "destination": str(path.resolve()),
                     "sha256": versions.file_sha256(path), "creative_contract_hash": writer.creative_contract_hash(project),
                     "review": {**PASS, "body_sha256": writer.body_digest(payload.decode())},
                     "post_save": {"shared_memory": {"status": "synced"}},

@@ -2,7 +2,7 @@
 
 ## 0.8.0 候选版本
 
-[PR #4](https://github.com/thus-zhou/dsh-chapter-whale/pull/4) 的候选版本为 `0.8.0`，功能和修复见 [更新日志](CHANGELOG.md)。源码清单包含 1189 个文件，buildId 为 `bbcfab7d458688bf61c54f4fae31bcab2b98da1bf82ee19ef996c6aabf88cc84`。
+[PR #4](https://github.com/thus-zhou/dsh-chapter-whale/pull/4) 的候选版本为 `0.8.0`，功能和修复见 [更新日志](CHANGELOG.md)。源码清单包含 1189 个文件，buildId 为 `349129c48fd83d18aaf3e280985fc4fd9e9ef41cbcc3d8e37152a7430b219932`。
 
 Windows 轻量包安装 `0.8.0` 的后端代码，并复用已发布的 [v0.7.0 固定 Python 与浏览器运行时](https://github.com/thus-zhou/dsh-chapter-whale/releases/tag/v0.7.0)。公开渠道当前提供 `0.7.5`。
 

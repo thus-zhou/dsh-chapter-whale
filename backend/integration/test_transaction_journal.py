@@ -376,7 +376,7 @@ class TransactionJournalTest(JournalCase):
 
     def test_transaction_rename_keeps_target_that_appears_during_rename(self):
         source = self.root / "正文" / "源.md"
-        target = source.with_name("目标.md")
+        target = source.parent.resolve() / "目标.md"
         source.write_bytes(b"source")
         tx_id = journal.prepare(self.root, [{"kind": "rename", "from_path": "正文/源.md",
                                             "to_path": "正文/目标.md"}])
@@ -402,6 +402,18 @@ class TransactionJournalTest(JournalCase):
         self.assertEqual(result["state"], "done")
         self.assertEqual([file.name for file in source.parent.iterdir()], ["title.md"])
         self.assertEqual((source.parent / "title.md").read_bytes(), b"body")
+
+    def test_transaction_recovers_a_completed_case_only_rename(self):
+        source = self.root / "正文" / "Title.md"
+        target = source.with_name("title.md")
+        source.write_bytes(b"body")
+        tx_id = journal.prepare(self.root, [{"kind": "rename", "from_path": "正文/Title.md",
+                                            "to_path": "正文/title.md"}])
+        os.rename(source, target)
+        result, = journal.recover(self.root)
+        self.assertEqual((result["tx_id"], result["action"]), (tx_id, "applied"))
+        self.assertEqual([path.name for path in target.parent.iterdir()], [target.name])
+        self.assertEqual(target.read_bytes(), b"body")
 
     @unittest.skipIf(os.name == "nt", "Windows moves files without linking")
     def test_transaction_rename_recovers_an_existing_link_to_its_source(self):
