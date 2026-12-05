@@ -97,7 +97,8 @@ class PublishQualityGateTests(unittest.TestCase):
 
         # Real B-track pass review DOES pass the gate
         good_scores = {dim: 85 for dim in quality.DIMENSIONS}
-        b_res = quality.review(self.book, 1, judgments=[{"scores": good_scores}])
+        b_res = quality.review(self.book, 1, judgments=[{"scores": good_scores}],
+                               reviewed_sha256=sha)
         self.assertEqual(b_res["track"], "B")
         self.assertEqual(b_res["verdict"], "pass")
         advisory_b = publication_state.quality_advisory(self.book, 1, content_sha256=sha)
@@ -139,7 +140,7 @@ class PublishQualityGateTests(unittest.TestCase):
         sha = chapter_versions.file_sha256(path)
         # Even with a valid B-track quality pass, corrupt writer_receipts.json must fail-closed
         good_scores = {dim: 90 for dim in quality.DIMENSIONS}
-        quality.review(self.book, 1, judgments=[{"scores": good_scores}])
+        quality.review(self.book, 1, judgments=[{"scores": good_scores}], reviewed_sha256=sha)
         receipts_path = publication_state.receipts_path(self.book)
         receipts_path.write_text("{corrupt json", encoding="utf-8")
         res = publication_state.review_binding(self.book, 1, content_sha256=sha, text=text)
@@ -576,7 +577,12 @@ class BudgetAndSecurityTests(unittest.TestCase):
             outside = self.root / "secret.txt"
             outside.write_text("secret", encoding="utf-8")
             link = src / "link.txt"
-            link.symlink_to(outside)
+            try:
+                link.symlink_to(outside)
+            except (OSError, NotImplementedError) as error:
+                if isinstance(error, OSError) and getattr(error, 'winerror', None) != 1314:
+                    raise
+                self.skipTest("当前环境不能创建符号链接")
             raw = outside.read_bytes()
             manifest = {"contents": [{"path": "link.txt", "bytes": len(raw),
                                       "sha256": hashlib.sha256(raw).hexdigest()}]}

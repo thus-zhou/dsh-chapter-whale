@@ -4,9 +4,10 @@ import hashlib
 import json
 import re
 import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 from . import writer_runner as writer, bridge, model_roles as roles, memory_library
-from . import chapter_versions as versions, publication_state
+from . import chapter_versions as versions, concurrent_engine, publication_state
 from . import costs
 from . import style_profile, style_stats
 
@@ -71,6 +72,13 @@ def sample_list(project):
     return sorted(items,key=lambda x:str(x.get("created_at","")),reverse=True)
 
 
+def read_sample(project, identity, expected_sha256):
+    raw = project_file(project, "samples", identity, ".txt").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise ValueError("示范文件已改变，请重新上传")
+    return raw.decode("utf-8")
+
+
 def segments(text,full):
     size=14000
     if full:
@@ -97,14 +105,14 @@ async def learn_async(project,identity,revision,full=False):
     with writer.file_lock(project/".webnovel"/"writer.lock"),writer.file_lock(project/".webnovel"/"creative.lock"):
         doc=service.read_document(project)
         meta_path=project_file(project,"samples",identity);meta=writer.strict_json(meta_path,{})
-        text=project_file(project,"samples",identity,".txt").read_text(encoding="utf-8")
-        if bridge.sha256_text(text)!=meta.get("sha256"):raise ValueError("示范文件已改变，请重新上传")
+        text=read_sample(project,identity,meta.get("sha256"))
         config=roles.load_config()
         plan=style_stats.sample_plan(text,learning_budget(config))
         parts=segments(text,True) if full else ["".join(style_stats.excerpt(text,plan))]
         conn=roles.connection("A",config)
         token=bridge.sha256_text(meta["sha256"]+str(full)+conn["base_url"]+conn["model"])
         if doc.get("learning",{}).get("token")==token:
+            concurrent_engine.commit_checkpoint()
             meta.update(status="learned",finished_at=doc["learning"]["learned_at"])
             writer.atomic_json(meta_path,meta)
             return {"status":"learned","sample":meta,"creative":doc}
@@ -141,6 +149,7 @@ async def learn_async(project,identity,revision,full=False):
             final=await roles.json_call("A",prompt,config,max_tokens=7000)
             guide=final.get("guide");brief=service.validate_brief(final.get("brief",{}))
             if not isinstance(guide,str) or not guide.strip() or len(guide)>8000 or not any(brief.values()):raise ValueError("学习综合结果不完整")
+            concurrent_engine.commit_checkpoint()
             writer.atomic_json(project_file(project,"creative-backups",uuid.uuid4().hex),doc)
             doc.update(brief={k:brief[k] or doc["brief"][k] for k in service.FIELDS},revision=doc["revision"]+1,
                 learning={"sample_id":identity,"token":token,"guide":guide.strip(),"mode":meta["mode"],"segments":len(parts),"characters":len(text),"learned_at":bridge.now_iso()})
@@ -162,20 +171,24 @@ def learn(project,identity,revision,full=False):return asyncio.run(learn_async(p
 def delete_sample(project,identity):
     """删除样本及其派生引用；档案里对应条目一并移除，写作仍可继续。"""
     project=Path(project).resolve()
-    meta=project_file(project,"samples",identity)
-    if not meta.is_file():raise ValueError("样本不存在")
-    for path in (meta,project_file(project,"samples",identity,".txt"),project_file(project,"learning",identity),
-                 project_file(project,"samples",identity,".json")):
-        try:path.unlink()
-        except FileNotFoundError:pass
-    try:profile=style_profile.remove_sample(project,identity)
-    except (ValueError,OSError):profile=None
-    doc=writer.strict_json(project/".webnovel"/"creative_brief.json",{})
-    if isinstance(doc,dict) and (doc.get("learning") or {}).get("sample_id")==identity:
-        doc["learning"]={}
-        doc["revision"]=int(doc.get("revision",0))+1
-        writer.atomic_json(project/".webnovel"/"creative_brief.json",doc)
-    return {"deleted":identity,"profile":style_profile.public(project)}
+    with writer.file_lock(project / ".webnovel" / "writer.lock"), writer.file_lock(project / ".webnovel" / "creative.lock"):
+        meta = project_file(project, "samples", identity)
+        if not meta.is_file():
+            raise ValueError("样本不存在")
+        for path in (meta, project_file(project, "samples", identity, ".txt"),
+                     project_file(project, "learning", identity)):
+            path.unlink(missing_ok=True)
+        try:
+            style_profile.remove_sample(project, identity)
+        except (ValueError, OSError):
+            pass
+        creative = project / ".webnovel" / "creative_brief.json"
+        doc = writer.strict_json(creative, {})
+        if isinstance(doc, dict) and (doc.get("learning") or {}).get("sample_id") == identity:
+            doc["learning"] = {}
+            doc["revision"] = int(doc.get("revision", 0)) + 1
+            writer.atomic_json(creative, doc)
+        return {"deleted": identity, "profile": style_profile.public(project)}
 
 
 @costs.attributed("brief",project="project",role="E")
@@ -224,6 +237,7 @@ async def plan_async(project,count=5,start=None,locked=False):
     if target.exists():raise FileExistsError("规划文件已存在，不覆盖")
     merged={**old,**{k:old.get(k) or value[k] for k in ("master_outline","volumes","character_arcs","foreshadowing")},"chapters":{**old.get("chapters",{}),**{str(c["id"]):c for c in chapters}}}
     text="<!-- novel-plan:"+json.dumps(value,ensure_ascii=False).replace("-->","—>")+" -->\n\n"+"\n\n".join(f"## 第{c['id']}章 {c['title'].strip()}\n{c['outline'].strip()}" for c in chapters)
+    concurrent_engine.commit_checkpoint()
     bridge._write_text_atomic(target,text)
     writer.atomic_json(path,merged)
     return {"status":"planned","chapters":ids,"path":str(target),"plan":merged}
@@ -374,11 +388,13 @@ def _quarantine_empty_bodies(project, chapters) -> list:
             raw = path.read_bytes()
         except OSError:
             continue
+        concurrent_engine.commit_checkpoint()
         backup = project_file(project, "originals", uuid.uuid4().hex, ".md")
         backup.parent.mkdir(parents=True, exist_ok=True)
         bridge._write_text_atomic(backup, raw.decode("utf-8-sig", errors="replace"))
         path.unlink()
         moved.append(backup)
+        concurrent_engine.commit_completed()
     return moved
 
 
@@ -394,6 +410,35 @@ def _completed_with_bodies(project, doc):
     completed = [c for c in sorted(recorded) if c in existing and c not in empty]
     missing = [c for c in sorted(recorded) if c not in existing or c in empty]
     return completed, missing
+
+
+def _legacy_batch_generation(project, doc, chapter):
+    """Recognize the outstanding legacy writer commit through its durable evidence."""
+    receipt = writer.reviewed_chapters(project).get(chapter)
+    if not receipt:
+        return None
+    op_id = receipt.get("op_id")
+    if not isinstance(op_id, str) or not re.fullmatch(rf"writer-{chapter}-[0-9a-f]{{32}}", op_id):
+        return None
+    commit = versions._load_commit(project, op_id) or {}
+    current = versions.current_version(project, chapter) or {}
+    version_id = receipt.get("version_id")
+    if (not version_id or commit.get("state") != "committed" or commit.get("chapter_id") != chapter
+            or commit.get("previous_sha256") is not None or commit.get("version_id") != version_id
+            or commit.get("content_sha256") != receipt.get("sha256") or current.get("source") != "writer_runner"
+            or current.get("op_id") != op_id or current.get("version_id") != version_id):
+        return None
+    try:
+        started = datetime.fromisoformat(doc.get("last_started_at") or doc["created_at"])
+        committed = datetime.fromisoformat(commit["created_at"])
+        # The old batch clock stored whole seconds. An open run has no durable
+        # end to distinguish its write from a later independent writer run.
+        ended = datetime.fromisoformat(doc["finished_at"]) + timedelta(seconds=1)
+        if started <= committed < ended:
+            return op_id
+    except (KeyError, TypeError, ValueError):
+        pass
+    return None
 
 
 def batch(project,count,word_count,max_revisions,identity,scenes=0):
@@ -433,9 +478,37 @@ def batch(project,count,word_count,max_revisions,identity,scenes=0):
                     bid = pending.get("id") or other.stem
                     raise ValueError(f"有未完成的创作批次（{bid[:8]}），请在原运行记录中继续或放弃旧批次")
             start=writer.next_chapter_id(project)
-            doc={"id":identity,"targets":list(range(start,start+count)),"word_count":word_count,"max_revisions":max_revisions,"scenes":scenes,"status":"running","created_at":bridge.now_iso()}
+            doc={"id":identity,"targets":list(range(start,start+count)),"word_count":word_count,"max_revisions":max_revisions,"scenes":scenes,"status":"running","created_at":bridge.now_iso(), "generation_ownership": 1}
             writer.atomic_json(path,doc)
         if not isinstance(doc,dict) or not isinstance(doc.get("targets"),list) or not doc["targets"] or len(doc["targets"])>30 or any(type(c) is not int or c<=0 for c in doc["targets"]) or len(set(doc["targets"]))!=len(doc["targets"]):raise ValueError("批次记录损坏")
+        generation_attempts = doc.get("generation_attempts", {})
+        target_keys = {str(chapter) for chapter in doc["targets"]}
+        if not isinstance(generation_attempts, dict) or any(
+            key not in target_keys or type(value) is not int or value < 0
+            for key, value in generation_attempts.items()
+        ):
+            raise ValueError("批次正文恢复记录损坏")
+        legacy = doc.get("legacy_generation", {})
+        if legacy and (not isinstance(legacy, dict) or type(legacy.get("chapter")) is not int
+                       or str(legacy["chapter"]) not in target_keys or not isinstance(legacy.get("op_id"), str)
+                       or not re.fullmatch(rf"writer-{legacy['chapter']}-[0-9a-f]{{32}}", legacy["op_id"])):
+            raise ValueError("历史批次正文恢复记录损坏")
+        if "generation_ownership" not in doc:
+            completed_before = set(doc.get("completed") or [])
+            first = next((chapter for chapter in doc["targets"] if chapter not in completed_before), None)
+            present = []
+            if first is not None:
+                present, _ = _completed_with_bodies(project, {"completed": [first]})
+            if present:
+                op_id = _legacy_batch_generation(project, doc, first)
+                if not op_id:
+                    raise FileExistsError(
+                        f"第{first}章已有正文，历史批次没有可核对的提交归属。"
+                        "正文已保留，请核对后放弃旧批次，从下一章继续。"
+                    )
+                legacy = {"chapter": first, "op_id": op_id}
+                doc["legacy_generation"] = legacy
+            doc["generation_ownership"] = 1
         # A resumed batch must not remain visually "partial" while its model runs.
         doc.update(status='running',last_started_at=bridge.now_iso())
         doc.pop('recovery',None)
@@ -450,9 +523,14 @@ def batch(project,count,word_count,max_revisions,identity,scenes=0):
             # reporting success. Empty files are moved aside first so the
             # generator does not hit FileExistsError on a 0-byte chapter.
             print(f"批次记录第{missing_bodies}章已完成但正文缺失，重新生成", flush=True)
-            quarantined = _quarantine_empty_bodies(project, missing_bodies)
+            for chapter in missing_bodies:
+                key = str(chapter)
+                generation_attempts[key] = generation_attempts.get(key, 0) + 1
+            doc["generation_attempts"] = generation_attempts
             doc["completed"] = completed
             completed_set = set(completed)
+            writer.atomic_json(path, doc)
+            quarantined = _quarantine_empty_bodies(project, missing_bodies)
         remaining_targets = [c for c in doc["targets"] if c not in completed_set]
         # Also cover an empty body that was never recorded as completed: the
         # generator refuses to overwrite an existing chapter, even a 0-byte one.
@@ -464,13 +542,26 @@ def batch(project,count,word_count,max_revisions,identity,scenes=0):
             result["quarantined_empty_bodies"] = [str(path) for path in quarantined]
         total = max(1, len(doc["targets"]))
         try:
-            for idx, chapter in enumerate(remaining_targets):
+            for chapter in remaining_targets:
+                concurrent_engine.commit_checkpoint(prepare_only=True)
                 done_count = len(result["completed"])
                 pct = min(95, max(5, round((done_count / total) * 100)))
                 print(f"NOVEL_HELPER_PROGRESS:{json.dumps({'stage': 'B', 'label': f'创作第{chapter}章（{done_count + 1}/{total}）', 'percent': pct, 'current': done_count, 'total': total, 'chapter': chapter}, ensure_ascii=False)}", flush=True)
                 print(f"创作第{chapter}章",flush=True)
-                asyncio.run(writer._generate_chapter_locked(project,doc["word_count"],doc["max_revisions"],chapter,False,int(doc.get("scenes") or 0)))
-                result["completed"].append(chapter);doc.update(result,status="running");writer.atomic_json(path,doc)
+                attempt = generation_attempts.get(str(chapter), 0)
+                generation_op_id = f"studio-batch-{identity}-{chapter}-{attempt}"
+                if not attempt and legacy and legacy["chapter"] == chapter:
+                    generation_op_id = legacy["op_id"]
+                generated = asyncio.run(writer._generate_chapter_locked(
+                    project, doc["word_count"], doc["max_revisions"], chapter, False,
+                    int(doc.get("scenes") or 0), generation_op_id=generation_op_id))
+                post_save = generated.get("post_save") if isinstance(generated, dict) else None
+                if isinstance(post_save, dict) and post_save.get("status") == "receipt_update_failed":
+                    raise RuntimeError(f"第{chapter}章已保存，保存后的处理结果仍待写回回执")
+                result["completed"].append(chapter)
+                doc.update(result, status="running")
+                writer.atomic_json(path, doc)
+                concurrent_engine.commit_completed()
             missing_after = [c for c in doc["targets"] if c not in writer.existing_chapter_ids(project)]
             if missing_after:
                 raise RuntimeError(f"批次第{missing_after}章没有正文落盘，未标记完成")
@@ -485,9 +576,10 @@ def batch(project,count,word_count,max_revisions,identity,scenes=0):
             raise
 
 
-def polish_existing(project,chapter,min_words=0,preview=False):
+def polish_existing(project,chapter,min_words=0,preview=False, *, task_id=""):
     project=Path(project).resolve()
     from . import revision_plan
+    op_id = "polish-task-" + hashlib.sha256(task_id.encode()).hexdigest()[:32] if task_id and not preview else ""
     with writer.file_lock(project/".webnovel"/"writer.lock"):
         for record in bridge.load_manifest().get("books",{}).values():
             if Path(record.get("project_root","")).resolve()==project and record.get("chapters",{}).get(str(chapter),{}).get("status")=="published":
@@ -504,6 +596,31 @@ def polish_existing(project,chapter,min_words=0,preview=False):
         source=files[0]
         if source.is_symlink() or (project/"正文").resolve() not in source.resolve().parents:raise ValueError("不安全的正文路径")
         old=source.read_bytes();content=old.decode("utf-8-sig")
+
+        def result(receipt, post):
+            review = receipt.get("review") or {}
+            return {"status": "polished", "chapter_id": chapter, "post_save": post, "backup_saved": True,
+                    "review_decision": review.get("review_decision", ""),
+                    "human_review_required": writer.human_review_handoff(review, bridge.body_digest(content))}
+
+        if op_id:
+            writer._recover_writer_commit(project, chapter, op_id, commit_kind="polish")
+            commit = versions._load_commit(project, op_id)
+            if commit and commit.get("state") != "abandoned":
+                saved = publication_state.chapter_receipt(project, chapter, strict=True)
+                current = versions.current_version(project, chapter) or {}
+                if (commit.get("state") != "committed" or saved.get("op_id") != op_id
+                        or saved.get("version_id") != current.get("version_id")
+                        or saved.get("sha256") != versions.file_sha256(source)
+                        or current.get("op_id") != op_id
+                        or saved.get("creative_contract_hash", "") != bridge.creative_contract_hash(project)):
+                    raise ValueError("排队润色的原版本已变化或需要恢复，请核对后再继续")
+                content = source.read_text(encoding="utf-8-sig")
+                post = saved.get("post_save", {})
+                if saved.get("post_save_pending"):
+                    post = asyncio.run(writer._finish_generation_artifacts(project, chapter, content, saved))
+                return result(saved, post)
+
         Executor,get_ai=writer._load_webnovel_services();ai=get_ai();config=roles.load_config()
         if roles.enabled(config):ai=roles.RoleRouter(config,ai)
         executor=Executor(project,ai)
@@ -518,6 +635,7 @@ def polish_existing(project,chapter,min_words=0,preview=False):
         def keep(reason,candidate):
             if source.read_bytes()!=old or bridge.creative_contract_hash(project)!=contract:
                 raise ValueError("润色期间正文或要求已改变，候选未保存")
+            concurrent_engine.commit_checkpoint()
             record=revision_plan.save_preview(project,chapter,content,candidate,base_sha256=base_sha,
                 contract_hash=contract,mode=(meta or {}).get('mode','targeted_fix'),
                 auto_issues=((meta or {}).get('plan') or {}).get('auto',[]),
@@ -535,18 +653,38 @@ def polish_existing(project,chapter,min_words=0,preview=False):
             raise
         if source.read_bytes()!=old or bridge.creative_contract_hash(project)!=contract:raise ValueError("润色期间正文或要求已改变，原文未覆盖")
         if preview:return keep('ready',rewritten)
+        concurrent_engine.commit_checkpoint()
         backup=project_file(project,"originals",uuid.uuid4().hex,".md");backup.parent.mkdir(parents=True,exist_ok=True)
         bridge._write_text_atomic(backup,content)
         payload=rewritten.encode("utf-8");receipts_path=project/".webnovel"/"writer_receipts.json"
         receipts=writer.strict_json(receipts_path,{})
         prepared_sha = hashlib.sha256(payload).hexdigest()
+        receipt={"destination":str(source.resolve()),"sha256":prepared_sha,"review":review,"creative_contract_hash":contract,"reviewed_at":bridge.now_iso(),"revision_rounds":0}
+        handoff=isinstance(review,dict) and review.get("review_decision")=="needs_human_review" and review.get("human_review_required") is True
+        if op_id:
+            from . import chapter_editor
+            with chapter_editor._locked(project, chapter):
+                if versions.file_sha256(source) != base_sha or bridge.creative_contract_hash(project) != contract:
+                    raise versions.VersionConflict("concurrent_modification")
+                pending = {**receipt, "op_id": op_id, "commit_kind": "polish"}
+                if not handoff:
+                    pending["candidates"] = {}
+                writer._require_receipt_update(
+                    project, chapter, lambda entry: entry.update(pending_writer_commit=pending))
+                versions.commit_raw_bytes(project, chapter, payload, op_id=op_id, expected_sha256=base_sha,
+                                          source="studio_polish", note="润色回写", expected_contract_hash=contract)
+                saved = writer._finish_writer_commit(project, chapter, pending)
+                if saved is None:
+                    raise RuntimeError("润色正文已写入，审查回执待恢复")
+                concurrent_engine.commit_completed()
+            content = rewritten
+            post = asyncio.run(writer._finish_generation_artifacts(project, chapter, content, saved, executor))
+            return result(saved, post)
         versions.commit_raw_bytes(project, chapter, payload,
                                   op_id=f"polish-{uuid.uuid4().hex[:16]}",
                                   expected_sha256=base_sha,
                                   source="studio_polish", note="润色回写",
                                   allow_new=False)
-        receipt={"destination":str(source.resolve()),"sha256":prepared_sha,"review":review,"creative_contract_hash":contract,"reviewed_at":bridge.now_iso(),"revision_rounds":0}
-        handoff=isinstance(review,dict) and review.get("review_decision")=="needs_human_review" and review.get("human_review_required") is True
         # P2-6: write the new body before saving candidates. save_candidates
         # re-reads the body file and rejects a digest that does not match, so
         # saving the receipt first would leave both modules "failed" until the
@@ -557,7 +695,13 @@ def polish_existing(project,chapter,min_words=0,preview=False):
             receipt["candidates"]=writer._commit_review_candidates(project,chapter,rewritten,review,_writer_locked=True)
         # Preserve published_sha256/publish/staged_at fields written by the
         # publication layer; polishing only changes the review snapshot.
-        publication_state._update(project, chapter, lambda entry: entry.update(receipt))
+        def replace_review(entry):
+            for field in ("review_pending", "pending_writer_commit", "post_save_pending", "post_save", "candidates"):
+                entry.pop(field, None)
+            entry.update(receipt)
+
+        writer._require_receipt_update(project, chapter, replace_review)
+        concurrent_engine.commit_completed()
         receipts=writer.strict_json(receipts_path,{})
         merged_receipt=receipts.get(str(chapter), receipt)
         post=asyncio.run(writer._sync_committed_artifacts(executor,chapter,rewritten,merged_receipt,receipts,receipts_path))
@@ -590,8 +734,11 @@ def sync_existing_artifacts(project, chapter):
         Executor,get_ai=writer._load_webnovel_services();ai=get_ai();config=roles.load_config()
         if roles.enabled(config):ai=roles.RoleRouter(config,ai)
         executor=Executor(project,ai)
-        path=project/'.webnovel'/'writer_receipts.json';receipts=writer.strict_json(path,{})
-        result=asyncio.run(writer._sync_committed_artifacts(executor,chapter,content,receipts[str(chapter)],receipts,path))
+        if current.get('post_save_pending'):
+            result=asyncio.run(writer._finish_generation_artifacts(project,chapter,content,current,executor))
+        else:
+            path=project/'.webnovel'/'writer_receipts.json';receipts=writer.strict_json(path,{})
+            result=asyncio.run(writer._sync_committed_artifacts(executor,chapter,content,receipts[str(chapter)],receipts,path))
         failure=result.get('continuity_failure') if isinstance(result,dict) else None
         if isinstance(failure,dict):
             from .failure_info import PostSaveIncomplete

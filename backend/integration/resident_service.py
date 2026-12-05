@@ -12,12 +12,13 @@ import shutil
 import signal
 import sqlite3
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
-from . import bridge, scheduler as s, writer_runner as writer
+from . import bridge, costs, model_roles, scheduler as s, writer_runner as writer
 
 SCHEMA = 1
 DEFAULT_INTERVAL = 30
@@ -94,19 +95,15 @@ def volume_report(root: Optional[Path] = None, *, min_free: int = MIN_FREE_BYTES
     except OSError as exc:
         report.update(status="missing", reason=f"数据目录不可创建：{exc}")
         return report
-    probe = base / ".resident-write-probe"
     try:
-        probe.write_text("ok", encoding="utf-8")
+        with tempfile.NamedTemporaryFile(dir=base, prefix=".resident-write-probe-") as probe:
+            probe.write(b"ok")
+            probe.flush()
     except OSError as exc:
         status = "read_only" if getattr(exc, "errno", None) not in (28, 122) else "low_space"
         reason = ("数据卷只读：" if status == "read_only" else "磁盘已满，无法写入：") + str(exc)
         report.update(status=status, reason=reason)
         return report
-    finally:
-        try:
-            probe.unlink()
-        except OSError:
-            pass
     free = free_bytes(base)
     report["free_bytes"] = free
     if free < 0:
@@ -123,10 +120,8 @@ def config_report(root: Optional[Path] = None) -> Dict[str, Any]:
     """配置可用性：ready/empty/broken。empty 与 broken 都不认领任务。"""
     if root is None:
         path = Path(s.SCHEDULER_PATH)
-        base = bridge.COMBINED_ROOT
     else:
-        base = Path(root)
-        path = base / "integration_data" / "scheduler.json"
+        path = Path(root) / "integration_data" / "scheduler.json"
     if not Path(path).exists():
         return {"ok": False, "status": "empty", "path": str(path), "jobs": 0,
                 "reason": "尚未初始化任务配置：先建任务再开调度"}
@@ -410,7 +405,7 @@ def run(
         # 上次被强杀留下的 running/failed 批次：先补齐提交，再交给 due_jobs 重试。
         recovered = _recover_pending(base)
         while not _STOP["requested"]:
-            config = config_report(base)
+            config = config_report(root)
             volume = volume_report(base)
             degraded = "" if config["ok"] and volume["ok"] else (
                 config["status"] if not config["ok"] else volume["status"])
@@ -437,7 +432,9 @@ def run(
                 job_id = summary["id"] if isinstance(summary, dict) else str(summary)
                 _safe(write_heartbeat, base, state="running", job_id=job_id)
                 try:
-                    result = s.run_once(job_id)
+                    ledger = os.environ.get("NOVEL_HELPER_COST_DB") or str(base / "integration_data" / "costs.sqlite3")
+                    with model_roles.config_root(base), costs.scope(db=ledger):
+                        result = s.run_once(job_id, draft_only=True)
                     counts[_outcome(result)] += 1
                 except Exception as exc:
                     counts["failed"] += 1
@@ -479,7 +476,7 @@ def _outcome(result: Any) -> str:
         status = str(result.get("status") or "")
     if status == "success":
         return "claimed"
-    if status in {"already_ran", "busy", "skipped", "stopped"}:
+    if status in {"already_ran", "busy", "disabled", "skipped", "stopped"}:
         return "skipped"
     if status == "blocked":
         return "blocked"
@@ -507,18 +504,8 @@ def _recover_pending(base: Path) -> int:
 
 
 BACKUP_TREES = ("books", "works", "integration_data", "logs")
-
-
-def _sqlite_files(root: Path) -> Iterable[Path]:
-    skip = service_paths(root)["backups"].resolve()
-    for pattern in ("*.sqlite3", "*.sqlite"):
-        for path in sorted(root.rglob(pattern)):
-            if not path.is_file():
-                continue
-            resolved = path.resolve()
-            if skip == resolved or skip in resolved.parents:
-                continue
-            yield path
+_SQLITE_SUFFIXES = {".sqlite3", ".sqlite", ".db"}
+_SQLITE_HEADER = b"SQLite format 3\x00"
 
 
 def _manifest_record(entries: List[Dict[str, Any]], relative: str, kind: str,
@@ -572,6 +559,18 @@ def _reconcile_resident_versions(base: Path, target: Path,
         objects = 0
         try:
             with journal._versions_lock(project, 5.0):
+                backed_receipt = None
+                for name in journal._WRITER_RECEIPT_PATHS:
+                    journal.assert_within(project, name)
+                    receipt = project / name
+                    relative = str(receipt.relative_to(base))
+                    if receipt.is_file():
+                        _copy_into_backup(base, receipt, target, entries)
+                        if backed_receipt is None:
+                            backed_receipt = target / relative
+                    elif any(row.get("path") == relative for row in entries):
+                        (target / relative).unlink(missing_ok=True)
+                        entries[:] = [row for row in entries if row.get("path") != relative]
                 source_index = project / ".webnovel" / "chapter_versions" / "index.json"
                 if not source_index.is_file():
                     continue
@@ -584,39 +583,35 @@ def _reconcile_resident_versions(base: Path, target: Path,
                     reports.append({"book": str(Path(*book_rel)), "ok": False,
                                     "problems": ["index_unreadable"]})
                     continue
+                if backed_receipt is not None:
+                    problems.extend(journal._receipt_version_problems(index_data, backed_receipt.read_bytes()))
                 current = journal._index_current(index_data)
-                source_bodies = journal._body_sha_map(project / "正文")
+                source_bodies = journal._body_files_by_chapter(project / "正文")
+                dest_body = dest_root / "正文"
+                backup_bodies = journal._body_files_by_chapter(dest_body)
                 for number, sha in sorted(current.items()):
-                    if source_bodies.get(number) != sha:
+                    bodies = [(path, journal._file_sha(path)) for path in source_bodies.get(number, [])]
+                    if any(actual == sha for _, actual in bodies):
+                        chapters += 1
+                    else:
                         problems.append(f"index_body_missing:{number}")
-                        continue
-                    body_path = None
-                    for path in (project / "正文").glob("*.md"):
-                        if (journal._body_chapter_number(path.name) == number
-                                and not journal._is_link_like(path)):
-                            body_path = path
-                            break
-                    if body_path is None:
-                        problems.append(f"index_body_missing:{number}")
-                        continue
-                    dest_body_dir = dest_root / "正文"
-                    if dest_body_dir.is_dir():
-                        for stale in sorted(dest_body_dir.glob("*.md")):
-                            if stale.name == body_path.name:
-                                continue
-                            if journal._body_chapter_number(stale.name) != number:
+                    if len(bodies) > 1:
+                        problems.append(f"index_body_duplicate:{number}")
+                    elif bodies and bodies[0][1] == sha:
+                        keep = bodies[0][0]
+                        for stale in backup_bodies.get(number, []):
+                            if stale.name == keep.name:
                                 continue
                             try:
                                 stale.unlink()
                             except OSError:
                                 continue
                             stale_rel = str(stale.relative_to(target))
-                            entries[:] = [row for row in entries
-                                          if row.get("path") != stale_rel]
-                    target_body = dest_root / "正文" / body_path.name
-                    if not (target_body.is_file() and journal._file_sha(target_body) == sha):
-                        _copy_into_backup(base, body_path, target, entries)
-                    chapters += 1
+                            entries[:] = [row for row in entries if row.get("path") != stale_rel]
+                    for body_path, actual in bodies:
+                        target_body = dest_body / body_path.name
+                        if actual is not None and journal._file_sha(target_body) != actual:
+                            _copy_into_backup(base, body_path, target, entries)
                 for number, sha in journal._index_version_objects(index_data):
                     objects += 1
                     source_object = project / ".webnovel" / "chapter_versions" / "objects" / f"{sha}.txt"
@@ -626,6 +621,17 @@ def _reconcile_resident_versions(base: Path, target: Path,
                         continue
                     if journal._file_sha(dest_object) != sha:
                         _copy_into_backup(base, source_object, target, entries)
+                for folder, archived, payload_sha in journal._trash_entries(dest_root / ".webnovel" / "trash"):
+                    if not journal._trash_payload_intact(folder, payload_sha):
+                        problems.append(f"trash_payload_missing:{folder.name}")
+                    for sha, rel in journal._trash_history_objects(archived, payload_sha):
+                        if journal._file_sha(dest_root / rel) == sha:
+                            continue
+                        source = project / rel
+                        if not journal._is_link_like(source) and journal._file_sha(source) == sha:
+                            _copy_into_backup(base, source, target, entries)
+                        else:
+                            problems.append(f"trash_object_missing:{folder.name}:{sha}")
         except Exception as exc:  # noqa: BLE001 - one bad book must not abort backup
             reports.append({"book": str(Path(*book_rel)), "ok": False,
                             "problems": [f"reconcile_error:{type(exc).__name__}"]})
@@ -635,22 +641,53 @@ def _reconcile_resident_versions(base: Path, target: Path,
     return reports
 
 
-def _backup_tree(base: Path) -> Iterable[Path]:
-    """备份范围：正文、版本/回执、运行记录、日志；不含服务自身状态与旧备份。"""
-    skip = service_dir(base).resolve()
+def _backup_tree(base: Path, destination: Path) -> Iterable[Path]:
+    """共用文件与数据库的备份白名单。"""
+    root = base.resolve()
+    excluded = (service_dir(base).resolve(), destination.resolve())
     for name in BACKUP_TREES:
         folder = base / name
-        if not folder.is_dir():
+        if not folder.is_dir() or folder.is_symlink():
             continue
         for path in sorted(folder.rglob("*")):
-            if not path.is_file():
+            if not path.is_file() or path.is_symlink() or path.name.endswith(("-wal", "-shm")):
                 continue
             resolved = path.resolve()
-            if skip == resolved or skip in resolved.parents:
+            if not resolved.is_relative_to(root / name):
                 continue
-            if path.suffix in {".sqlite3", ".sqlite"} or path.name.endswith(("-wal", "-shm")):
-                continue  # SQLite 走 backup API，避免拷到半写状态
+            if any(resolved.is_relative_to(skip) for skip in excluded):
+                continue
             yield path
+
+
+def _workbench_backup_members(paths: Iterable[Path]) -> Iterable[Path]:
+    return (path for path in paths if path.parent.name == ".webnovel" and path.name == "workbench.sqlite3")
+
+
+def _reconcile_resident_annotation_snapshots(base: Path, target: Path,
+                                             entries: List[Dict[str, Any]]) -> List[str]:
+    from . import transaction_journal as journal
+
+    members = {Path(row["path"]) for row in entries}
+    problems: List[str] = []
+    for workbench in sorted(_workbench_backup_members(members)):
+        try:
+            data = (target / workbench).read_bytes()
+        except OSError:
+            problems.append(f"{workbench}:annotation_snapshot_unreadable")
+            continue
+        book = workbench.parent.parent
+        for digest, relative in journal._annotation_snapshot_members(data):
+            member = book / relative
+            if member in members and journal._file_sha(target / member) == digest:
+                continue
+            original = base / member
+            if not journal._is_link_like(original) and journal._file_sha(original) == digest:
+                _copy_into_backup(base, original, target, entries)
+                members.add(member)
+            else:
+                problems.append(f"{book}:annotation_snapshot_missing:{digest}")
+    return problems
 
 
 def backup(root: Optional[Path] = None, dest: Optional[Path] = None, *, now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -661,9 +698,25 @@ def backup(root: Optional[Path] = None, dest: Optional[Path] = None, *, now: Opt
         target = service_paths(base)["backups"] / f"backup-{stamp}"
     else:
         target = Path(dest)
+    base_root = base.resolve()
+    target_root = target.resolve()
+    inside_source = any(target_root.is_relative_to((base_root / name).resolve()) for name in BACKUP_TREES)
+    if (base_root.is_relative_to(target_root)
+            or (inside_source and not target_root.is_relative_to(service_paths(base)["backups"].resolve()))):
+        raise ValueError("备份目标不能覆盖数据卷或其备份源目录")
     target.mkdir(parents=True, exist_ok=True)
     manifest_files: List[Dict[str, Any]] = []
-    for db_path in _sqlite_files(base):
+    inputs = list(_backup_tree(base, target))
+    databases = set()
+    for path in inputs:
+        if path.suffix.lower() in _SQLITE_SUFFIXES:
+            with path.open("rb") as stream:
+                header = stream.read(len(_SQLITE_HEADER))
+                if header == _SQLITE_HEADER or (not header and path.suffix.lower() != ".db"):
+                    databases.add(path)
+                elif path.suffix.lower() != ".db":
+                    raise ValueError(f"SQLite 备份校验失败：{path.relative_to(base)}")
+    for db_path in sorted(databases):
         relative = db_path.relative_to(base)
         out = target / relative
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -673,13 +726,15 @@ def backup(root: Optional[Path] = None, dest: Optional[Path] = None, *, now: Opt
             try:
                 source.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 source.backup(clone)
+                if clone.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise ValueError(f"SQLite 备份校验失败：{relative}")
             finally:
                 clone.close()
         finally:
             source.close()
         manifest_files.append({"path": str(relative), "kind": "sqlite",
                                "sha256": _file_sha(out), "bytes": out.stat().st_size})
-    for item in _backup_tree(base):
+    for item in (path for path in inputs if path not in databases):
         relative = item.relative_to(base)
         out = target / relative
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -690,6 +745,7 @@ def backup(root: Optional[Path] = None, dest: Optional[Path] = None, *, now: Opt
     consistency = _reconcile_resident_versions(base, target, manifest_files)
     problems = [f"{row.get('book')}:{item}" for row in consistency
                 for item in (row.get("problems") or [])]
+    problems.extend(_reconcile_resident_annotation_snapshots(base, target, manifest_files))
     manifest = {"schema": SCHEMA, "created_at": bridge.now_iso(), "files": len(manifest_files),
                 "root": str(base), "dest": str(target), "contents": manifest_files,
                 "versions_consistency": consistency,
@@ -722,6 +778,8 @@ def restore(root: Optional[Path] = None, source: Optional[Path] = None, *,
     if not manifest_path.exists():
         raise ValueError(f"备份缺少 backup.json：{source}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("ok") is False:
+        raise ValueError("备份清单标记为不一致，拒绝还原")
     recorded = str(manifest.get("root") or "")
     if recorded and not allow_root_mismatch:
         try:
@@ -790,6 +848,30 @@ def _restore_into(base: Path, source: Path, force: bool,
         except (OSError, ValueError):
             raise ValueError(f"还原目标路径越界：{relative}") from None
         items.append((Path(relative), data))
+    from . import transaction_journal as journal
+
+    verified = dict(items)
+    indexed_suffix = (".webnovel", "chapter_versions", "index.json")
+    for member, data in verified.items():
+        if member.parts[-3:] != indexed_suffix:
+            continue
+        book = member.parent.parent.parent
+        receipts = next((verified[book / name] for name in journal._WRITER_RECEIPT_PATHS
+                         if book / name in verified), None)
+        if receipts is not None:
+            try:
+                index_data = json.loads(data.decode("utf-8-sig"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            problems = journal._receipt_version_problems(index_data, receipts)
+            if problems:
+                raise ValueError(f"备份审查回执缺少对应版本（{book} / {problems[0]}）")
+    for workbench in _workbench_backup_members(verified):
+        book = workbench.parent.parent
+        for digest, relative in journal._annotation_snapshot_members(verified[workbench]):
+            snapshot = verified.get(book / relative)
+            if snapshot is None or _digest(snapshot) != digest:
+                raise ValueError(f"备份缺少批注快照（annotation_snapshot_missing，{book} / {digest}）")
     # Refuse before touching any target so a half-restore cannot happen.
     for relative, _data in items:
         out = base / relative
@@ -808,7 +890,7 @@ def _restore_into(base: Path, source: Path, force: bool,
                 temp.unlink()
             except OSError:
                 pass
-        if out.suffix in {".sqlite3", ".sqlite"}:
+        if out.suffix.lower() in _SQLITE_SUFFIXES and data.startswith(_SQLITE_HEADER):
             for suffix in ("-wal", "-shm"):
                 sidecar = out.with_name(out.name + suffix)
                 if sidecar.exists():
@@ -858,9 +940,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(read_checkpoint(root), ensure_ascii=False, indent=2))
         return 0
     if args.command == "backup":
-        print(json.dumps(backup(root, Path(args.dest) if args.dest else None),
-                         ensure_ascii=False, indent=2))
-        return 0
+        report = backup(root, Path(args.dest) if args.dest else None)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["ok"] else 1
     print(json.dumps(restore(root, Path(args.source) if args.source else None, force=args.force,
                              allow_root_mismatch=bool(args.allow_root_mismatch)),
                      ensure_ascii=False, indent=2))

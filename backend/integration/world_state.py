@@ -149,35 +149,39 @@ def _peek_chapter_uid(project, chapter: int) -> str:
     return str(row[0]) if row else ""
 
 
-def _close_previous_windows(db, *, fact_id: str, entity_id, subject, predicate,
-                            authority: str, valid_from_chapter) -> None:
-    """Close older active windows with the same entity/subject/predicate.
+def _close_previous_windows(db, fact: Dict[str, Any]) -> None:
+    """Close older windows for the same fact domain, subject and story time.
 
     Audit C3-07/C3-10: the authority rank comes from ``AUTHORITY`` (numeric
     parameter), so ``ai_inferred`` can no longer close a ``draft_prose`` window.
     """
-    if valid_from_chapter is None:
+    start = max((int(chapter) for chapter in (fact.get("valid_from_chapter"), fact.get("effective_from_chapter"))
+                 if chapter is not None), default=None)
+    if start is None:
         return
-    rank = AUTHORITY.get(str(authority), 0)
+    authority = str(fact.get("authority_level") or "")
+    rank = AUTHORITY.get(authority, 0)
     db.execute(
         "UPDATE world_facts SET valid_until_chapter=?, updated_at=? "
-        "WHERE entity_id IS ? AND subject=? AND predicate=? AND assertion_type='fact' "
+        "WHERE domain=? AND entity_id IS ? AND subject=? AND predicate=? AND assertion_type='fact' "
+        "AND COALESCE(story_time,'')=COALESCE(?,'') "
         "AND status='active' AND fact_id!=? AND valid_until_chapter IS NULL "
         "AND (pinned=0 OR ?='author_locked') "
         "AND (author_locked=0 OR ?='author_locked') "
         "AND " + _AUTHORITY_CASE + " <= ? "
-        "AND (valid_from_chapter IS NULL OR valid_from_chapter < ?)",
-        (int(valid_from_chapter) - 1, _now(), entity_id, str(subject or ""),
-         str(predicate or ""), fact_id, authority, authority, rank,
-         int(valid_from_chapter)),
+        "AND (valid_from_chapter IS NULL OR valid_from_chapter < ?) "
+        "AND (effective_from_chapter IS NULL OR effective_from_chapter < ?)",
+        (start - 1, _now(), fact["domain"], fact.get("entity_id"), str(fact.get("subject") or ""),
+         str(fact.get("predicate") or ""), fact.get("story_time"), fact["fact_id"],
+         authority, authority, rank, start, start),
     )
 
 
 def upsert_fact(project, fact: Dict[str, Any]) -> Dict[str, Any]:
     """Insert/update one fact with authority + status validation.
 
-    The same logical fact (entity + assertion + predicate + object + validity
-    window) is updated instead of duplicated; a lower-authority inference never
+    The same logical fact within a domain, story time and validity window
+    is updated instead of duplicated; a lower-authority inference never
     overwrites a higher-authority row.
     """
     domain = str(fact.get("domain") or "")
@@ -214,13 +218,16 @@ def upsert_fact(project, fact: Dict[str, Any]) -> Dict[str, Any]:
             # 审计 C3-09：逻辑键含 assertion_type，同键传闻不得覆盖事实，
             # 也不得复用其 fact_id 把叙述层次静默降级。
             duplicate = db.execute(
-                "SELECT fact_id FROM world_facts WHERE entity_id IS ? AND subject=? AND predicate=? "
+                "SELECT fact_id FROM world_facts WHERE domain=? AND entity_id IS ? AND subject=? AND predicate=? "
                 "AND object=? AND assertion_type=? "
+                "AND COALESCE(story_time,'')=COALESCE(?,'') "
                 "AND COALESCE(valid_from_chapter,-1)=COALESCE(?,-1) "
-                "AND COALESCE(valid_until_chapter,-1)=COALESCE(?,-1) LIMIT 1",
-                (fact.get("entity_id"), str(fact.get("subject") or ""),
+                "AND COALESCE(valid_until_chapter,-1)=COALESCE(?,-1) "
+                "AND COALESCE(effective_from_chapter,-1)=COALESCE(?,-1) LIMIT 1",
+                (domain, fact.get("entity_id"), str(fact.get("subject") or ""),
                  str(fact.get("predicate") or ""), str(fact.get("object") or ""), assertion,
-                 fact.get("valid_from_chapter"), fact.get("valid_until_chapter"))).fetchone()
+                 fact.get("story_time"), fact.get("valid_from_chapter"), fact.get("valid_until_chapter"),
+                 fact.get("effective_from_chapter"))).fetchone()
             if duplicate:
                 fact_id = str(duplicate[0])
                 existing = db.execute("SELECT * FROM world_facts WHERE fact_id=?",
@@ -248,10 +255,8 @@ def upsert_fact(project, fact: Dict[str, Any]) -> Dict[str, Any]:
                     status = str(previous.get("status"))
         if (not explicit_id or previous is None) and status == "active" and assertion == "fact":
             # 审计 C3-07：显式 fact_id 的新事实同样要关闭旧窗口。
-            _close_previous_windows(db, fact_id=fact_id, entity_id=fact.get("entity_id"),
-                                    subject=fact.get("subject"), predicate=fact.get("predicate"),
-                                    authority=authority,
-                                    valid_from_chapter=fact.get("valid_from_chapter"))
+            _close_previous_windows(db, {**fact, "fact_id": fact_id, "domain": domain,
+                                         "authority_level": authority})
         db.execute(
             "INSERT INTO world_facts(fact_id, entity_id, pinned, domain, assertion_type, subject, "
             "predicate, object, story_time, narrative_chapter, valid_from_chapter, valid_until_chapter, "
@@ -305,11 +310,7 @@ def set_fact_status(project, fact_id: str, status: str) -> Dict[str, Any]:
         db.execute("UPDATE world_facts SET status=?, updated_at=? WHERE fact_id=?",
                    (status, _now(), fact_id))
         if status == "active" and str(previous.get("assertion_type") or "fact") == "fact":
-            _close_previous_windows(db, fact_id=fact_id, entity_id=previous.get("entity_id"),
-                                    subject=previous.get("subject"),
-                                    predicate=previous.get("predicate"),
-                                    authority=str(previous.get("authority_level") or "ai_inferred"),
-                                    valid_from_chapter=previous.get("valid_from_chapter"))
+            _close_previous_windows(db, previous)
     return get_fact(project, fact_id)
 
 
@@ -319,8 +320,9 @@ def facts_for_chapter(project, chapter: int, *, domain: Optional[str] = None,
     clauses = ["status='active'",
                "authority_level NOT IN ('future_plan','discarded_candidate')",
                "(valid_from_chapter IS NULL OR valid_from_chapter <= ?)",
+               "(effective_from_chapter IS NULL OR effective_from_chapter <= ?)",
                "(valid_until_chapter IS NULL OR valid_until_chapter >= ?)"]
-    params: List[Any] = [int(chapter), int(chapter)]
+    params: List[Any] = [int(chapter)] * 3
     if domain:
         clauses.append("domain=?"); params.append(domain)
     if entity_id:
@@ -393,11 +395,7 @@ def confirm_fact(project, fact_id: str, *, authority_level: str = "confirmed_pro
         if row is not None:
             confirmed = _row_fact(row)
             if str(confirmed.get("assertion_type") or "fact") == "fact":
-                _close_previous_windows(db, fact_id=fact_id, entity_id=confirmed.get("entity_id"),
-                                        subject=confirmed.get("subject"),
-                                        predicate=confirmed.get("predicate"),
-                                        authority=authority_level,
-                                        valid_from_chapter=confirmed.get("valid_from_chapter"))
+                _close_previous_windows(db, confirmed)
     return get_fact(project, fact_id)
 
 
@@ -522,15 +520,15 @@ def is_ignored(project, fact_id: str, chapter_uid: str, version_id: str) -> bool
 def detect_conflicts(project, chapter: int) -> List[Dict[str, Any]]:
     """Same entity/predicate with incompatible objects at the same story time."""
     facts = facts_for_chapter(project, chapter)
-    grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    grouped: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
     for fact in facts:
         if fact.get("assertion_type") in {"lie", "rumor", "belief"}:
             continue
         key = (str(fact.get("entity_id") or fact.get("subject") or ""),
-               str(fact.get("predicate") or ""))
+               str(fact.get("predicate") or ""), _normalize(fact.get("story_time")))
         grouped.setdefault(key, []).append(fact)
     conflicts = []
-    for (entity, predicate), rows in grouped.items():
+    for (entity, predicate, _), rows in grouped.items():
         if len(rows) < 2:
             continue
         objects = {_normalize(row.get("object")) for row in rows}
@@ -609,9 +607,14 @@ def build_context(project, chapter: int, *, query: str = "", budget_chars: int =
     facts = facts_for_chapter(project, chapter)
     pinned = [fact for fact in facts if fact.get("pinned") or fact.get("authority_level") in
               {"author_locked", "confirmed_prose", "published_prose"}]
+    fact_lines = []
+    for fact in pinned[:40]:
+        line = f"- {fact.get('subject')}{fact.get('predicate')}{fact.get('object')}"
+        if fact.get("story_time"):
+            line += f"（故事时间：{fact['story_time']}）"
+        fact_lines.append(line)
     l2_text = "\n".join(
-        [f"- 人物卡 {card['name']}（{card['kind']}）：{card.get('card_md', '')}" for card in cards] +
-        [f"- {fact.get('subject')}{fact.get('predicate')}{fact.get('object')}" for fact in pinned[:40]])
+        [f"- 人物卡 {card['name']}（{card['kind']}）：{card.get('card_md', '')}" for card in cards] + fact_lines)
     add("L2", "全书长期记忆", [{"kind": "card", "entity_id": card["entity_id"]} for card in cards] +
         [{"kind": "fact", "fact_id": fact["fact_id"]} for fact in pinned[:40]], l2_text, 0.20)
     outline, outline_error = _outline_for(project, chapter)
@@ -725,6 +728,8 @@ def extract_candidates(project, chapter: int, payload: Dict[str, Any], *,
     if not isinstance(facts, list) or len(facts) > 32:
         raise WorldStateError("invalid_extraction")
     accepted, pending, rejected = [], [], []
+    text_fields = ("entity_id", "subject", "predicate", "object", "story_time", "source_quote")
+    source = None
     for raw in facts:
         if not isinstance(raw, dict):
             rejected.append({"reason": "not_object"})
@@ -734,9 +739,12 @@ def extract_candidates(project, chapter: int, payload: Dict[str, Any], *,
             rejected.append({"reason": "invalid_domain"})
             continue
         confidence = raw.get("confidence")
+        if isinstance(confidence, bool):
+            rejected.append({"reason": "invalid_confidence"})
+            continue
         try:
             confidence = float(confidence if confidence is not None else 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             rejected.append({"reason": "invalid_confidence"})
             continue
         if not 0.0 <= confidence <= 1.0:
@@ -749,18 +757,30 @@ def extract_candidates(project, chapter: int, payload: Dict[str, Any], *,
         if confidence < 0.75:
             rejected.append({"reason": "low_confidence", "confidence": confidence})
             continue
+        invalid_field = next((field for field in text_fields
+                              if raw.get(field) is not None and not isinstance(raw[field], str)), None)
+        if invalid_field:
+            rejected.append({"reason": "invalid_text_field", "field": invalid_field})
+            continue
+        start, end = raw.get("valid_from_chapter"), raw.get("valid_until_chapter")
+        if any(type(value) is not int or not 1 <= value <= (1 << 63) - 1
+               for value in (start, end) if value is not None) \
+                or (start is not None and end is not None and end < start):
+            rejected.append({"reason": "invalid_validity_window"})
+            continue
         # AI extraction is untrusted input.  Never let it carry author-only
         # switches such as author_edit/pinned/author_locked or choose an
         # existing fact_id; those fields are author API territory (C-16/X-P1-2).
-        allowed = {"entity_id", "domain", "subject", "predicate", "object",
-                   "assertion_type", "confidence", "story_time", "narrative_chapter",
-                   "valid_from_chapter", "valid_until_chapter", "source_quote"}
-        fact = {key: value for key, value in raw.items() if key in allowed}
+        if source is None:
+            source = {
+                "narrative_chapter": chapter, "source_chapter": chapter,
+                "source_chapter_uid": wb.chapter_uid(project, chapter),
+                "source_version_id": (versions.current_version(project, chapter) or {}).get("version_id"),
+            }
+        fact = {key: raw[key] for key in text_fields if key in raw}
         fact.update({
-            "confidence": confidence, "assertion_type": assertion,
-            "narrative_chapter": chapter, "source_chapter": chapter,
-            "source_chapter_uid": wb.chapter_uid(project, chapter),
-            "source_version_id": (versions.current_version(project, chapter) or {}).get("version_id"),
+            **source, "domain": domain, "confidence": confidence, "assertion_type": assertion,
+            "valid_from_chapter": start, "valid_until_chapter": end,
             "status": "active", "authority_level": "ai_inferred",
         })
         # AI extraction may never self-promote to confirmed/author authority.
@@ -784,17 +804,16 @@ def extract_candidates(project, chapter: int, payload: Dict[str, Any], *,
                      (existing_pinned and assertion == "fact"))
         if high_risk:
             fact["status"] = "pending_confirm"
-            saved = upsert_fact(project, fact)
-            if saved.get("status") == "ignored_lower_authority":
-                rejected.append({"reason": "ignored_lower_authority", "fact_id": saved["fact"]["fact_id"]})
-            else:
-                pending.append(saved["fact"])
+        saved = upsert_fact(project, fact)
+        stored = saved["fact"]
+        if saved["status"] == "ignored_lower_authority":
+            rejected.append({"reason": "ignored_lower_authority", "fact_id": stored["fact_id"]})
+        elif stored["status"] == "pending_confirm":
+            pending.append(stored)
+        elif stored["status"] == "active":
+            accepted.append(stored)
         else:
-            saved = upsert_fact(project, fact)
-            if saved.get("status") == "ignored_lower_authority":
-                rejected.append({"reason": "ignored_lower_authority", "fact_id": saved["fact"]["fact_id"]})
-            else:
-                accepted.append(saved["fact"])
+            rejected.append({"reason": stored["status"], "fact_id": stored["fact_id"]})
     return {"status": "extracted", "accepted": accepted, "pending_confirm": pending,
             "rejected": rejected, "counts": {"accepted": len(accepted),
                                               "pending_confirm": len(pending),

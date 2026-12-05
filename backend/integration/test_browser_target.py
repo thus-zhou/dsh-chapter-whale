@@ -7,7 +7,9 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from integration import browser_target as bt, writer_runner as writer
 
@@ -283,6 +285,31 @@ class HardeningTest(unittest.TestCase):
         self.assertEqual(report["writes"], 2)
         self.assertIn("写入", report["reason"])
 
+    def test_readonly_refuses_an_invalid_reported_write_count(self):
+        for writes in (None, -1, True, 0.5, "unknown"):
+            with self.subTest(writes=writes):
+                report = bt.verify_readonly(FakeBrowser(row=self.row(writes=writes)),
+                                            self.project, book_id="b1", chapter=3)
+                self.assertEqual(report["status"], "needs_review")
+                self.assertEqual(report["writes_confirmed"], 0)
+                self.assertIn("写入次数", report["reason"])
+
+    def test_future_login_proof_requires_reverification(self):
+        future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        with patch.object(bt, "_now", return_value=future):
+            bt.record_login(self.project, status="valid", account="acc", evidence="a" * 64)
+        login = bt.login_state(self.project)
+        self.assertEqual(login["status"], "unknown")
+        self.assertTrue(login["stale"])
+        self.assertIn("重新核验", login["invalid_evidence"])
+
+    def test_out_of_range_login_timestamp_is_reported_as_invalid(self):
+        with patch.object(bt, "_now", return_value="0001-01-01T00:00:00+08:00"):
+            bt.record_login(self.project, status="valid", account="acc", evidence="a" * 64)
+        login = bt.login_state(self.project)
+        self.assertEqual(login["status"], "unknown")
+        self.assertIn("时间无法解析", login["invalid_evidence"])
+
     def test_client_cannot_mark_login_valid(self):
         bt.save_target(self.project, self.target)
         with self.assertRaises(bt.BrowserTargetError) as caught:
@@ -356,6 +383,110 @@ class HardeningTest(unittest.TestCase):
         entries = [item for item in bt.read_journal(self.project, limit=0)
                    if item.get("kind") == "concurrent"]
         self.assertEqual(len(entries), 60)
+        self.assertTrue((bt.state_dir(self.project) / bt.JOURNAL_LOCK).is_file())
+
+    def test_journal_metadata_check_retries_a_windows_sharing_violation(self):
+        from unittest.mock import patch
+
+        original = os.lstat
+        contention = OSError('file temporarily busy')
+        contention.winerror = 32
+        delayed = False
+
+        def lstat(path, *args, **kwargs):
+            nonlocal delayed
+            if Path(path).name == bt.JOURNAL_LOCK and not delayed:
+                delayed = True
+                raise contention
+            return original(path, *args, **kwargs)
+
+        with patch.object(bt.os, 'lstat', side_effect=lstat):
+            bt.append_journal(self.project, {'kind': 'synthetic'})
+        self.assertTrue(delayed)
+        self.assertEqual(bt.read_journal(self.project)[0]['kind'], 'synthetic')
+
+    def test_journal_waits_for_an_active_durable_append(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event, Timer
+
+        acquired = Event()
+        release = Event()
+        lock_path = bt.state_dir(self.project) / bt.JOURNAL_LOCK
+
+        def hold_lock():
+            with bt.writer_runner.file_lock(lock_path):
+                acquired.set()
+                release.wait(timeout=35)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            holder = pool.submit(hold_lock)
+            timer = Timer(6, release.set)
+            try:
+                self.assertTrue(acquired.wait(timeout=10))
+                timer.start()
+                bt.append_journal(self.project, {"kind": "after_contention"})
+            finally:
+                release.set()
+                timer.cancel()
+                holder.result(timeout=10)
+        self.assertEqual(bt.read_journal(self.project)[0]["kind"], "after_contention")
+
+    def test_journal_does_not_resolve_the_child_directory_a_second_time(self):
+        from unittest.mock import patch
+
+        original = Path.resolve
+        directory = bt.state_dir(self.project)
+
+        def resolve(path, *args, **kwargs):
+            if path == directory:
+                raise AssertionError("journal containment must not depend on a second path spelling")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "resolve", autospec=True, side_effect=resolve):
+            bt.append_journal(self.project, {"kind": "stable"})
+            self.assertEqual(bt.read_journal(self.project)[0]["kind"], "stable")
+
+    def link_state_directory(self, link):
+        link.parent.mkdir(parents=True, exist_ok=True)
+        outside = Path(self.temp.name) / "elsewhere"
+        outside.mkdir()
+        if os.name == "nt":
+            import subprocess
+
+            result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+                                    capture_output=True)
+            if result.returncode:
+                self.skipTest("无法创建 Windows 目录联接")
+            self.addCleanup(link.rmdir)
+        else:
+            try:
+                link.symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(str(error))
+        return outside
+
+    def test_browser_state_rejects_a_linked_directory(self):
+        outside = self.link_state_directory(bt.state_dir(self.project))
+        with self.assertRaises(bt.BrowserTargetError):
+            bt.append_journal(self.project, {"kind": "test"})
+        with self.assertRaises(bt.BrowserTargetError):
+            bt.read_journal(self.project)
+        with self.assertRaises(bt.BrowserTargetError):
+            bt.save_target(self.project, self.target)
+        with self.assertRaises(bt.BrowserTargetError):
+            bt.load_target(self.project)
+        with self.assertRaises(bt.BrowserTargetError):
+            bt.record_login(self.project, status="unknown")
+        with self.assertRaises(bt.BrowserTargetError):
+            bt.login_state(self.project)
+        with self.assertRaises(bt.BrowserTargetError):
+            bt.ledger_state(self.project, "a" * 16)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_empty_ledger_rejects_a_linked_directory(self):
+        self.link_state_directory(bt.state_dir(self.project) / bt.LEDGER_DIR)
+        with self.assertRaises(bt.BrowserTargetError):
+            bt.ledger_state(self.project, "a" * 16)
 
     @unittest.skipUnless(os.name == "nt", "junction 只在 Windows 上可建")
     def test_windows_junction_profile_is_refused(self):

@@ -12,6 +12,20 @@ from pathlib import Path
 from integration import context_budget, costs, fallback_budget, resource_policy
 
 
+class LedgerRecreationTests(unittest.TestCase):
+    def test_recreating_a_ledger_path_initializes_the_new_database(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "costs.sqlite3"
+            costs.connection(path).close()
+            path.unlink()
+            reopened = costs.connection(path)
+            try:
+                tables = {row[0] for row in reopened.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            finally:
+                reopened.close()
+            self.assertTrue({"usage_events", "request_budget", "pricing", "directive_budget_links"} <= tables)
+
+
 class BudgetBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='cw-budget-')

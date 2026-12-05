@@ -16,6 +16,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -33,7 +34,7 @@ try:
 except ImportError:
     from bridge import creative_contract_hash, now_iso, parse_chapter_name, safe_dir_name, review_eligible, body_digest
 from integration import costs
-from . import publication_state
+from . import concurrent_engine, publication_state
 
 
 def _prepare_world_context(project_root: Path, chapter_id: int) -> Dict[str, Any]:
@@ -83,12 +84,11 @@ def _load_webnovel_services():
     from services import ai_service
     from services.skill_executor import SkillExecutor
 
-    config = os.environ.get("NOVEL_HELPER_AI_CONFIG", "").strip()
-    ai_service.CONFIG_FILE = Path(config).expanduser().resolve() if config else (
-        COMBINED_ROOT / "integration_data" / "ai_config.json"
-    )
+    from integration import model_roles
+
+    ai_service.CONFIG_FILE = model_roles.config_path().expanduser().resolve()
+
     def configured_service():
-        from integration import model_roles
         current = model_roles.load_config()
         if current.get('provider_schema') == 1:
             return model_roles.service('B', current)
@@ -226,6 +226,78 @@ def _update_receipt_locked(project_root: Path, chapter: int, mutate) -> Dict[str
     return {"recorded": False, "reason": last_reason}
 
 
+def _require_receipt_update(project, chapter, mutate) -> None:
+    result = _update_receipt_locked(project, chapter, mutate)
+    if not result.get("recorded"):
+        raise RuntimeError(f"回执写回失败：{result.get('reason')}")
+
+
+def _finish_writer_commit(project, chapter, pending):
+    from . import chapter_versions
+    record = chapter_versions._load_commit(project, pending["op_id"])
+    if record and record.get("state") in {"prepared", "chapter_written"}:
+        chapter_versions.recover_pending(project, op_id=pending["op_id"])
+        record = chapter_versions._load_commit(project, pending["op_id"])
+    if not record or record.get("state") != "committed" or record.get("chapter_id") != chapter:
+        return None
+    path = chapter_versions.chapter_path(project, chapter)
+    digest = pending["sha256"]
+    version = chapter_versions.current_version(project, chapter) or {}
+    if (path is None or record.get("content_sha256") != digest
+            or chapter_versions.file_sha256(path) != digest
+            or version.get("version_id") != record.get("version_id")
+            or version.get("op_id") != pending["op_id"]):
+        return None
+    receipt = {**pending, "destination": str(path.resolve()), "version_id": record["version_id"],
+               "post_save_pending": True}
+
+    def finish(entry):
+        if entry.get("pending_writer_commit") != pending:
+            raise RuntimeError("回执恢复标记已改变")
+        entry.pop("candidates", None)
+        entry.pop("post_save", None)
+        entry.update(receipt)
+        entry.pop("pending_writer_commit")
+        entry.pop("review_pending", None)
+
+    _require_receipt_update(project, chapter, finish)
+    return receipt
+
+
+def _recover_writer_commit(project, chapter_id, generation_op_id, *, commit_kind="generation"):
+    from . import chapter_editor, chapter_versions
+    receipts = publication_state.load_receipts(project)
+    for raw, entry in receipts.items():
+        if not raw.isdecimal() or not isinstance(entry, dict):
+            continue
+        chapter = int(raw)
+        pending = entry.get("pending_writer_commit")
+        if (isinstance(pending, dict) and (chapter_id is None or chapter_id == chapter)
+                and (generation_op_id is None or pending.get("op_id") == generation_op_id)):
+            op_id = pending["op_id"]
+            legacy_kind = "polish" if str(op_id).startswith("polish-task-") else "generation"
+            if pending.get("commit_kind", legacy_kind) != commit_kind:
+                continue
+            with chapter_editor._locked(project, chapter):
+                record = chapter_versions._load_commit(project, op_id)
+                if record is None:
+                    continue
+                concurrent_engine.commit_checkpoint(prepare_only=True)
+                if generation_op_id and chapter_versions.discard_unwritten_new_chapter(
+                        project, chapter, op_id, pending["sha256"]):
+                    continue
+                if record.get("state") not in {"prepared", "chapter_written", "committed"}:
+                    continue
+                concurrent_engine.commit_checkpoint()
+                if _finish_writer_commit(project, chapter, pending):
+                    concurrent_engine.commit_completed()
+                    return chapter
+                record = chapter_versions._load_commit(project, op_id)
+                if record and record.get("state") == "abandoned":
+                    concurrent_engine.commit_completed()
+    return None
+
+
 def review_passed(review: Any) -> bool:
     """兼容包装器：质量判断唯一入口是 quality_gate，这里只做旧签名的转发。"""
     from . import quality_gate
@@ -279,6 +351,8 @@ def _receipt_collection(project_root: Path, include_handoff: bool = False) -> Di
     for raw_id, receipt in data.items():
         if not str(raw_id).isdigit() or not isinstance(receipt, dict):
             continue
+        if receipt.get("review_pending") or receipt.get("pending_writer_commit"):
+            continue
         chapter = int(raw_id)
         paths = files.get(chapter, [])
         if len(paths) != 1:
@@ -309,6 +383,41 @@ def committed_chapters(project_root: Path) -> Dict[int, Dict[str, Any]]:
     return {**extra, **base}
 
 
+def _approval_post_save() -> Dict[str, Any]:
+    return {
+        "status": "pending_approval",
+        "entities": {"status": "pending_approval"},
+        "shared_memory": {"status": "pending_approval", "reason": "human_approved"},
+        "rag_indexed": False,
+        "continuity_written": False,
+    }
+
+
+def _approval_post_save_missing(receipt: Dict[str, Any]) -> bool:
+    post = receipt.get("post_save")
+    return not isinstance(post, dict) or not post or post.get("status") == "pending_review"
+
+
+def _finish_human_approval(project: Path, chapter: int, content: str,
+                           receipt: Dict[str, Any]) -> Dict[str, Any]:
+    if receipt.get("approval_finalization_pending") or _approval_post_save_missing(receipt):
+        candidates = _commit_review_candidates(
+            project, chapter, content, receipt["review"], _writer_locked=True, force_commit=True)
+
+        def finalize(entry):
+            if entry.get("sha256") != receipt.get("sha256") or entry.get("review") != receipt["review"]:
+                raise RuntimeError("人工批准回执已改变")
+            entry["candidates"] = candidates
+            if _approval_post_save_missing(entry):
+                entry["post_save"] = _approval_post_save()
+            entry.pop("approval_finalization_pending", None)
+
+        _require_receipt_update(project, chapter, finalize)
+        receipt = publication_state.chapter_receipt(project, chapter, strict=True)
+    _save_progress(project, chapter)
+    return receipt
+
+
 def approve_chapter_review(project_path: Path, chapter_id: int, note: str = "",
                            expected_sha256: Optional[str] = None) -> Dict[str, Any]:
     """Approve only a genuine two-review handoff bound to the current body."""
@@ -323,10 +432,11 @@ def approve_chapter_review(project_path: Path, chapter_id: int, note: str = "",
         if source.is_symlink() or (root / "正文").resolve() not in source.resolve().parents:
             raise ValueError("不安全的正文路径")
         raw = source.read_bytes()
+        raw_sha256 = hashlib.sha256(raw).hexdigest()
         text = raw.decode("utf-8-sig")
         digest = body_digest(text)
         expected = str(expected_sha256 or "").strip().lower()
-        if expected and expected not in {hashlib.sha256(raw).hexdigest(), digest}:
+        if expected and expected not in {raw_sha256, digest}:
             raise ValueError("正文已变化，请刷新后重新确认人工复核")
         receipts_path = root / ".webnovel" / "writer_receipts.json"
         receipts = strict_json(receipts_path, {})
@@ -344,11 +454,11 @@ def approve_chapter_review(project_path: Path, chapter_id: int, note: str = "",
                 bound_body = review.get("body_sha256")
                 if not isinstance(bound_body, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", bound_body):
                     raise ValueError("审查回执缺少有效的正文指纹，不能批准")
-                if bound_body.lower() != digest:
+                if bound_body.lower() != digest or (existing.get("sha256") and existing["sha256"] != raw_sha256):
                     raise ValueError("待复核正文已变化，请重新审查后再批准")
-                # 已批准且正文一致的重复调用是幂等的，不再报“不是待复核交接稿”。
+                receipt = _finish_human_approval(root, chapter_id, text, existing)
                 return {"status": "approved", "reused": True, "chapter_id": chapter_id,
-                        "review_decision": "human_approved", "receipt": existing}
+                        "review_decision": "human_approved", "receipt": receipt}
             raise ValueError("该章不是待人工复核的交接稿，不能直接批准")
         # 审批必须绑定到当前正文的规范化摘要；缺失或格式错误不允许“跳过校验”。
         bound_body = review.get("body_sha256")
@@ -372,37 +482,24 @@ def approve_chapter_review(project_path: Path, chapter_id: int, note: str = "",
             "human_approved_at": now_iso(),
             "human_review_note": str(note or "").strip()[:400],
         })
-        receipt = {
-            **existing,
+        approval = {
             "destination": str(source.resolve()),
-            "sha256": hashlib.sha256(raw).hexdigest(),
+            "sha256": raw_sha256,
             "review": review,
             "creative_contract_hash": creative_contract_hash(root),
             "reviewed_at": existing.get("reviewed_at") or now_iso(),
             "human_approved_at": review["human_approved_at"],
+            "post_save": _approval_post_save(),
+            "approval_finalization_pending": True,
         }
-        update_res = _update_receipt_locked(root, chapter_id, lambda entry: entry.update(receipt))
-        if not update_res.get("recorded"):
-            raise RuntimeError(f"回执写回失败：{update_res.get('reason')}")
-        # 交接时只保存了 pending 候选；人工批准后才写入共享记忆与人物档案。
-        receipt["candidates"] = _commit_review_candidates(
-            root, chapter_id, text, review, _writer_locked=True, force_commit=True)
-        # P2-4: approval does not block the HTTP request on model calls. Mark the
-        # downstream artifacts as pending so the next generation can finish them
-        # with the same executor instead of silently leaving them half-synced.
-        receipt["post_save"] = {
-            "status": "pending_approval",
-            "entities": {"status": "pending_approval"},
-            "shared_memory": {"status": "pending_approval", "reason": "human_approved"},
-            "rag_indexed": False,
-            "continuity_written": False,
-        }
-        post_fields = {"candidates": receipt["candidates"], "post_save": receipt["post_save"]}
-        update_res = _update_receipt_locked(root, chapter_id, lambda entry: entry.update(post_fields))
-        if not update_res.get("recorded"):
-            raise RuntimeError(f"回执写回失败：{update_res.get('reason')}")
-        receipts[str(chapter_id)] = publication_state.chapter_receipt(root, chapter_id) or receipt
-        _save_progress(root, chapter_id)
+
+        def mark_approved(entry):
+            if entry.get("review") != existing.get("review"):
+                raise RuntimeError("人工复核回执已改变")
+            entry.update(approval)
+
+        _require_receipt_update(root, chapter_id, mark_approved)
+        receipt = _finish_human_approval(root, chapter_id, text, approval)
         return {"status": "approved", "chapter_id": chapter_id, "review_decision": "human_approved", "receipt": receipt}
 
 
@@ -411,7 +508,9 @@ def _chapter_files(project_root: Path) -> Iterable[Tuple[Path, int]]:
     if not chapters_dir.is_dir():
         return []
     result: List[Tuple[Path, int]] = []
-    for path in chapters_dir.glob("*.md"):
+    for path in chapters_dir.iterdir():
+        if path.suffix.lower() != ".md" or not path.is_file():
+            continue
         parsed = parse_chapter_name(path.name)
         if parsed:
             result.append((path, parsed[0]))
@@ -697,6 +796,15 @@ async def _repair_approved_artifacts(project_root: Path, before_chapter: int, ex
         review = receipt.get("review") if isinstance(receipt.get("review"), dict) else {}
         if review.get("review_decision") != "human_approved":
             continue
+        destination = Path(str(receipt.get("destination") or ""))
+        if receipt.get("approval_finalization_pending") or _approval_post_save_missing(receipt):
+            try:
+                content = destination.read_text(encoding="utf-8-sig")
+            except OSError:
+                continue
+            concurrent_engine.commit_checkpoint()
+            receipt = _finish_human_approval(project_root, chapter, content, receipt)
+            concurrent_engine.commit_completed()
         post = receipt.get("post_save")
         if not isinstance(post, dict) or not post:
             continue
@@ -711,12 +819,16 @@ async def _repair_approved_artifacts(project_root: Path, before_chapter: int, ex
         )
         if not needs_sync:
             continue
-        destination = Path(str(receipt.get("destination") or ""))
         try:
             content = destination.read_text(encoding="utf-8-sig")
         except OSError:
             continue
-        await _sync_committed_artifacts(executor, chapter, content, receipt, receipts, receipts_path)
+        concurrent_engine.commit_checkpoint(prepare_only=True)
+        post_save = await _sync_committed_artifacts(
+            executor, chapter, content, receipt, receipts, receipts_path, checkpoint_writes=True)
+        if post_save.get("status") == "receipt_update_failed":
+            raise RuntimeError(f"第{chapter}章的保存后处理结果仍待写回回执")
+        concurrent_engine.commit_completed()
 
 
 async def _generate_and_review(
@@ -1073,6 +1185,9 @@ async def generate_chapter_async(
     chapter_id: Optional[int] = None,
     dry_run: bool = False,
     scenes: int = 0,
+    *,
+    pick_chapter=None,
+    generation_op_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     root = Path(project_path).expanduser().resolve()
     if dry_run:
@@ -1080,7 +1195,9 @@ async def generate_chapter_async(
     if not root.is_dir():
         raise FileNotFoundError(f"项目目录不存在：{root}")
     with file_lock(root / ".webnovel" / "writer.lock"):
-        return await _generate_chapter_locked(root, word_count, max_revisions, chapter_id, False, scenes)
+        return await _generate_chapter_locked(
+            root, word_count, max_revisions, chapter_id, False, scenes,
+            generation_op_id=generation_op_id, pick_chapter=pick_chapter)
 
 
 def _save_progress(project_root: Path, chapter: int) -> None:
@@ -1088,16 +1205,36 @@ def _save_progress(project_root: Path, chapter: int) -> None:
     state = strict_json(path, {})
     if not isinstance(state, dict) or not isinstance(state.get("progress", {}), dict):
         raise ValueError("state.json 或 progress 格式无效")
-    state["current_chapter"] = max(int(state.get("current_chapter", 0) or 0), chapter)
     progress = state.setdefault("progress", {})
+    top, nested = state.get("current_chapter"), progress.get("current_chapter")
+    if type(top) is int and type(nested) is int and min(top, nested) >= chapter:
+        return
+    state["current_chapter"] = max(int(state.get("current_chapter", 0) or 0), chapter)
     progress["current_chapter"] = max(int(progress.get("current_chapter", 0) or 0), chapter)
     atomic_json(path, state)
 
 
 async def _sync_committed_artifacts(
     executor: Any, chapter: int, content: str, receipt: Dict[str, Any],
-    receipts: Dict[str, Any], receipts_path: Path,
+    receipts: Dict[str, Any], receipts_path: Path, *, finish_generation: bool = False,
+    checkpoint_writes: bool = False, require_complete: bool = False,
 ) -> Dict[str, Any]:
+    project_root = receipts_path.parent.parent
+    checkpoint_writes = checkpoint_writes or finish_generation
+
+    def save_post_save(entry):
+        if finish_generation:
+            _check_generation_receipt(entry, receipt)
+            if require_complete:
+                from .local_completion import _post_save_complete
+                if _post_save_complete(post_save):
+                    entry.pop("post_save_pending", None)
+            else:
+                entry.pop("post_save_pending", None)
+        elif checkpoint_writes and entry.get('sha256') != receipt.get('sha256'):
+            raise RuntimeError('保存后的处理期间正文回执已变化')
+        entry["post_save"] = post_save
+
     review = receipt.get("review") if isinstance(receipt.get("review"), dict) else {}
     if review.get("review_decision") == "needs_human_review" and review.get("human_review_required") is True:
         # 交接稿尚未通过审查：只落一个明确的 pending 回执，不提取事实、人物或实体。
@@ -1112,7 +1249,7 @@ async def _sync_committed_artifacts(
         project_root = receipts_path.parent.parent
         try:
             update_res = _update_receipt_locked(
-                project_root, chapter, lambda entry: entry.update({"post_save": post_save})
+                project_root, chapter, save_post_save
             )
         except OSError:
             update_res = {"recorded": False}
@@ -1122,7 +1259,26 @@ async def _sync_committed_artifacts(
             receipts[str(chapter)] = publication_state.chapter_receipt(project_root, chapter) or receipt
         return post_save
     previous=receipt.get('post_save',{})
-    if not isinstance(previous,dict):previous={}
+    previous = dict(previous) if isinstance(previous, dict) else {}
+    from .failure_info import PostSaveIncomplete
+
+    def remember_artifacts(updates):
+        state = {**previous, **updates}
+
+        def update_partial(entry):
+            if finish_generation:
+                _check_generation_receipt(entry, receipt)
+            elif entry.get('sha256') != receipt.get('sha256'):
+                raise RuntimeError('保存后的处理期间正文回执已变化')
+            entry['post_save'] = state
+
+        try:
+            _require_receipt_update(project_root, chapter, update_partial)
+        except (OSError, RuntimeError) as exc:
+            raise PostSaveIncomplete({"message": "保存后的处理进度尚未写回回执"}) from exc
+        previous.update(state)
+        concurrent_engine.commit_completed()
+
     router=getattr(executor,'ai_service',None)
     routed=type(router).__name__=='RoleRouter'
     operation_scope=lambda:router.stage('E') if routed else nullcontext()
@@ -1136,10 +1292,17 @@ async def _sync_committed_artifacts(
                 if not isinstance(extraction, dict) or not isinstance(extraction.get("extraction"), dict):
                     entities = {"status": "failed", "reason": "no_valid_extraction"}
                 else:
+                    if checkpoint_writes:
+                        concurrent_engine.commit_checkpoint()
                     summary = await executor._apply_extraction_results(chapter, content, extraction["extraction"])
                     entities = {"status": "synced" if isinstance(summary, dict) and summary.get('success') is True else "failed", "summary": summary}
+    except (concurrent_engine.SchedulerError, PostSaveIncomplete):
+        raise
     except Exception as exc:
         entities = {"status": "failed", **_safe_error(exc)}
+    else:
+        if checkpoint_writes and entities.get('status') == 'synced' and not entities.get('reused'):
+            remember_artifacts({'entities': entities})
     try:
         if previous.get('rag_indexed') is True:
             post_save={**previous,'reused_source_artifacts':True}
@@ -1148,32 +1311,53 @@ async def _sync_committed_artifacts(
                 with operation_scope(),costs.scope(**({'role':'E'} if routed else {})):
                     summary=await executor._generate_continuity_summary(chapter,content)
                 if str(summary or '').strip():
-                    directory=receipts_path.parent.parent/'正文'/'.continuity'
+                    if checkpoint_writes:
+                        concurrent_engine.commit_checkpoint()
+                    directory=project_root/'正文'/'.continuity'
                     directory.mkdir(parents=True,exist_ok=True)
                     bridge._write_text_atomic(directory/f'第{chapter}章_状态.md',summary)
                     post_save['continuity_written']=True
                     post_save.pop('continuity_failure', None)
         else:
+            options = {}
+            if checkpoint_writes:
+                concurrent_engine.commit_checkpoint(prepare_only=True)
+                options['on_rag_saved'] = lambda: remember_artifacts({'rag_indexed': True})
             with operation_scope(),costs.scope(**({'role':'E'} if routed else {})):
-                post_save = await executor.sync_post_save_artifacts(chapter, content)
+                post_save = await executor.sync_post_save_artifacts(chapter, content, **options)
+    except (concurrent_engine.SchedulerError, PostSaveIncomplete):
+        raise
     except Exception as exc:
         # Body + review are already committed. A downstream failure never
         # invalidates the body or triggers another chapter on retry.
         post_save = {**previous, "status": "failed", "continuity_failure": _safe_error(exc)}
     if not isinstance(post_save, dict):
         post_save = {"status": "failed", "reason": "invalid_artifact_result"}
+    if (checkpoint_writes and post_save.get('continuity_written') is True
+            and previous.get('continuity_written') is not True):
+        remember_artifacts(post_save)
     post_save = {**post_save, "entities": entities}
     from integration import memory_library
     facts = (receipt.get("candidates") or {}).get("memory_library") or {}
-    if isinstance(facts.get("added"), int) and facts["added"] > 0:
+    saved_memory = previous.get('shared_memory')
+    memory_synced = (checkpoint_writes and isinstance(saved_memory, dict)
+                     and saved_memory.get('status') == 'synced')
+    if memory_synced:
+        post_save['shared_memory'] = saved_memory
+    elif isinstance(facts.get("added"), int) and facts["added"] > 0:
         # D 的候选取代一轮额外的记忆抽取调用：同一份正文，不再花第二次钱。
         post_save["shared_memory"] = {"status": "synced", "source": "d_candidates", "added": facts["added"]}
     else:
         try:
             post_save["shared_memory"] = await memory_library.sync_chapter(receipts_path.parent.parent, chapter, content)
+        except concurrent_engine.SchedulerError:
+            raise
         except Exception as exc:
             # A committed draft is never regenerated because memory extraction failed.
             post_save['shared_memory'] = {'status':'failed',**_safe_error(exc)}
+    if (checkpoint_writes and not memory_synced
+            and post_save.get('shared_memory', {}).get('status') == 'synced'):
+        remember_artifacts({'shared_memory': post_save['shared_memory']})
     if (post_save.get("status") == "pending_approval"
             and entities.get("status") == "synced"
             and post_save.get("shared_memory", {}).get("status") == "synced"
@@ -1182,9 +1366,11 @@ async def _sync_committed_artifacts(
         post_save["status"] = "synced"
     receipt["post_save"] = post_save
     project_root = receipts_path.parent.parent
+    if checkpoint_writes:
+        concurrent_engine.commit_checkpoint(prepare_only=True)
     try:
         update_res = _update_receipt_locked(
-            project_root, chapter, lambda entry: entry.update({"post_save": post_save})
+            project_root, chapter, save_post_save
         )
     except OSError:
         update_res = {"recorded": False}
@@ -1195,7 +1381,42 @@ async def _sync_committed_artifacts(
     return post_save
 
 
-@costs.attributed("draft",project="project_path",chapter="chapter_id",role="B")
+def _check_generation_receipt(entry, receipt):
+    if entry.get("sha256") != receipt["sha256"] or entry.get("op_id") != receipt["op_id"]:
+        raise RuntimeError("保存后的处理期间正文回执已变化")
+
+
+async def _finish_generation_artifacts(project, chapter, content, receipt, executor=None, *, require_complete=False):
+    """Resume the same post-save work after either a normal commit or recovery."""
+    receipts_path = publication_state.receipts_path(project)
+
+    if not isinstance(receipt.get("candidates"), dict):
+        concurrent_engine.commit_checkpoint()
+        candidates = _commit_review_candidates(project, chapter, content, receipt["review"], _writer_locked=True)
+
+        def save_candidates(entry):
+            _check_generation_receipt(entry, receipt)
+            entry["candidates"] = candidates
+
+        _require_receipt_update(project, chapter, save_candidates)
+        receipt["candidates"] = candidates
+        concurrent_engine.commit_completed()
+    concurrent_engine.commit_checkpoint(prepare_only=True)
+    if executor is None and not human_review_handoff(receipt["review"], body_digest(content.strip())):
+        from . import model_roles
+        skill_executor, get_ai_service = _load_webnovel_services()
+        ai = get_ai_service()
+        config = model_roles.load_config()
+        if model_roles.enabled(config):
+            ai = model_roles.RoleRouter(config, ai)
+        executor = skill_executor(project_root=project, ai_service=ai)
+    with costs.scope(chapter=chapter):
+        return await _sync_committed_artifacts(
+            executor, chapter, content, receipt, {}, receipts_path,
+            finish_generation=True, require_complete=require_complete)
+
+
+@costs.attributed("draft", project="project_path", chapter="chapter_id", role="B")
 async def _generate_chapter_locked(
     project_path: Path,
     word_count: int,
@@ -1203,6 +1424,9 @@ async def _generate_chapter_locked(
     chapter_id: Optional[int],
     dry_run: bool,
     scenes: int = 0,
+    *,
+    generation_op_id: Optional[str] = None,
+    pick_chapter=None,
 ) -> Dict[str, Any]:
     project_root = project_path.expanduser().resolve()
     if not project_root.is_dir():
@@ -1216,41 +1440,66 @@ async def _generate_chapter_locked(
 
     if chapter_id is not None and (type(chapter_id) is not int or chapter_id <= 0):
         raise ValueError("chapter_id 必须是正整数")
+    from . import memory_library
+
     # Validate state before any AI call or durable chapter write.
     next_id = next_chapter_id(project_root)
-    selected_chapter = next_id if chapter_id is None else chapter_id
+    recovered_chapter = None if dry_run else _recover_writer_commit(project_root, chapter_id, generation_op_id)
+    selected_chapter = recovered_chapter or (next_id if chapter_id is None else chapter_id)
     # A zero-byte/whitespace body is not a real chapter. Quarantine it and let
     # the normal generation path recreate the chapter instead of FileExistsError.
+    empty_placeholder = False
     if selected_chapter in existing_chapter_ids(project_root):
         empty = [p for p, number in _chapter_files(project_root) if number == selected_chapter]
         if len(empty) == 1:
             try:
                 text = empty[0].read_text(encoding="utf-8-sig")
-            except OSError:
-                text = ""
-            if not text.strip():
+            except (OSError, UnicodeError):
+                text = None
+            empty_placeholder = text is not None and not text.strip()
+            if empty_placeholder and not dry_run:
+                concurrent_engine.commit_checkpoint()
                 original = project_root / ".webnovel" / "originals" / f"empty-{selected_chapter:04d}-{uuid.uuid4().hex}.md"
                 original.parent.mkdir(parents=True, exist_ok=True)
                 empty[0].replace(original)
-    if selected_chapter in existing_chapter_ids(project_root):
+                concurrent_engine.commit_completed()
+    if not (dry_run and empty_placeholder) and selected_chapter in existing_chapter_ids(project_root):
+        if generation_op_id:
+            from . import chapter_versions as versions
+            own_commit = versions._load_commit(project_root, generation_op_id)
+            current = versions.current_version(project_root, selected_chapter) or {}
+            if (not own_commit or own_commit.get("state") != "committed"
+                    or own_commit.get("chapter_id") != selected_chapter
+                    or own_commit.get("version_id") != current.get("version_id")
+                    or current.get("op_id") != generation_op_id):
+                raise FileExistsError(f"第{selected_chapter}章由其他操作提交，不能恢复为此任务结果")
         receipt = reviewed_chapters(project_root).get(selected_chapter)
         if receipt and not dry_run:
             _save_progress(project_root, selected_chapter)
-            if receipt.get("post_save",{}).get("shared_memory",{}).get("status") != "synced":
-                receipts_path = project_root / ".webnovel" / "writer_receipts.json"
-                receipts = strict_json(receipts_path,{})
-                receipt = receipts[str(selected_chapter)]
-                from integration import memory_library
+            if receipt.get("post_save_pending"):
+                content = Path(receipt["destination"]).read_text(encoding="utf-8-sig")
+                receipt["post_save"] = await _finish_generation_artifacts(
+                    project_root, selected_chapter, content, receipt)
+            elif receipt.get("post_save",{}).get("shared_memory",{}).get("status") != "synced":
+                concurrent_engine.commit_checkpoint(prepare_only=True)
                 try:
                     memory_result = await memory_library.sync_chapter(project_root,selected_chapter,Path(receipt["destination"]).read_text(encoding="utf-8-sig"))
+                except concurrent_engine.SchedulerError:
+                    raise
                 except Exception as exc:
                     memory_result = {'status':'failed',**_safe_error(exc)}
-                merged_post = {**receipt.get("post_save",{}),"shared_memory":memory_result}
-                receipt["post_save"] = merged_post
-                _update_receipt_locked(
-                    project_root, selected_chapter,
-                    lambda entry: entry.update({"post_save": {**(entry.get("post_save") if isinstance(entry.get("post_save"), dict) else {}), "shared_memory": memory_result}})
-                )
+                else:
+                    concurrent_engine.commit_completed()
+
+                def save_memory_result(entry):
+                    if entry.get("sha256") != receipt.get("sha256") or entry.get("op_id") != receipt.get("op_id"):
+                        raise RuntimeError("共享记忆恢复期间正文回执已变化")
+                    post = entry.get("post_save")
+                    entry["post_save"] = {**(post if isinstance(post, dict) else {}), "shared_memory": memory_result}
+                    receipt["post_save"] = entry["post_save"]
+
+                concurrent_engine.commit_checkpoint(prepare_only=True)
+                _require_receipt_update(project_root, selected_chapter, save_memory_result)
             return {"project": str(project_root), "chapter_id": selected_chapter,
                     "destination": receipt["destination"], "status": "recovered",
                     "review_decision": receipt["review"].get("review_decision"), "review": receipt["review"],
@@ -1261,6 +1510,11 @@ async def _generate_chapter_locked(
             # 正文已写、批次 completed 未更新的崩溃窗口：不要再报 FileExistsError，
             # 让调度器恢复成“待人工复核”，人工批准后即可继续。
             review = handoff.get("review") if isinstance(handoff.get("review"), dict) else {}
+            if handoff.get("post_save_pending"):
+                _save_progress(project_root, selected_chapter)
+                content = Path(handoff["destination"]).read_text(encoding="utf-8-sig")
+                handoff["post_save"] = await _finish_generation_artifacts(
+                    project_root, selected_chapter, content, handoff)
             return {"project": str(project_root), "chapter_id": selected_chapter,
                     "destination": handoff["destination"], "status": "needs_human_review",
                     "recovered": True,
@@ -1273,18 +1527,35 @@ async def _generate_chapter_locked(
         )
     # Known failures from the new shared-memory path must be repaired before
     # another draft, rather than silently writing with missing historical facts.
-    from integration import memory_library
     qualified={} if dry_run else reviewed_chapters(project_root)
     for previous,record in sorted(qualified.items()):
-        if previous>=selected_chapter or record.get("post_save",{}).get("shared_memory",{}).get("status")!="failed":continue
+        if previous >= selected_chapter:
+            break
+        if record.get('post_save_pending'):
+            from .failure_info import PostSaveIncomplete
+            from .local_completion import _post_save_complete
+            content = Path(record['destination']).read_text(encoding='utf-8-sig')
+            result = await _finish_generation_artifacts(
+                project_root, previous, content, record, require_complete=True)
+            if not _post_save_complete(result):
+                raise PostSaveIncomplete({'message': f'第{previous}章的保存后处理仍未完成'})
+            concurrent_engine.commit_checkpoint(prepare_only=True)
+            continue
+        if record.get("post_save", {}).get("shared_memory", {}).get("status") != "failed":
+            continue
         try:
             repaired=await memory_library.sync_chapter(project_root,previous,Path(record["destination"]).read_text(encoding="utf-8-sig"))
+        except concurrent_engine.SchedulerError:
+            raise
         except Exception as exc:
             raise RuntimeError(f"第{previous}章的共享记忆仍未完成；已保留正文，请检查接口后继续原批次或补建记忆") from exc
-        records_path=project_root/".webnovel/writer_receipts.json"
-        records=strict_json(records_path,{})
-        records[str(previous)].setdefault("post_save",{})["shared_memory"]=repaired
-        atomic_json(records_path,records)
+        def save_repaired_memory(entry):
+            if entry.get("sha256") == record.get("sha256"):
+                entry.setdefault("post_save", {})["shared_memory"] = repaired
+
+        _require_receipt_update(project_root, previous, save_repaired_memory)
+        concurrent_engine.commit_completed()
+        concurrent_engine.commit_checkpoint(prepare_only=True)
     outline = _find_outline(project_root, selected_chapter)
     if not outline and not dry_run:
         from integration import model_roles, studio
@@ -1297,6 +1568,8 @@ async def _generate_chapter_locked(
         )
         if has_ai:
             await studio.plan_async(project_root,count=1,start=selected_chapter,locked=True)
+            concurrent_engine.commit_completed()
+            concurrent_engine.commit_checkpoint(prepare_only=True)
             outline=_find_outline(project_root,selected_chapter)
     if not str(outline or "").strip():
         raise RuntimeError(f"未找到第{selected_chapter}章大纲，已阻止自动生成")
@@ -1361,11 +1634,10 @@ async def _generate_chapter_locked(
     if creative_contract_hash(project_root) != contract_hash:
         raise RuntimeError("生成期间创作约定已改变，未保存正文，请按最新约定重新生成")
     receipt["creative_contract_hash"] = contract_hash
-    # 正文的唯一发布入口是版本层：章锁内提交正文与索引，提交成功后才写回执。
-    # 回执先写会留下指向未提交正文的记录；先 os.link 再补索引会让生成章在
-    # chapter_versions 中缺席。新章用 expect_absent 拒绝并发出现的同名章。
+    # A pending receipt captures the review before committing the body. Only
+    # the matching version marker can turn it into an eligible receipt.
     from . import chapter_editor, chapter_versions
-    op_id = f"writer-{selected_chapter}-{uuid.uuid4().hex}"
+    op_id = generation_op_id or f"writer-{selected_chapter}-{uuid.uuid4().hex}"
     with chapter_editor._locked(project_root, selected_chapter):
         if selected_chapter in existing_chapter_ids(project_root):
             raise FileExistsError(f"第{selected_chapter}章在生成期间已被保存")
@@ -1375,41 +1647,30 @@ async def _generate_chapter_locked(
         version_title = (destination.name[len(prefix):-3]
                          if destination.name.startswith(prefix)
                          and destination.name.endswith(".md") else "")
+        concurrent_engine.commit_checkpoint(prepare_only=True)
+        pending = {**receipt, "op_id": op_id}
+        _require_receipt_update(
+            project_root, selected_chapter, lambda entry: entry.update(pending_writer_commit=pending))
+        concurrent_engine.commit_checkpoint()
+        if chapter_id is None and pick_chapter is not None and pick_chapter(selected_chapter) != selected_chapter:
+            raise RuntimeError("任务的正文目标章号已改变")
         record = chapter_versions.commit_raw_bytes(
             project_root, selected_chapter, payload, title=version_title,
             op_id=op_id, source="writer_runner",
             allow_new=True, expect_absent=True,
-            invalidation_reason="chapter_generated")
+            invalidation_reason="chapter_generated", expected_contract_hash=contract_hash)
         if record.get("state") != "committed":
             raise RuntimeError(f"正文版本未提交：{record.get('state')}")
-        committed = chapter_versions.chapter_path(project_root, selected_chapter)
-        if committed is None or chapter_versions.file_sha256(committed) != receipt["sha256"]:
-            raise RuntimeError("正文版本提交后校验失败，回执未写入")
-        destination = committed
-        receipt["destination"] = str(destination.resolve())
-        receipt["version_id"] = record.get("version_id")
-        receipt["op_id"] = op_id
-        update_res = _update_receipt_locked(
-            project_root, selected_chapter, lambda entry: entry.update(receipt)
-        )
-        if not update_res.get("recorded"):
-            raise RuntimeError(f"回执写回失败：{update_res.get('reason')}")
-        receipts[str(selected_chapter)] = publication_state.chapter_receipt(project_root, selected_chapter) or receipt
+        receipt = _finish_writer_commit(project_root, selected_chapter, pending)
+        if receipt is None:
+            raise RuntimeError("正文版本提交后校验失败，回执仍待恢复")
+        destination = Path(receipt["destination"])
+        concurrent_engine.commit_completed()
     result["destination"] = str(destination)
     result["version_id"] = record.get("version_id")
     _save_progress(project_root, selected_chapter)
-    candidates = _commit_review_candidates(project_root, selected_chapter, content, generated["review"], _writer_locked=True)
-    receipt["candidates"] = candidates
-    try:
-        _update_receipt_locked(
-            project_root, selected_chapter, lambda entry: entry.update({"candidates": candidates})
-        )
-    except OSError:
-        pass
-    receipts[str(selected_chapter)] = publication_state.chapter_receipt(project_root, selected_chapter) or receipt
-    post_save = await _sync_committed_artifacts(
-        generated["executor"], selected_chapter, content, receipt, receipts, receipts_path
-    )
+    post_save = await _finish_generation_artifacts(
+        project_root, selected_chapter, content, receipt, generated["executor"])
     result.update(
         {
             "status": "generated",
@@ -1425,7 +1686,7 @@ async def _generate_chapter_locked(
 
 
 async def review_existing_chapter_async(
-    project_path: Path, chapter_id: int, max_revisions: int = 0,
+    project_path: Path, chapter_id: int, max_revisions: int = 0, *, task_id: str = "",
 ) -> Dict[str, Any]:
     """Review one imported/manual chapter without modifying its body.
 
@@ -1482,8 +1743,65 @@ async def review_existing_chapter_async(
         config=model_roles.load_config()
         if model_roles.enabled(config):ai=model_roles.RoleRouter(config,ai)
         executor = SkillExecutor(project_root=project, ai_service=ai)
+
+        async def finish_artifacts(receipt, receipts):
+            if receipt.get("post_save_pending"):
+                return await _finish_generation_artifacts(project, chapter_id, content, receipt, executor)
+            return await _sync_committed_artifacts(
+                executor, chapter_id, content, receipt, receipts, receipts_path, checkpoint_writes=True)
+
+        def reviewed_result(receipt):
+            review = receipt["review"]
+            return {"project": str(project), "chapter_id": chapter_id, "destination": str(source),
+                    "review": review, "review_decision": review.get("review_decision"), "revision_rounds": 0,
+                    "status": "authorized" if review.get("review_decision") == "waived_by_E" else "reviewed"}
+
+        def finish_review_candidates(receipt):
+            candidates = _commit_review_candidates(
+                project, chapter_id, content, receipt["review"], _writer_locked=True)
+
+            def record_candidates(entry):
+                if (entry.get("sha256") != raw_digest or entry.get("review") != receipt["review"]
+                        or entry.get("review_task_id") != receipt.get("review_task_id")):
+                    raise RuntimeError("审稿回执已改变，无法保存候选")
+                entry["candidates"] = candidates
+                entry.pop("review_candidates_pending", None)
+
+            _require_receipt_update(project, chapter_id, record_candidates)
+            receipt["candidates"] = candidates
+            receipt.pop("review_candidates_pending", None)
+
+        async def finish_reviewed_chapter(receipt, receipts):
+            _save_progress(project, chapter_id)
+            concurrent_engine.commit_completed()
+            result = reviewed_result(receipt)
+            result["post_save"] = await finish_artifacts(receipt, receipts)
+            return result
+
+        if (task_id and isinstance(previous_receipt, dict)
+                and previous_receipt.get("review_task_id") == task_id
+                and previous_receipt.get("sha256") == raw_digest
+                and previous_receipt.get("creative_contract_hash") == contract_hash
+                and not previous_receipt.get("review_pending")
+                and review_eligible(previous_review, current_digest)):
+            concurrent_engine.commit_checkpoint()
+            if (previous_receipt.get("review_candidates_pending")
+                    or not isinstance(previous_receipt.get("candidates"), dict)):
+                finish_review_candidates(previous_receipt)
+            return await finish_reviewed_chapter(previous_receipt, existing_receipts)
+
+        def mark_review_pending(entry):
+            entry["review_pending"] = raw_digest
+            entry.pop("review", None)
+            entry.pop("review_task_id", None)
+
+        concurrent_engine.commit_checkpoint(prepare_only=True)
+        _require_receipt_update(project, chapter_id, mark_review_pending)
         review = await executor.execute_review(chapter_id=chapter_id, content=content)
         _record_review_attempt(project,chapter_id,content,review)
+        if isinstance(review, dict) and review.get('success') is False and review.get('retryable') is True:
+            from .failure_info import ReviewIncomplete
+            raise ReviewIncomplete(review, '本次审查遇到临时错误')
         if not review_passed(review) and model_roles.enabled(config) and config.get("review_policy")=="e_decides":
             review=await model_roles.authorize_draft(content,review,config,project,chapter_id)
         # UI/manual editors may not use our advisory lock. Bind only the exact
@@ -1500,36 +1818,41 @@ async def review_existing_chapter_async(
                    "review": review if isinstance(review, dict) else {"success": False},
                    "revision_rounds": 0, "reviewed_at": now_iso()}
         receipt["creative_contract_hash"] = contract_hash
-        previous_receipt=receipts.get(str(chapter_id),{})
-        if isinstance(previous_receipt,dict) and previous_receipt.get('sha256')==receipt['sha256']:
-            receipt['post_save']=previous_receipt.get('post_save',{})
+        if task_id:
+            receipt["review_task_id"] = task_id
         # A failed fresh review must revoke an earlier pass for the same body,
         # but it must not erase publication facts (published_sha256/staged_at)
         # written by stage/publish (E-01R).  Update only this chapter's review
         # fields under receipts.lock.
-        publication_state._update(project, chapter_id, lambda entry: entry.update(receipt))
+        def finish_review(entry):
+            if entry.get("review_pending") != raw_digest:
+                raise RuntimeError("重审期间回执已改变，请重新审查")
+            if entry.get('sha256') != raw_digest:
+                for field in ('post_save', 'post_save_pending', 'op_id', 'version_id'):
+                    entry.pop(field, None)
+            entry.update(receipt)
+            entry.pop("review_pending")
+            entry.pop("pending_writer_commit", None)
+            entry.pop("candidates", None)
+            entry["review_candidates_pending"] = True
+
+        concurrent_engine.commit_checkpoint()
+        _require_receipt_update(project, chapter_id, finish_review)
         receipts = strict_json(receipts_path, {})
         receipt = receipts.get(str(chapter_id), receipt)
-        receipt["candidates"] = _commit_review_candidates(project, chapter_id, content, review, _writer_locked=True)
-        publication_state._update(project, chapter_id,
-                                  lambda entry: entry.update({"candidates": receipt["candidates"]}))
-        result = {"project": str(project), "chapter_id": chapter_id, "destination": str(source),
-                  "review": receipt["review"], "review_decision": receipt["review"].get("review_decision"),
-                  "revision_rounds": 0, "status": "review_failed"}
+        finish_review_candidates(receipt)
         if not review_eligible(review,body_digest(content)):
+            concurrent_engine.commit_completed()
+            result = reviewed_result(receipt)
+            result["status"] = "review_failed"
             return result
-        _save_progress(project, chapter_id)
-        result["post_save"] = await _sync_committed_artifacts(
-            executor, chapter_id, content, receipt, receipts, receipts_path
-        )
-        result["status"] = "authorized" if review.get("review_decision")=="waived_by_E" else "reviewed"
-        return result
+        return await finish_reviewed_chapter(receipt, receipts)
 
 
 def review_existing_chapter(
-    project_path: Path, chapter_id: int, max_revisions: int = 0,
+    project_path: Path, chapter_id: int, max_revisions: int = 0, *, task_id: str = "",
 ) -> Dict[str, Any]:
-    return asyncio.run(review_existing_chapter_async(project_path, chapter_id, max_revisions))
+    return asyncio.run(review_existing_chapter_async(project_path, chapter_id, max_revisions, task_id=task_id))
 
 
 def generate_chapter(
@@ -1538,6 +1861,9 @@ def generate_chapter(
     max_revisions: int = 1,
     chapter_id: Optional[int] = None,
     dry_run: bool = False,
+    *,
+    pick_chapter=None,
+    generation_op_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     return asyncio.run(
         generate_chapter_async(
@@ -1546,6 +1872,8 @@ def generate_chapter(
             max_revisions=max_revisions,
             chapter_id=chapter_id,
             dry_run=dry_run,
+            pick_chapter=pick_chapter,
+            generation_op_id=generation_op_id,
         )
     )
 

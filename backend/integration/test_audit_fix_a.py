@@ -368,6 +368,61 @@ class ReviewGuardsTests(unittest.TestCase):
         self.assertIn("已人工批准", str(caught.exception))
         executor.execute_review.assert_not_awaited()
 
+    def test_approval_retry_finishes_missing_progress(self):
+        with patch.object(writer_runner, "_save_progress", side_effect=OSError("progress write interrupted")):
+            with self.assertRaisesRegex(OSError, "progress write interrupted"):
+                writer_runner.approve_chapter_review(self.project, 1, note="作者原始确认")
+        state_path = self.project / ".webnovel" / "state.json"
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["progress"]["current_chapter"], 0)
+
+        result = writer_runner.approve_chapter_review(self.project, 1, note="重试参数")
+
+        self.assertTrue(result["reused"])
+        self.assertEqual(result["receipt"]["review"]["human_review_note"], "作者原始确认")
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["progress"]["current_chapter"], 1)
+
+    def test_approval_retry_finishes_candidate_recording(self):
+        original = writer_runner._update_receipt_locked
+        calls = 0
+
+        def interrupt_second_write(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                return {"recorded": False, "reason": "fixture_interrupted"}
+            return original(*args, **kwargs)
+
+        with patch.object(writer_runner, "_update_receipt_locked", side_effect=interrupt_second_write):
+            with self.assertRaisesRegex(RuntimeError, "fixture_interrupted"):
+                writer_runner.approve_chapter_review(self.project, 1)
+
+        result = writer_runner.approve_chapter_review(self.project, 1)
+
+        self.assertTrue(result["reused"])
+        self.assertEqual(result["receipt"]["post_save"]["status"], "pending_approval")
+        self.assertIn("memory_library", result["receipt"]["candidates"])
+        self.assertIn("character_state", result["receipt"]["candidates"])
+        self.assertNotIn("approval_finalization_pending", result["receipt"])
+
+    def test_approval_keeps_receipt_fields_updated_by_other_operations(self):
+        original = writer_runner._update_receipt_locked
+        original(self.project, 1, lambda entry: entry.update({"staged_at": "old-receipt-time"}))
+        inserted = False
+
+        def stage_in_parallel(project, chapter, mutate):
+            nonlocal inserted
+            if not inserted:
+                inserted = True
+                original(project, chapter, lambda entry: entry.update({"staged_at": "new-receipt-time"}))
+            return original(project, chapter, mutate)
+
+        with patch.object(writer_runner, "_update_receipt_locked", side_effect=stage_in_parallel):
+            result = writer_runner.approve_chapter_review(self.project, 1)
+
+        self.assertEqual(result["receipt"]["staged_at"], "new-receipt-time")
+        self.assertEqual(writer_runner.publication_state.chapter_receipt(self.project, 1)["staged_at"],
+                         "new-receipt-time")
+
     def test_p2_4_approve_marks_sync_pending_then_next_generation_repairs(self):
         writer_runner.approve_chapter_review(self.project, 1)
         receipts_path = self.project / ".webnovel" / "writer_receipts.json"
@@ -511,6 +566,11 @@ class P31RevisionWorkflowTests(unittest.TestCase):
             self.assertEqual(saved["auto_review_count"], 2)
 
             executor.execute_review.reset_mock()
+            from integration.revision_plan import RevisionStopped
+            with patch("integration.studio.reject_sample_copy"), self.assertRaises(RevisionStopped) as paused:
+                asyncio.run(revision_workflow.revise(project, 1, BODY, source_sha, "", executor, {}, meta={}))
+            self.assertEqual(paused.exception.reason, "human_review_required")
+            self.assertEqual(paused.exception.candidate, polished)
             with patch("integration.studio.reject_sample_copy"):
                 rewritten, handoff = asyncio.run(revision_workflow.revise(
                     project, 1, BODY, source_sha, "", executor, {}))

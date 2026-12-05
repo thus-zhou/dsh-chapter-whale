@@ -125,7 +125,8 @@ def connect(project, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
     if readonly:
         if not path.is_file():
             raise sqlite3.OperationalError("unable to open database file")
-        base_uri = path.resolve(strict=False).as_uri()
+        database = path.resolve(strict=False)
+        base_uri = database.as_uri()
         db = sqlite3.connect(base_uri + "?mode=ro", uri=True, timeout=15.0, isolation_level=None)
         db.row_factory = sqlite3.Row
         try:
@@ -136,6 +137,15 @@ def connect(project, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
             except sqlite3.OperationalError as exc:
                 text = str(exc).lower()
                 if any(tok in text for tok in ("readonly", "read-only", "unable to open")):
+                    # Immutable mode may skip committed WAL frames or a needed rollback.
+                    for suffix in ("-wal", "-journal"):
+                        sidecar = database.with_name(database.name + suffix)
+                        try:
+                            size = sidecar.stat().st_size
+                        except FileNotFoundError:
+                            continue
+                        if size:
+                            raise
                     db.close()
                     db = sqlite3.connect(
                         base_uri + "?mode=ro&immutable=1",
@@ -306,6 +316,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     params_hash TEXT NOT NULL,
     state TEXT NOT NULL,
     operation_id TEXT,
+    attempt_id TEXT,
     response_json TEXT,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
@@ -324,6 +335,7 @@ CREATE TABLE IF NOT EXISTS annotations (
     variants_requested INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'open',
     annotation_revision INTEGER NOT NULL DEFAULT 1,
+    run_owner TEXT,
     conflict_with_json TEXT NOT NULL DEFAULT '[]',
     candidate_ids_json TEXT NOT NULL DEFAULT '[]',
     thread_json TEXT NOT NULL DEFAULT '[]',
@@ -491,6 +503,7 @@ CREATE TABLE IF NOT EXISTS search_docs (
     title TEXT NOT NULL DEFAULT '',
     content TEXT NOT NULL DEFAULT '',
     content_sha256 TEXT NOT NULL DEFAULT '',
+    source_stamp TEXT,
     updated_at TEXT NOT NULL
 );
 
@@ -513,6 +526,7 @@ CREATE TABLE IF NOT EXISTS drafts_history (
 CREATE TABLE IF NOT EXISTS task_queue (
     task_id TEXT PRIMARY KEY,
     chapter_id INTEGER,
+    resolved_chapter_id INTEGER,
     priority TEXT NOT NULL,
     state TEXT NOT NULL,
     parent_task_id TEXT,
@@ -522,6 +536,7 @@ CREATE TABLE IF NOT EXISTS task_queue (
     lease_owner TEXT,
     lease_expires REAL,
     committing INTEGER NOT NULL DEFAULT 0,
+    commit_completed INTEGER NOT NULL DEFAULT 0,
     hold_requested INTEGER NOT NULL DEFAULT 0,
     attempts INTEGER NOT NULL DEFAULT 0,
     payload_json TEXT NOT NULL DEFAULT '{}',
@@ -548,6 +563,7 @@ CREATE TABLE IF NOT EXISTS quality_reviews (
     version_id TEXT,
     reviewer TEXT NOT NULL,
     scores_json TEXT NOT NULL,
+    evidence_sha256 TEXT,
     total REAL NOT NULL,
     verdict TEXT NOT NULL,
     created_at TEXT NOT NULL
@@ -574,6 +590,20 @@ def _table_names(db: sqlite3.Connection) -> set:
     return {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
 
+_ADDITIVE_COLUMNS = {
+    "task_queue": {"hold_requested": "INTEGER NOT NULL DEFAULT 0", "resolved_chapter_id": "INTEGER",
+                   "commit_completed": "INTEGER NOT NULL DEFAULT 0"},
+    "quality_reviews": {"evidence_sha256": "TEXT"},
+    "idempotency_keys": {"attempt_id": "TEXT"},
+    "annotations": {"run_owner": "TEXT"},
+    "search_docs": {"source_stamp": "TEXT"},
+}
+
+
+def _table_columns(db: sqlite3.Connection, table: str) -> set:
+    return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+
+
 def _schema_current(db: sqlite3.Connection) -> bool:
     """True when the schema version and every required table are present."""
     try:
@@ -585,20 +615,17 @@ def _schema_current(db: sqlite3.Connection) -> bool:
     if not _REQUIRED_TABLES.issubset(_table_names(db)):
         return False
     # 列级检查：旧库即使版本号被手工改高，也必须在 _apply_schema 里补列。
-    columns = {item[1] for item in db.execute("PRAGMA table_info(task_queue)")}
-    return "hold_requested" in columns
+    return all(set(columns).issubset(_table_columns(db, table))
+               for table, columns in _ADDITIVE_COLUMNS.items())
 
 
 def _migrate_columns(db: sqlite3.Connection) -> None:
     """Additive migrations for databases created by an earlier build."""
-    columns = {row[1] for row in db.execute("PRAGMA table_info(task_queue)")}
-    if "hold_requested" not in columns:
-        try:
-            db.execute("ALTER TABLE task_queue ADD COLUMN hold_requested INTEGER NOT NULL DEFAULT 0")
-        except sqlite3.OperationalError as exc:
-            # 两个进程同时升级旧库时，后到者会看到 duplicate column；视为已完成。
-            if "duplicate column" not in str(exc).lower():
-                raise
+    for table, definitions in _ADDITIVE_COLUMNS.items():
+        columns = _table_columns(db, table)
+        for column, definition in definitions.items():
+            if column not in columns:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
 def _apply_schema(db: sqlite3.Connection) -> None:
@@ -893,7 +920,7 @@ def params_hash(params: Any) -> str:
 
 def idempotency_begin(project, *, actor: str, project_id: str, action: str, op_id: str,
                       params: Any, operation_id: Optional[str] = None,
-                      ttl_hours: int = 24) -> Dict[str, Any]:
+                      ttl_hours: int = 24, preserve_operation_id: bool = False) -> Dict[str, Any]:
     """Reserve an ``op_id`` or describe the existing attempt.
 
     Returns ``{"status": "new"|"in_progress"|"completed"|"failed"|"mismatch"}``.
@@ -902,6 +929,7 @@ def idempotency_begin(project, *, actor: str, project_id: str, action: str, op_i
     """
     digest = params_hash(params)
     stamp = now_iso()
+    attempt_id = uuid.uuid4().hex
     _ensure(project)
     expires = datetime.fromtimestamp(
         time.time() + int(ttl_hours) * 3600, tz=timezone.utc
@@ -913,6 +941,8 @@ def idempotency_begin(project, *, actor: str, project_id: str, action: str, op_i
         ).fetchone()
         if row:
             item = dict(row)
+            if preserve_operation_id and item["params_hash"] == digest and item["operation_id"] is not None:
+                operation_id = item["operation_id"]
             if item["state"] == "completed":
                 expired = False
                 raw_exp = item.get("expires_at")
@@ -927,11 +957,11 @@ def idempotency_begin(project, *, actor: str, project_id: str, action: str, op_i
                 if expired:
                     db.execute(
                         "UPDATE idempotency_keys SET state='in_progress', params_hash=?, operation_id=?, "
-                        "response_json=NULL, created_at=?, expires_at=? "
+                        "response_json=NULL, created_at=?, expires_at=?, attempt_id=? "
                         "WHERE actor=? AND project_id=? AND action=? AND op_id=?",
-                        (digest, operation_id, stamp, expires, actor, project_id, action, op_id),
+                        (digest, operation_id, stamp, expires, attempt_id, actor, project_id, action, op_id),
                     )
-                    return {"status": "new"}
+                    return {"status": "new", "attempt_id": attempt_id}
             if item["params_hash"] != digest:
                 return {"status": "mismatch", "record": item}
             if item["state"] == "completed":
@@ -947,42 +977,51 @@ def idempotency_begin(project, *, actor: str, project_id: str, action: str, op_i
                     return {"status": "in_progress", "record": item}
                 db.execute(
                     "UPDATE idempotency_keys SET params_hash=?, operation_id=?, response_json=NULL, "
-                    "created_at=?, expires_at=? WHERE actor=? AND project_id=? AND action=? AND op_id=?",
-                    (digest, operation_id, stamp, expires, actor, project_id, action, op_id),
+                    "created_at=?, expires_at=?, attempt_id=? WHERE actor=? AND project_id=? AND action=? AND op_id=?",
+                    (digest, operation_id, stamp, expires, attempt_id, actor, project_id, action, op_id),
                 )
-                return {"status": "failed_retry", "record": item}
+                return {"status": "failed_retry", "record": item, "attempt_id": attempt_id}
             db.execute(
                 "UPDATE idempotency_keys SET state='in_progress', params_hash=?, operation_id=?, "
-                "response_json=NULL, created_at=?, expires_at=? "
+                "response_json=NULL, created_at=?, expires_at=?, attempt_id=? "
                 "WHERE actor=? AND project_id=? AND action=? AND op_id=?",
-                (digest, operation_id, stamp, expires, actor, project_id, action, op_id),
+                (digest, operation_id, stamp, expires, attempt_id, actor, project_id, action, op_id),
             )
-            return {"status": "failed_retry", "record": item}
+            return {"status": "failed_retry", "record": item, "attempt_id": attempt_id}
         db.execute(
             "INSERT INTO idempotency_keys(actor, project_id, action, op_id, params_hash, state, "
-            "operation_id, response_json, created_at, expires_at) VALUES(?,?,?,?,?,'in_progress',?,NULL,?,?)",
-            (actor, project_id, action, op_id, digest, operation_id, stamp, expires),
+            "operation_id, attempt_id, response_json, created_at, expires_at) "
+            "VALUES(?,?,?,?,?,'in_progress',?,?,NULL,?,?)",
+            (actor, project_id, action, op_id, digest, operation_id, attempt_id, stamp, expires),
         )
-    return {"status": "new"}
+    return {"status": "new", "attempt_id": attempt_id}
 
 
 def idempotency_complete(project, *, actor: str, project_id: str, action: str, op_id: str,
-                         response: Any) -> None:
+                         response: Any, expected_completed_json: Optional[str] = None,
+                         attempt_id: Optional[str] = None) -> bool:
     with write_tx(project) as db:
-        db.execute(
+        result = db.execute(
             "UPDATE idempotency_keys SET state='completed', response_json=? "
-            "WHERE actor=? AND project_id=? AND action=? AND op_id=? AND state!='completed'",
-            (json.dumps(response, ensure_ascii=False, default=str), actor, project_id, action, op_id),
+            "WHERE actor=? AND project_id=? AND action=? AND op_id=? "
+            "AND (? IS NULL OR attempt_id=?) "
+            "AND (state!='completed' OR response_json=?)",
+            (json.dumps(response, ensure_ascii=False, default=str), actor, project_id, action, op_id,
+             attempt_id, attempt_id, expected_completed_json),
         )
+        return bool(result.rowcount)
 
 
-def idempotency_fail(project, *, actor: str, project_id: str, action: str, op_id: str) -> None:
+def idempotency_fail(project, *, actor: str, project_id: str, action: str, op_id: str,
+                     attempt_id: Optional[str] = None) -> bool:
     with write_tx(project) as db:
-        db.execute(
+        result = db.execute(
             "UPDATE idempotency_keys SET state='failed' "
-            "WHERE actor=? AND project_id=? AND action=? AND op_id=? AND state!='completed'",
-            (actor, project_id, action, op_id),
+            "WHERE actor=? AND project_id=? AND action=? AND op_id=? "
+            "AND (? IS NULL OR attempt_id=?) AND state!='completed'",
+            (actor, project_id, action, op_id, attempt_id, attempt_id),
         )
+        return bool(result.rowcount)
 
 
 def idempotency_gc(project, *, now: Optional[str] = None) -> int:
@@ -1033,22 +1072,58 @@ def tokenize(text: str) -> str:
     return " ".join(tokens)
 
 
+def _put_search_document(db, doc_key, kind, chapter_id, title, content, digest, source_stamp=None):
+    db.execute("DELETE FROM search_fts WHERE doc_key=?", (doc_key,))
+    db.execute(
+        "INSERT INTO search_docs(doc_key, kind, chapter_id, title, content, content_sha256, source_stamp, updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(doc_key) DO UPDATE SET kind=excluded.kind, "
+        "chapter_id=excluded.chapter_id, title=excluded.title, content=excluded.content, "
+        "content_sha256=excluded.content_sha256, source_stamp=excluded.source_stamp, updated_at=excluded.updated_at",
+        (doc_key, kind, chapter_id, title, content, digest, source_stamp, now_iso()),
+    )
+    db.execute("INSERT INTO search_fts(doc_key, tokens) VALUES(?,?)",
+               (doc_key, tokenize(f"{title}\n{content}")))
+
+
 def index_document(project, *, doc_key: str, kind: str, chapter_id: Optional[int],
                    title: str, content: str) -> None:
     digest = hashlib.sha256(str(content).encode("utf-8")).hexdigest()
-    stamp = now_iso()
-    tokens = tokenize(f"{title}\n{content}")
     _ensure(project)
     with write_tx(project) as db:
-        db.execute("DELETE FROM search_fts WHERE doc_key=?", (doc_key,))
-        db.execute(
-            "INSERT INTO search_docs(doc_key, kind, chapter_id, title, content, content_sha256, updated_at) "
-            "VALUES(?,?,?,?,?,?,?) ON CONFLICT(doc_key) DO UPDATE SET kind=excluded.kind, "
-            "chapter_id=excluded.chapter_id, title=excluded.title, content=excluded.content, "
-            "content_sha256=excluded.content_sha256, updated_at=excluded.updated_at",
-            (doc_key, kind, chapter_id, title, content, digest, stamp),
-        )
-        db.execute("INSERT INTO search_fts(doc_key, tokens) VALUES(?,?)", (doc_key, tokens))
+        _put_search_document(db, doc_key, kind, chapter_id, title, content, digest)
+
+
+def _search_sources(db) -> Dict[str, tuple]:
+    return {row[0]: tuple(row[1:]) for row in db.execute(
+        "SELECT doc_key, kind, chapter_id, title, content_sha256, source_stamp "
+        "FROM search_docs WHERE kind IN ('chapter','outline','lore')")}
+
+
+def search_source_state(project) -> Dict[str, tuple]:
+    _ensure(project)
+    with connect(project) as db:
+        return _search_sources(db)
+
+
+def sync_search_sources(project, documents, active_keys, observed) -> None:
+    """Update changed files and remove disappeared keys, preserving concurrent writes."""
+    missing = observed.keys() - active_keys
+    if not documents and not missing:
+        return
+    with write_tx(project) as db:
+        current = _search_sources(db)
+        for key, kind, chapter, title, content, stamp in documents:
+            prior = current.get(key)
+            if prior != observed.get(key):
+                continue
+            digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            if prior and prior[:-1] == (kind, chapter, title, digest):
+                db.execute("UPDATE search_docs SET source_stamp=? WHERE doc_key=?", (stamp, key))
+            else:
+                _put_search_document(db, key, kind, chapter, title, content, digest, stamp)
+        stale = [key for key in missing if current.get(key) == observed[key]]
+        db.executemany("DELETE FROM search_fts WHERE doc_key=?", ((key,) for key in stale))
+        db.executemany("DELETE FROM search_docs WHERE doc_key=?", ((key,) for key in stale))
 
 
 def rebuild_search(project) -> int:
@@ -1098,14 +1173,15 @@ def _compact_cjk(text: str) -> str:
 
 
 def search(project, query: str, *, limit: int = 20, chapter: Optional[int] = None,
-           max_chapter: Optional[int] = None) -> List[Dict[str, Any]]:
+           max_chapter: Optional[int] = None, use_existing_index: bool = False) -> List[Dict[str, Any]]:
     """Deterministic local full-book search (0 model calls)."""
     terms = tokenize(query).split()
     if not terms:
         return []
     # Quote each token so FTS5 does not interpret punctuation as syntax.
     expr = " OR ".join('"' + term.replace('"', '""') + '"' for term in dict.fromkeys(terms))
-    _ensure(project)
+    if not use_existing_index:
+        _ensure(project)
     needles = _search_needles(query)
     raw_limit = max(64, min(1000, int(limit) * 8))
     def _run_search(db):

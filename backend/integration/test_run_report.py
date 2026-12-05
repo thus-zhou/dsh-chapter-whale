@@ -112,6 +112,16 @@ class RunReportTests(unittest.TestCase):
         self.assertEqual(result["tally"]["reviewed"], 2)
         self.assertEqual(result["decision"], "complete")
 
+    def test_projection_reads_uppercase_body_and_ignores_chapter_named_directories(self):
+        body = self.project / "正文"
+        (body / "第1章-已存.MD").write_text("应识别的正文", encoding="utf-8")
+        (body / "第2章-只是目录.md").mkdir()
+        self._write("mixed-cases", self._record())
+
+        result = run_report.project_run("daily", self.job, "mixed-cases")
+        self.assertEqual([item["body_saved"] for item in result["chapters"]], [True, False])
+        self.assertEqual(result["tally"]["saved"], 1)
+
     def test_draft_run_reports_saved_and_reviewed_without_remote_delivery(self):
         self._body(1, "第一章正文，林禾听见怀表。")
         self._body(2, "第二章正文，沈砚仍不知含义。")
@@ -208,10 +218,19 @@ class RunReportTests(unittest.TestCase):
         partial = run_report.project_run("daily", self.job, "run-h")["costs"]
         self.assertEqual(partial["state"], "partial")
         self.assertEqual(partial["missing"], 2)
+        self.assertEqual(partial["priced_requests"], 1)
         self.ledger.unlink()
         missing = run_report.project_run("daily", self.job, "run-h")["costs"]
         self.assertEqual(missing["state"], "unknown")
         self.assertIsNone(missing["known_cost_cny"])
+
+    def test_foreign_encoding_does_not_prevent_showing_the_run(self):
+        source = self._body(1, "第一章。")
+        source.write_bytes(b"legacy punctuation \x96")
+        self._write("run-legacy-body", self._record(target_ids=[1]))
+        result = run_report.project_run("daily", self.job, "run-legacy-body")
+        self.assertTrue(result["chapters"][0]["body_saved"])
+        self.assertIsNone(result["chapters"][0]["words"])
 
     # --- 只读与防御 -------------------------------------------------------
     def test_rendering_never_starts_worker_or_writes_platform(self):
@@ -237,6 +256,16 @@ class RunReportTests(unittest.TestCase):
             run_report.load_run("daily", "../../etc/passwd")
         with self.assertRaises(KeyError):
             run_report.load_run("daily", "nope")
+
+    def test_run_summary_preserves_publication_mode_and_delivery_mode(self):
+        self._write("local", self._record(mode="serial"))
+        self._write("legacy", {"mode": "batch", "status": "success"})
+        items = {item["run_id"]: item for item in run_report.list_runs("daily")}
+
+        self.assertEqual(items["local"]["publication_mode"], "draft_only")
+        self.assertEqual(items["local"]["mode"], "serial")
+        self.assertEqual(items["legacy"]["publication_mode"], "publish_now")
+        self.assertEqual(items["legacy"]["mode"], "batch")
 
     def test_unknown_mode_keeps_legacy_publish_semantics(self):
         self._write("run-j", {"target_ids": [1], "status": "partial", "started_at": _iso(self.now)})

@@ -36,6 +36,7 @@ def read_document(project):
         history = doc.get("history", [])
         if not isinstance(history, list) or any(not isinstance(m, dict) or m.get("role") not in {"user", "assistant"} or not isinstance(m.get("content"), str) for m in history):
             raise ValueError()
+        doc["history"] = history
         return doc
     except (ValueError, TypeError) as exc:
         raise ValueError("创作约定文件损坏，请修复，不能自动覆盖") from exc
@@ -67,14 +68,20 @@ def _style_block(project, legacy_guide):
     if not doc.get("enabled", True):
         return ""
     guides = []
-    for item in (doc.get("samples") or {}).values():
+    samples = doc.get("samples")
+    for item in samples.values() if isinstance(samples, dict) else ():
         if not isinstance(item, dict):
             continue
-        guide = (item.get("semantic") or {}).get("guide")
+        semantic = item.get("semantic")
+        guide = semantic.get("guide") if isinstance(semantic, dict) else ""
         if isinstance(guide, str) and guide.strip():
             guides.append(guide.strip())
     guide = "\n\n".join(guides) or legacy_guide
-    if not guide:
+    overrides = doc.get("overrides")
+    cleaned = [f"{key}：{value}" for key, value in overrides.items()
+               if isinstance(key, str) and isinstance(value, str) and value.strip()] \
+        if isinstance(overrides, dict) else []
+    if not guide and not cleaned:
         return ""
     try:
         strength = max(0, min(100, int(doc.get("strength", 60))))
@@ -88,14 +95,11 @@ def _style_block(project, legacy_guide):
         tone = "尽量贴近，但不得牺牲作者约定与已发生事实"
     lines = [f"\n【作者文风参考｜强度 {strength}/100】",
              f"{tone}；强度只是参考程度，不承诺线性效果。",
-             "作者已确认的创作约定、人物与剧情优先于示范样本。",
-             guide]
-    overrides = doc.get("overrides") or {}
-    if isinstance(overrides, dict):
-        cleaned = [f"{key}：{value}" for key, value in overrides.items()
-                   if isinstance(key, str) and isinstance(value, str) and value.strip()]
-        if cleaned:
-            lines.append("【作者对文风档案的修正】\n" + "\n".join(cleaned))
+             "作者已确认的创作约定、人物与剧情优先于示范样本。"]
+    if guide:
+        lines.append(guide)
+    if cleaned:
+        lines.append("【作者对文风档案的修正】\n" + "\n".join(cleaned))
     lines.append("只迁移技法，不复制示范原句、人物名字或具体剧情。\n")
     return "\n".join(lines)
 

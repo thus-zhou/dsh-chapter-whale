@@ -394,7 +394,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
             while True:
                 batch = await asyncio.to_thread(
                     agent_room.events_after, room_db, after_seq=cursor,
-                    project_id=project_id, session_id=session_id, limit=page_size)
+                    project_id=project_id, session_id=session_id, limit=page_size, readonly=True)
                 for event in batch:
                     yield f"id: {event['seq']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
                     cursor = int(event["seq"])
@@ -410,7 +410,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
                 # ``global_latest - 200`` (sparse books would skip history).
                 page = await asyncio.to_thread(
                     agent_room.recent_events, room_db, project_id=project_id,
-                    session_id=session_id, limit=page_size)
+                    session_id=session_id, limit=page_size, readonly=True)
                 cursor = 0 if not page else max(0, int(page[0]["seq"]) - 1)
             else:
                 cursor = after
@@ -424,42 +424,30 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=0.5)
                 except asyncio.TimeoutError:
-                    # Cross-process writers only touch SQLite/fanout; a short
-                    # DB poll keeps the stream live without sharing a loop
-                    # (B3-08).
-                    batch = await asyncio.to_thread(
-                        agent_room.events_after, room_db, after_seq=after,
-                        project_id=project_id, session_id=session_id, limit=page_size)
-                    delivered = False
-                    for event in batch:
-                        seq = event.get("seq")
-                        yield f"id: {seq}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
-                        if isinstance(seq, int):
-                            after = seq
-                            delivered = True
-                            if token is not None:
-                                agent_room.broadcaster.ack(token, seq)
-                    if not delivered and time.monotonic() - last_ping >= 15.0:
-                        last_ping = time.monotonic()
-                        yield ": ping\n\n"
-                    continue
-                seq = event.get("seq")
-                if event.get("kind") == "resync_required":
-                    # Tell the client where replay can restart; a bare
-                    # ``full_reload`` with seq 0 used to strand the oldest
-                    # backlog (B3-07).
+                    event = None
+                if event and event.get("kind") == "resync_required":
                     oldest = await asyncio.to_thread(
                         agent_room.oldest_seq, room_db, project_id=project_id,
-                        session_id=session_id)
+                        session_id=session_id, readonly=True)
                     event = {**event, "oldest_available_seq": oldest}
-                elif isinstance(seq, int) and seq <= after:
-                    continue
-                yield f"id: {seq if seq is not None else ''}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
-                if isinstance(seq, int):
-                    after = seq
-                    agent_room.broadcaster.ack(token, seq)
-                if event.get("kind") == "resync_required":
+                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                     break
+                seq = event.get("seq") if event else None
+                if event and not isinstance(seq, int):
+                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                    continue
+                if isinstance(seq, int) and seq <= after:
+                    continue
+                # Broadcasts can arrive out of commit order. SQLite supplies
+                # all persistent events on a wake or the cross-process poll.
+                before = after
+                async for chunk in replay(after):
+                    yield chunk
+                if after != before:
+                    agent_room.broadcaster.ack(token, after)
+                elif time.monotonic() - last_ping >= 15.0:
+                    last_ping = time.monotonic()
+                    yield ": ping\n\n"
         finally:
             if token is not None:
                 agent_room.broadcaster.unsubscribe(token)
@@ -572,7 +560,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
     def evaluate_amendment(identity: str, directive: str, amendment: str,
                            data: dict | None = None):
         body = data or {}
-        _directive(identity, directive)
+        current = _directive(identity, directive)
         record = agent_room.get_amendment(room_db, amendment)
         if str(record.get("directive_id")) != str(directive):
             raise agent_room.RoomError("amendment_directive_mismatch", status=404)
@@ -582,7 +570,10 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
             # Any model/parse failure becomes an amendment_fallback card.
             gateway = model_gateway.ModelGateway(
                 project=str(_book(identity)), db_path=Path(data_dir) / "costs.sqlite3")
-            evaluator = agent_hub.role_e_evaluator(gateway, op_id=f"amend-{amendment}")
+            guard = {key: current[key] for key in ("max_calls", "budget_cap_cny")
+                     if current.get(key) is not None}
+            evaluator = agent_hub.role_e_evaluator(
+                gateway, op_id=f"amend-{amendment}", directive_id=directive, directive_guard=guard)
         return agent_hub.evaluate_amendment(room_db, amendment_id=amendment,
                                             directive_id=directive,
                                             evaluator=evaluator,

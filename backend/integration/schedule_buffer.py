@@ -20,9 +20,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Optional, Sequence, Tuple
 
 from . import platform_schedule as ps
 
@@ -54,6 +56,24 @@ def store_path(job_id: str) -> Path:
     return store_dir() / f"buffer-{digest}.json"
 
 
+class ScheduleStoreConflict(RuntimeError):
+    pass
+
+
+@contextmanager
+def store_lock(job_id: str, path: Optional[Path] = None):
+    from fanqie_auto_publish.publication_safety import PublicationBlocked, file_lock
+
+    target = Path(path) if path else store_path(job_id)
+    try:
+        with file_lock(target.with_suffix(".lock")):
+            yield
+    except PublicationBlocked as exc:
+        if str(exc) != "resource_busy":
+            raise
+        raise ScheduleStoreConflict("排期台账正在更新，请稍后重试") from exc
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -79,33 +99,39 @@ def load_store(job_id: str, path: Optional[Path] = None) -> Dict[str, Any]:
     empty = _empty_store(job_id)
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return empty
+    except (OSError, ValueError) as exc:
+        raise ScheduleStoreConflict("排期台账无法读取，已保留原记录") from exc
     if not isinstance(data, dict):
-        return empty
+        raise ScheduleStoreConflict("排期台账格式无效，已保留原记录")
     merged = {**empty, **data}
-    merged["intents"] = [item for item in merged.get("intents") or [] if isinstance(item, dict)]
+    intents = merged["intents"]
+    if (type(merged["revision"]) is not int or merged["revision"] < 0
+            or not isinstance(intents, list) or any(not isinstance(item, dict) for item in intents)):
+        raise ScheduleStoreConflict("排期台账版本或意图格式无效，已保留原记录")
     if not isinstance(merged.get("plan"), dict):
         merged["plan"] = {}
     return merged
 
 
-def save_store(job_id: str, store: Mapping[str, Any], path: Optional[Path] = None) -> Path:
+def save_store(job_id: str, store: MutableMapping[str, Any], path: Optional[Path] = None) -> Path:
     import uuid
     from fanqie_auto_publish.publication_safety import replace_with_retry
     target = Path(path) if path else store_path(job_id)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = dict(store or {})
-    payload["job_id"] = str(job_id or payload.get("job_id") or "")
-    payload["schema"] = SCHEMA_VERSION
-    payload["updated_at"] = _now_iso()
-    payload["revision"] = int(payload.get("revision") or 0) + 1
-    temp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        replace_with_retry(temp, target)
-    finally:
-        temp.unlink(missing_ok=True)
+    with store_lock(job_id, target):
+        latest = load_store(job_id, target)
+        if store.get("revision", 0) != latest["revision"]:
+            raise ScheduleStoreConflict("排期台账已被更新，请刷新后重试")
+        payload = {**store, "job_id": str(job_id or store.get("job_id") or ""), "schema": SCHEMA_VERSION,
+                   "updated_at": _now_iso(), "revision": latest["revision"] + 1}
+        temp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            replace_with_retry(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
+        store.update(revision=payload["revision"], updated_at=payload["updated_at"])
     return target
 
 
@@ -231,11 +257,22 @@ def approved_candidates(project: Any, *, published: Optional[Iterable[int]] = No
 
 # ---- 计划（纯计算） ---------------------------------------------------------
 
-def _job_platforms(job: Mapping[str, Any]) -> Tuple[str, str, str]:
-    platform = str(job.get("platform") or "fanqie").strip().lower()
+def schedule_target(job: Mapping[str, Any]) -> Tuple[str, str, str]:
+    platform = str(job.get("platform") or job.get("publisher") or "fanqie").strip().lower()
     account = str(job.get("account") or "").strip()
     book = str(job.get("book") or "").strip()
     return platform, account, book
+
+
+def _intent_platforms(intent: Mapping[str, Any]) -> Tuple[str, str, str]:
+    return (str(intent.get("platform") or "").strip().lower(), str(intent.get("account") or "").strip(),
+            str(intent.get("book_id") or "").strip())
+
+
+def target_items(items: Optional[Iterable[Mapping[str, Any]]], target: Optional[Tuple[str, str, str]]
+                 ) -> List[Mapping[str, Any]]:
+    return [item for item in items or [] if isinstance(item, Mapping)
+            and (target is None or _intent_platforms(item) == target)]
 
 
 def _slot_times(job: Mapping[str, Any], settings: Mapping[str, Any]) -> List[str]:
@@ -280,7 +317,8 @@ def plan(job: Mapping[str, Any], *, now: Optional[datetime] = None, approved: It
          settings: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """纯计算：给出现有稿件能填满的时段，缺口处截断并写清原因。"""
     settings = normalize_settings(settings if settings is not None else job.get("schedule_buffer"))
-    platform, account, book = _job_platforms(job)
+    target = schedule_target(job)
+    platform, account, book = target
     tz, tz_fallback = ps.job_zone(str(job.get("timezone") or ps.DEFAULT_TIMEZONE))
     current = now or datetime.now(tz)
     if current.tzinfo is None:
@@ -297,7 +335,8 @@ def plan(job: Mapping[str, Any], *, now: Optional[datetime] = None, approved: It
     daily_limit = caps.get("max_chapters_per_day")
 
     resolved_job_id = str(job.get("job_id") or job.get("id") or "")
-    store_intents = list(intents if intents is not None else load_store(resolved_job_id).get("intents") or [])
+    all_intents = intents if intents is not None else load_store(resolved_job_id).get("intents")
+    store_intents = target_items(all_intents, target)
     occupied = _intent_chapters(store_intents)
     # 在排总量要算上“已核验但还没发布”的章：它们同样占着平台档位；
     # 但本地 planned 还没交出去，不算平台占用。
@@ -333,8 +372,8 @@ def plan(job: Mapping[str, Any], *, now: Optional[datetime] = None, approved: It
                          "words": int(item.get("words") or 0)})
 
     remote_ids = set()
-    for item in remote or []:
-        if isinstance(item, Mapping) and item.get("state") in (ps.STATE_SCHEDULED, ps.STATE_PUBLISHED):
+    for item in target_items(remote, target):
+        if item.get("state") in (ps.STATE_SCHEDULED, ps.STATE_PUBLISHED):
             remote_ids.add(str(item.get("chapter_id") or ""))
     if remote_ids:
         selected = [item for item in selected if str(item["chapter_id"]) not in remote_ids]
@@ -491,7 +530,10 @@ def apply_plan(job_id: str, job: Mapping[str, Any], planned: Mapping[str, Any],
                store: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """把计划写进台账。同一章同版本只更新时刻；已提交/已核验的章拒绝重排。"""
     store = store if store is not None else load_store(job_id)
-    platform, account, book = _job_platforms(job)
+    target = schedule_target(job)
+    platform, account, book = target
+    if "platform" in planned and _intent_platforms(planned) != target:
+        raise ScheduleStoreConflict("排期目标已变更，请重算计划")
     entries = [item for item in planned.get("entries") or [] if isinstance(item, Mapping)]
     planned_keys = {str(item.get("key") or "") for item in entries}
     added = replaced = cancelled = superseded = 0
@@ -501,6 +543,11 @@ def apply_plan(job_id: str, job: Mapping[str, Any], planned: Mapping[str, Any],
     for entry in entries:
         key = str(entry.get("key") or "")
         existing = _find(intents, key)
+        expected = ps.schedule_intent_key(job_id, platform, account, book, entry.get("chapter_id"),
+                                          entry.get("version_sha256"))
+        if key != expected or (existing is not None and _intent_platforms(existing) != target):
+            blocked.append(f"第{entry.get('chapter_id')}章排期目标已变更，请重算计划")
+            continue
         if existing is None:
             chapter_key = str(entry.get("chapter_id"))
             # 同一章换了新版本时，旧版本留下的 expired 意图不再与 planned 并存：
@@ -509,6 +556,7 @@ def apply_plan(job_id: str, job: Mapping[str, Any], planned: Mapping[str, Any],
                 if not isinstance(old, dict):
                     continue
                 if (str(old.get("job_id") or "") == str(job_id)
+                        and _intent_platforms(old) == target
                         and str(old.get("chapter_id") or "") == chapter_key
                         and str(old.get("state") or "") == "expired"):
                     old["state"] = "superseded"
@@ -564,6 +612,7 @@ def apply_plan(job_id: str, job: Mapping[str, Any], planned: Mapping[str, Any],
             continue
         if item.get("state") == "planned" and item.get("key") not in planned_keys \
                 and str(item.get("job_id") or "") == str(job_id) \
+                and _intent_platforms(item) == target \
                 and str(item.get("chapter_id") or "") not in keep_chapters:
             item["state"] = "cancelled"
             item["last_error"] = "replanned_out"
@@ -571,6 +620,7 @@ def apply_plan(job_id: str, job: Mapping[str, Any], planned: Mapping[str, Any],
 
     store["intents"] = [dict(item) for item in intents]
     store["plan"] = {
+        "platform": platform, "account": account, "book_id": book,
         "generated_at": planned.get("generated_at") or _now_iso(),
         "status": planned.get("status"),
         "coverage": planned.get("coverage") or {},
@@ -656,18 +706,29 @@ def mark_failed(job_id: str, key: str, error: str, state: str = "needs_review",
 REVIEW_STATES = ("needs_review", "failed", "stale")
 
 
-def review_items(job_id: str, store: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
+def review_items(job_id: str, store: Optional[Mapping[str, Any]] = None, *,
+                 target: Optional[Tuple[str, str, str]] = None) -> List[Dict[str, Any]]:
     """列出需要作者/对账处理才能继续的意图（只读，不写盘）。"""
     data = store if store is not None else load_store(job_id)
-    return [{"chapter_id": item.get("chapter_id"), "state": item.get("state"),
-             "planned_at": item.get("planned_at"), "last_error": item.get("last_error"),
-             "attempts": item.get("attempts")}
-            for item in data.get("intents") or []
-            if isinstance(item, Mapping) and item.get("state") in REVIEW_STATES]
+    items = []
+    for intent in target_items(data.get("intents"), target):
+        awaiting_body = publication_body_pending(intent)
+        if not awaiting_body and intent.get("state") not in REVIEW_STATES:
+            continue
+        entry = {"chapter_id": intent.get("chapter_id"), "state": intent.get("state"),
+                 "planned_at": intent.get("planned_at"), "last_error": intent.get("last_error"),
+                 "attempts": intent.get("attempts")}
+        if awaiting_body:
+            entry["resolvable"] = False
+            if not entry["last_error"]:
+                entry["last_error"] = "平台显示该章已发布，正文身份仍待核对"
+        items.append(entry)
+    return items
 
 
 def resolve_review(job_id: str, chapter_id: Any, resolution: str = "cancelled", *,
-                   note: str = "", store: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                   note: str = "", store: Optional[Dict[str, Any]] = None,
+                   target: Optional[Tuple[str, str, str]] = None) -> Dict[str, Any]:
     """销账：作者确认平台没有这章 → 取消并回到候选池；确认要重排 → 放回 planned。
 
     没有这个入口时，一条结果未知的意图会让排期永久停写（scheduled_delivery 遇到
@@ -677,10 +738,10 @@ def resolve_review(job_id: str, chapter_id: Any, resolution: str = "cancelled", 
     wanted = str(resolution or "cancelled")
     if wanted not in ("cancelled", "planned"):
         raise ValueError("resolution 只支持 cancelled 或 planned")
-    target = str(chapter_id)
+    chapter = str(chapter_id)
     changed = 0
-    for item in store["intents"]:
-        if not isinstance(item, dict) or str(item.get("chapter_id")) != target:
+    for item in target_items(store["intents"], target):
+        if not isinstance(item, dict) or str(item.get("chapter_id")) != chapter:
             continue
         if item.get("state") not in REVIEW_STATES:
             continue
@@ -693,8 +754,8 @@ def resolve_review(job_id: str, chapter_id: Any, resolution: str = "cancelled", 
         return {"changed": 0, "state": "", "reason": "没有待对账的意图"}
     store["recompute_required"] = wanted == "planned"
     save_store(job_id, store)
-    return {"changed": changed, "state": wanted, "chapter_id": target,
-            "remaining": len(review_items(job_id))}
+    return {"changed": changed, "state": wanted, "chapter_id": chapter,
+            "remaining": len(review_items(job_id, store, target=target))}
 
 
 # ---- 对账 -------------------------------------------------------------------
@@ -703,38 +764,40 @@ def reconcile(job_id: str, snapshot: Mapping[str, Any], *, capability: Optional[
               store: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """只读对账：五项身份 + 正文身份都对上才算已排期；终态不因缺行降级。"""
     store = store if store is not None else load_store(job_id)
+    target = _intent_platforms(snapshot)
+    previous = store.get("last_reconcile") or {}
+    previous_rows = previous.get("rows") if isinstance(previous, Mapping) else []
     allowed, reason = ps.can_auto_schedule(capability or {})
     if not allowed:
         # 能力未证实时只记录“无法判定”，不改动任何意图状态，也不虚增已发数。
         result = {"status": "capability_unknown", "reason": reason, "checked": 0,
                   "verified": 0, "needs_review": 0, "published": 0, "missing": 0}
-        store["last_reconcile"] = {**result, "at": _now_iso()}
+        store["last_reconcile"] = {**result, "at": _now_iso(), "rows": previous_rows or [],
+                                   "platform": target[0], "account": target[1], "book_id": target[2]}
         save_store(job_id, store)
         return result
 
     complete = bool(snapshot.get("complete", True))
-    index: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
-    for row in snapshot.get("entries") or []:
-        if not isinstance(row, Mapping) or not row.get("identity_ok", True):
+    index: Dict[str, Mapping[str, Any]] = {}
+    for row in target_items(snapshot.get("entries"), target):
+        if not row.get("identity_ok", True):
             continue
-        index[(str(row.get("platform") or ""), str(row.get("account") or ""),
-               str(row.get("book_id") or ""), str(row.get("chapter_id") or ""))] = dict(row)
+        index[str(row.get("chapter_id") or "")] = row
 
-    verified = review = published = missing = unchanged = 0
-    for item in store["intents"]:
+    verified = review = published = published_unverified = missing = unchanged = 0
+    for item in target_items(store["intents"], target):
         if not isinstance(item, dict):
             continue
         state = str(item.get("state") or "")
-        if state in ("cancelled",) or state == "published":
+        if state == "cancelled" or published_body_verified(item):
             continue
-        if state == "scheduled_verified":
+        if state not in ("planned", "submitted", "needs_review", "stale", "expired", "scheduled_verified", "published"):
             unchanged += 1
             continue
-        if state not in ("planned", "submitted", "needs_review", "stale", "expired"):
+        row = index.get(str(item.get("chapter_id") or ""))
+        if state in {"scheduled_verified", "published"} and (row is None or row.get("state") != ps.STATE_PUBLISHED):
             unchanged += 1
             continue
-        row = index.get((str(item.get("platform") or ""), str(item.get("account") or ""),
-                         str(item.get("book_id") or ""), str(item.get("chapter_id") or "")))
         if row is None:
             if complete and state in ("submitted",):
                 item["state"] = "needs_review"
@@ -755,6 +818,9 @@ def reconcile(job_id: str, snapshot: Mapping[str, Any], *, capability: Optional[
             if planned and not ps.same_instant(planned, item.get("planned_at")):
                 problems.append("平台记录的计划时刻与意图不一致")
             if problems:
+                if state == "scheduled_verified":
+                    unchanged += 1
+                    continue
                 item["state"] = "needs_review"
                 item["last_error"] = "；".join(problems)[:300]
                 review += 1
@@ -765,7 +831,13 @@ def reconcile(job_id: str, snapshot: Mapping[str, Any], *, capability: Optional[
                               "content_sha256": body,
                               "body_verified": bool(body),
                               "planned_at_verified": bool(planned)}
-            published += 1
+            if published_body_verified(item):
+                item["last_error"] = ""
+                published += 1
+            else:
+                item["last_error"] = "平台显示该章已发布，正文身份仍待核对"
+                published_unverified += 1
+                review += 1
             continue
         problems: List[str] = []
         if row_state != ps.STATE_SCHEDULED:
@@ -791,50 +863,80 @@ def reconcile(job_id: str, snapshot: Mapping[str, Any], *, capability: Optional[
 
     result = {"status": "ok", "checked": verified + review + published + missing,
               "verified": verified, "needs_review": review, "published": published,
+              "published_unverified": published_unverified,
               "missing": missing, "unchanged": unchanged, "complete": complete}
     store["last_reconcile"] = {
         **result,
+        "platform": target[0], "account": target[1], "book_id": target[2],
         "at": _now_iso(),
         # 只留判断“平台已占哪些章”所需的最小字段，供下一轮 plan 去重。
         "rows": [{"chapter_id": row.get("chapter_id"), "state": row.get("state"),
                   "platform": row.get("platform"), "account": row.get("account"),
                   "book_id": row.get("book_id"), "planned_at": row.get("planned_at"),
                   "content_sha256": row.get("content_sha256")}
-                 for row in index.values()][:400],
+                 for row in index.values()][:400]
+        + [dict(row) for row in target_items(previous_rows, None)
+           if _intent_platforms(row) != target
+           or (not complete and str(row.get("chapter_id") or "") not in index)],
     }
     store["recompute_required"] = False
     save_store(job_id, store)
     return result
 
 
+def published_body_verified(intent: Mapping[str, Any]) -> bool:
+    remote = intent.get("remote")
+    if intent.get("state") != "published" or not isinstance(remote, Mapping):
+        return False
+    expected = str(intent.get("version_sha256") or "").lower()
+    actual = str(remote.get("content_sha256") or "").lower()
+    return bool(re.fullmatch(r"[0-9a-f]{64}", expected) and actual == expected
+                and remote.get("body_verified") is not False)
+
+
+def publication_body_pending(intent: Mapping[str, Any]) -> bool:
+    return intent.get("state") == "published" and not published_body_verified(intent)
+
+
 def coverage_summary(job_id: str, job: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """给界面/交接看的一行事实：平台确认到哪、在途多少、待核对多少、本地剩多少。"""
     store = load_store(job_id)
-    verified = [item for item in store["intents"]
-                if isinstance(item, Mapping) and item.get("state") == "scheduled_verified"]
-    in_flight = [item for item in store["intents"]
-                 if isinstance(item, Mapping) and item.get("state") in _open_states()]
-    review = [item for item in store["intents"]
-              if isinstance(item, Mapping) and item.get("state") in ("needs_review", "failed", "stale")]
-    published = [item for item in store["intents"]
-                 if isinstance(item, Mapping) and item.get("state") == "published"]
+    target = schedule_target(job) if job is not None else None
+    intents = target_items(store["intents"], target)
+    verified = [item for item in intents if item.get("state") == "scheduled_verified"]
+    in_flight = [item for item in intents if item.get("state") in _open_states()]
+    review = [item for item in intents
+              if item.get("state") in ("needs_review", "failed", "stale")]
+    published = [item for item in intents if item.get("state") == "published"]
+    confirmed_published = sum(published_body_verified(item) for item in published)
+    unverified_published = len(published) - confirmed_published
     until = max((str(item.get("planned_at") or "") for item in verified), default="")
     plan_data = store.get("plan") if isinstance(store.get("plan"), dict) else {}
+    legacy_target = {_intent_platforms(item) for item in store["intents"] if isinstance(item, Mapping)}
+    if target is not None and _intent_platforms(plan_data) != target \
+            and ("platform" in plan_data or legacy_target != {target}):
+        plan_data = {}
     coverage = plan_data.get("coverage") if isinstance(plan_data.get("coverage"), dict) else {}
+    last = store.get("last_reconcile") or {}
+    if target is not None and isinstance(last, Mapping):
+        last = ({**last, "rows": target_items(last.get("rows"), target)}
+                if _intent_platforms(last) == target or ("platform" not in last and legacy_target == {target})
+                else {})
     return {
         "job_id": str(job_id),
         "verified": len(verified),
         "verified_until": until,
         "in_flight": len(in_flight),
-        "needs_review": len(review),
-        "published": len(published),
+        "needs_review": len(review) + unverified_published,
+        "published": confirmed_published,
+        "published_unverified": unverified_published,
         "replenish_stopped": bool(store.get("replenish_stopped")),
         "recompute_required": bool(store.get("recompute_required")),
         "local_remaining": int(plan_data.get("local_remaining") or 0),
         "planned_until": str(coverage.get("until") or ""),
         "gap_at": str(coverage.get("gap_at") or ""),
         "gap_reason": str(coverage.get("gap_reason") or ""),
-        "last_reconcile": store.get("last_reconcile") or {},
+        "last_reconcile": last,
         "updated_at": str(store.get("updated_at") or ""),
         "revision": int(store.get("revision") or 0),
     }

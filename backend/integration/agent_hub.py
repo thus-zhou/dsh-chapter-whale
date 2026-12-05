@@ -429,8 +429,14 @@ def start_amendment(db_path, *, directive_id: str, amendment_text: str,
             "INSERT INTO agent_amendments(id, directive_id, directive_revision, raw_text, fallback, "
             "status, held_task_ids_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
             (amendment_id, directive_id, revision, text, fallback, "pending", "[]", stamp, stamp))
-        if fallback == "wait":
-            for task_id in requested:
+        # Superseded evaluations cannot release holds. Transfer unresolved
+        # holds to the new revision, including disjoint affected tasks.
+        prior_held = [row[0] for row in db.execute(
+            "SELECT id FROM agent_tasks WHERE directive_id=? AND status='held' AND wait_reason LIKE ?",
+            (directive_id, "%|已收到改令 amd_%"))]
+        reassign = list(dict.fromkeys([*prior_held, *(requested if fallback == "wait" else [])]))
+        if reassign:
+            for task_id in reassign:
                 row = db.execute(
                     "SELECT status, wait_reason FROM agent_tasks WHERE id=? AND directive_id=?",
                     (task_id, directive_id)).fetchone()
@@ -729,7 +735,9 @@ def _json_object(text: str) -> Dict[str, Any]:
     return parsed
 
 
-def role_e_evaluator(gateway: Any, *, op_id: str = "", max_tokens: int = 800) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+def role_e_evaluator(gateway: Any, *, op_id: str = "", max_tokens: int = 800,
+                     directive_id: Optional[str] = None,
+                     directive_guard: Optional[Dict[str, Any]] = None) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
     """Build the Role-E impact evaluator the HTTP layer injects (B3-15).
 
     Any model/parse failure propagates; :func:`evaluate_amendment` turns that
@@ -755,7 +763,9 @@ def role_e_evaluator(gateway: Any, *, op_id: str = "", max_tokens: int = 800) ->
         ]
         text = gateway.invoke_sync(
             "E", messages, op_id=op_id or f"amend-{context.get('amendment_id')}",
-            stage="authorization", max_tokens=max_tokens, temperature=0)
+            stage="authorization", max_tokens=max_tokens, temperature=0,
+            **({"directive_id": directive_id, "directive_guard": directive_guard}
+               if directive_guard is not None else {}))
         data = _json_object(text)
         if not any(key in data for key in ("keep", "update", "wait_and_redo")):
             raise ValueError("role_e_invalid_shape")

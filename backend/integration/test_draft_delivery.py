@@ -175,6 +175,34 @@ class DraftDeliveryTest(unittest.TestCase):
         self.assertEqual(result["target_ids"], [101, 102])
         self.assertEqual(result["status"], "success")
 
+    def test_draft_waits_for_the_pending_post_save_receipt_before_counting_the_chapter(self):
+        from integration import studio
+
+        self.add_job()
+
+        def generate_pending(project, word_count, max_revisions, chapter_id):
+            result = self.generate_ok(project, word_count, max_revisions, chapter_id)
+            self.receipts[chapter_id]['post_save_pending'] = True
+            return result
+
+        self.generate.side_effect = generate_pending
+        first = scheduler.run_once('tide')
+        self.assertEqual(first['status'], 'metadata_pending')
+        self.assertEqual(first['saved_ids'], [])
+
+        def finalize(_project, chapter_id):
+            saved = self.receipts[chapter_id]
+            saved.pop('post_save_pending')
+            saved['post_save']['completion_marker'] = 'finalized'
+            return saved['post_save']
+
+        with patch.object(studio, 'sync_existing_artifacts', side_effect=finalize):
+            second = scheduler.run_once('tide')
+        self.assertEqual(second['status'], 'success')
+        self.assertEqual(second['saved_ids'], [1])
+        self.assertEqual(second['cycle']['draft_chapters'][0]['post_save']['completion_marker'], 'finalized')
+        self.generate.assert_called_once()
+
     def test_budget_exhaustion_keeps_saved_chapters_and_stops_batch(self):
         self.add_job(chapters_per_run=2)
         calls = []

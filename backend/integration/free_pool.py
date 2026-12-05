@@ -180,8 +180,8 @@ class FreePoolClient:
             # ``stage='probe'`` is caller-controlled and must never bypass the
             # shared-channel whitelist for a book's prose (B3-03).  Only a
             # project-less connection probe may skip the project check.
-            permitted={str(Path(p).resolve()).casefold() for p in pool.get('allowed_projects',[])}
-            if str(Path(project).resolve()).casefold() not in permitted:
+            from .providers import permits_project
+            if not permits_project(pool, project):
                 raise ValueError('此作品未授权免费渠道处理正文与必要记忆')
         rows=[r for r in pool.get('pool_members',[]) if self.role in r['roles']]
         if not rows:raise ValueError(f'免费池尚未为角色{self.role}选择模型')
@@ -205,7 +205,8 @@ class FreePoolClient:
 
     async def _run(self,method,messages,**kwargs):
         from .failure_info import details
-        project,rows=self._choices(messages)
+        payload = {"messages": messages, "tools": kwargs["tools"]} if "tools" in kwargs else messages
+        project,rows=self._choices(payload)
         for index,row in enumerate(rows):
             client=self._client(row,project,index);client.timeout=self.timeout
             try:

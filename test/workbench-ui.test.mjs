@@ -377,6 +377,180 @@ function loadSharedCore() {
   return sandbox.WorkbenchCore;
 }
 
+test('saving after undo includes the acknowledgment from an in-flight draft', async () => {
+  const source = ['saveDraftNow', 'flushDraftNow', 'saveVersion'].map((name) => {
+    const start = `  async function ${name}(`;
+    return start + between(js, start, '\n  }') + '\n  }';
+  }).join('\n');
+  const state = {
+    projectId: 'p', currentId: 1, chapterToken: 3, chapterReadToken: 5, dirty: true,
+    draft: { exists: false, revision: 0, epoch: 0 },
+    draftQueue: new (loadSharedCore().DraftQueue)(),
+  };
+  const els = { title: { value: 'Title' }, editor: { value: 'Temporary edit' } };
+  let startDraft;
+  const draftStarted = new Promise((resolve) => { startDraft = resolve; });
+  let finishDraft;
+  const draftFinished = new Promise((resolve) => { finishDraft = resolve; });
+  let submitted;
+  const ignore = () => {};
+  const sandbox = {
+    state, els, clearTimeout, enc: encodeURIComponent,
+    updateEditorMeta: ignore, scheduleDraftSave: ignore, updateChapterBadge: ignore,
+    chapterDetail: ignore, rememberDraftEpoch: ignore, newOpId: () => 'save-1',
+    applySaveResponse: ignore, refreshChapterMeta: ignore, toast: ignore,
+    signature: (title, content) => JSON.stringify([title, content]),
+    draftPayload: (_title, content) => content,
+    draftIdentityFrom: (draft) => draft,
+    async putDraft(content) {
+      startDraft(content);
+      await draftFinished;
+      return { draft: { exists: true, id: 'draft-1', revision: 2, epoch: 1 } };
+    },
+    async api(_path, _method, payload) {
+      submitted = payload;
+      return {};
+    },
+  };
+  vm.runInNewContext(source, sandbox);
+  const inFlight = sandbox.saveDraftNow();
+  assert.equal(await draftStarted, 'Temporary edit');
+  els.editor.value = 'Original';
+  state.dirty = false;
+  const versionSave = sandbox.saveVersion();
+  finishDraft();
+  await Promise.all([inFlight, versionSave]);
+  assert.equal(submitted.content, 'Original');
+  assert.equal(submitted.submitted_draft_id, 'draft-1');
+  assert.equal(submitted.submitted_draft_revision, 2);
+  assert.equal(state.chapterToken, 3);
+  assert.equal(state.chapterReadToken, 6);
+});
+
+test('switching chapters waits if a formal save starts while flushing the draft', async () => {
+  const start = '  async function openChapter(';
+  const source = start + between(js, start, '\n  }') + '\n  }';
+  const state = { projectId: 'p', currentId: 1, dirty: true, chapterToken: 4, chapterReadToken: 8 };
+  let finishDraft;
+  const draft = new Promise((resolve) => { finishDraft = resolve; });
+  const messages = [];
+  const sandbox = {
+    state,
+    flushDraftNow: () => draft,
+    toast: (message) => messages.push(message),
+  };
+  vm.runInNewContext(source, sandbox);
+  const switching = sandbox.openChapter(2);
+  state.versionSavePending = true;
+  finishDraft();
+  await switching;
+  assert.equal(state.chapterToken, 4);
+  assert.equal(state.chapterReadToken, 8);
+  assert.equal(state.currentId, 1);
+  assert.equal(messages.length, 1);
+});
+
+function loadProjectSaveRace() {
+  const source = ['loadProject', 'saveVersion'].map((name) => {
+    const start = '  async function ' + name + '(';
+    return start + between(js, start, '\n  }') + '\n  }';
+  }).join('\n');
+  const state = {
+    projectId: 'first', currentId: 1, chapterToken: 4, chapterReadToken: 8, dirty: true,
+    chapter: {}, projects: [{ id: 'second' }], chapters: [], outline: {}, lore: {},
+    baseVersionId: 'old-version', baseSha: 'old-sha', draft: { exists: false, revision: 0, epoch: 0 },
+  };
+  const els = {
+    project: { value: 'second' }, title: { value: 'Original title' },
+    editor: { value: 'Original body' }, outlineText: {}, loreText: {}, banner: { hidden: false },
+  };
+  let finishDraft;
+  const draft = new Promise((resolve) => { finishDraft = resolve; });
+  const requests = [];
+  const ignore = () => {};
+  const sandbox = {
+    state, els, flushDraftNow: () => draft, isEditorBusyComposing: () => false,
+    localStorage: { setItem: ignore }, toast: ignore, banner: ignore, hideConflict: ignore,
+    setText: ignore, clear: ignore, setView: ignore, startRoomStream: ignore, setEditorEmpty: ignore,
+    updateEditorMeta: ignore, scheduleDraftSave: ignore, refreshChapterMeta: ignore,
+    applySaveResponse: ignore, newOpId: () => 'formal-save', enc: encodeURIComponent,
+    ApiError: class ApiError extends Error {},
+    resetChapterState() {
+      state.currentId = 0;
+      state.chapterToken += 1;
+      state.dirty = false;
+      state.baseVersionId = '';
+      state.baseSha = '';
+      state.draft = { exists: false, epoch: 0, revision: 0 };
+      els.title.value = '';
+      els.editor.value = '';
+    },
+    async loadChapters() {},
+    async api(path, method, payload) {
+      requests.push({ path, method, payload });
+      return {};
+    },
+  };
+  vm.runInNewContext(source, sandbox);
+  return { sandbox, state, els, finishDraft, requests };
+}
+
+test('switching projects leaves the editor in place when formal save starts during the same draft', async () => {
+  const { sandbox, state, els, finishDraft, requests } = loadProjectSaveRace();
+  const switching = sandbox.loadProject('second');
+  const saving = sandbox.saveVersion();
+  finishDraft();
+  await Promise.all([switching, saving]);
+
+  assert.equal(state.projectId, 'first');
+  assert.equal(els.project.value, 'first');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, '/api/projects/first/chapters/1');
+  assert.equal(requests[0].payload.title, 'Original title');
+  assert.equal(requests[0].payload.content, 'Original body');
+  assert.equal(requests[0].payload.expected_version_id, 'old-version');
+});
+
+test('a project switch keeps new text typed while the draft was saving', async () => {
+  const { sandbox, state, els, finishDraft, requests } = loadProjectSaveRace();
+  const switching = sandbox.loadProject('second');
+  els.editor.value = 'Typed while the first draft was saving';
+  state.dirty = true;
+  finishDraft();
+  await switching;
+
+  assert.equal(state.projectId, 'first');
+  assert.equal(els.project.value, 'first');
+  assert.equal(els.editor.value, 'Typed while the first draft was saving');
+  assert.equal(requests.length, 0);
+});
+
+test('a project switch completes after the draft captures all editor changes', async () => {
+  const { sandbox, state, finishDraft, requests } = loadProjectSaveRace();
+  const switching = sandbox.loadProject('second');
+  state.dirty = false;
+  finishDraft();
+  await switching;
+
+  assert.equal(state.projectId, 'second');
+  assert.equal(requests.length, 0);
+});
+
+test('a stale formal save does not send another editor or clear its save flags', async () => {
+  const { sandbox, state, els, finishDraft, requests } = loadProjectSaveRace();
+  const saving = sandbox.saveVersion();
+  state.chapterToken += 1;
+  state.versionSavePending = true;
+  state.savingVersion = true;
+  els.editor.value = 'Replacement editor';
+  finishDraft();
+  await saving;
+
+  assert.equal(requests.length, 0);
+  assert.equal(state.versionSavePending, true);
+  assert.equal(state.savingVersion, true);
+});
+
 test('SSE parser honours retry: and 503 reconnects when retryOnError is enabled (D-10)', async () => {
   const Core = loadSharedCore();
   const parser = new Core.SseParser();

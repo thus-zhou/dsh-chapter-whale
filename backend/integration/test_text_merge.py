@@ -6,6 +6,29 @@ import unittest
 from integration import text_merge as tm
 
 
+class OverlappingQuoteTests(unittest.TestCase):
+    def test_legacy_ledger_does_not_replay_with_overlapping_quotes(self):
+        base = "笑笑笑"
+        ledger = [{"base_snapshot_id": "previous", "char_start": 2, "char_end": 4,
+                   "before_quote": "笑笑", "applied_text": "停住", "hunk_id": "first"}]
+        result = tm.build_intermediate_base(base, [], ledger=ledger, base_snapshot_id="current")
+        self.assertEqual(result, base)
+
+    def test_undo_deletion_requires_one_prefix_even_when_matches_overlap(self):
+        text = "笑笑笑"
+        result = tm.reverse_patch(text, {"char_start": 0, "char_end": 2,
+                                        "prefix_ctx": "笑笑", "before_quote": "她"})
+        self.assertEqual(result["text"], text)
+        self.assertEqual(result["reason"], "deletion_anchor_ambiguous")
+
+    def test_undo_replacement_requires_one_context_even_when_matches_overlap(self):
+        text = "笑笑笑笑"
+        result = tm.reverse_patch(text, {"char_start": 0, "char_end": 1, "applied_text": "笑笑",
+                                        "prefix_ctx": "笑", "before_quote": "她"})
+        self.assertEqual(result["text"], text)
+        self.assertEqual(result["reason"], "applied_text_ambiguous_context")
+
+
 class AnchorTest(unittest.TestCase):
     def test_unicode_codepoint_lf(self):
         text = "甲😀乙\r\n丙"

@@ -12,6 +12,10 @@ PUNCTUATION = "，。！？…、；：“”‘’（）《》—「」『』,.
 MAX_STAT_CHARS = 400_000
 
 
+def _normalize_text(text):
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _sentences(text):
     buffer, result = [], []
     for char in text:
@@ -57,7 +61,7 @@ def _distribution(values):
 
 def statistics(text):
     """同一文本永远得到同一结果；只统计前 40 万字，并在返回里写明范围。"""
-    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = _normalize_text(text)
     scope = text[:MAX_STAT_CHARS]
     paragraphs = [line.strip() for line in scope.split("\n") if line.strip()]
     sentences = _sentences(scope)
@@ -81,7 +85,7 @@ def statistics(text):
 
 def sample_plan(text, budget=42000):
     """代表片段：开头、中部、结尾，加一段对话最密集的片段。预算内能少取就不多取。"""
-    text = (text or "").replace("\r\n", "\n")
+    text = _normalize_text(text)
     length = len(text)
     if length == 0:
         return []
@@ -117,6 +121,7 @@ def _densest_dialogue(text, window):
 
 
 def excerpt(text, plan):
+    text = _normalize_text(text)
     return [text[item["start"]:item["start"] + item["length"]] for item in plan]
 
 

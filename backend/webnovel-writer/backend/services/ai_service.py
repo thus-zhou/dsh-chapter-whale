@@ -457,7 +457,6 @@ class AIService:
                 last_error = RuntimeError(f"AI tools request failed ({type(e).__name__})")
                 print(f"AI Tools Request Failed (attempt {attempt + 1}/{max_retries}): {type(e).__name__}")
                 if attempt < max_retries - 1:
-                    import asyncio
                     await asyncio.sleep(2)
                     continue
                 raise last_error

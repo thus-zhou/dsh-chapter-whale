@@ -3,7 +3,9 @@ import json
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 from integration import concurrent_engine as ce
 from integration import workbench_db as wb
@@ -49,6 +51,8 @@ class SchedulingTest(unittest.TestCase):
             ce.resume(book, "task:" + parent["task_id"])
             claimed = ce.claim(book, "w", max_slots=4)
             self.assertEqual(claimed["task_id"], parent["task_id"])
+            ce.begin_commit(book, parent["task_id"], "w")
+            ce.end_commit(book, parent["task_id"], "w")
             ce.pause(book, "global", "全站维护")
             ce.complete(book, parent["task_id"], owner="w")
             self.assertIsNone(ce.claim(book, "w", max_slots=4))
@@ -79,6 +83,71 @@ class SchedulingTest(unittest.TestCase):
             three = ce.submit(book, {}, priority="P1")
             ce.hold_for_amendment(book, "amd_2", [three["task_id"]], fallback="continue")
             self.assertEqual(ce.get(book, three["task_id"])["state"], "pending")
+
+    def test_task_resume_clears_pause_during_a_continue_amendment(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book = project(folder)
+            task = ce.submit(book, {}, priority='P1')['task_id']
+            scope = 'task:' + task
+            ce.claim(book, 'old')
+            ce.hold_for_amendment(book, 'amendment', [task], fallback='continue')
+            ce.pause(book, scope)
+            with self.assertRaises(ce.SchedulerError) as paused:
+                ce.begin_commit(book, task, 'old')
+            self.assertEqual(paused.exception.code, 'task_paused')
+            ce.fail(book, task, owner='old', max_attempts=1)
+            ce.resume(book, scope)
+            self.assertFalse(ce.retry(book, task)['hold_requested'])
+            self.assertEqual(ce.claim(book, 'new')['task_id'], task)
+            ce.begin_commit(book, task, 'new')
+            ce.pause(book, scope)
+            self.assertEqual(ce.complete(book, task, owner='new')['state'], 'completed')
+
+    def test_retry_clears_pause_flag_left_by_an_older_resume(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book = project(folder)
+            task = ce.submit(book, {}, priority='P1')['task_id']
+            scope = 'task:' + task
+            ce.claim(book, 'old')
+            ce.hold_for_amendment(book, 'amendment', [task], fallback='continue')
+            ce.pause(book, scope)
+            ce.fail(book, task, owner='old', max_attempts=1)
+            with wb.write_tx(book) as db:
+                db.execute('DELETE FROM task_pauses WHERE scope=?', (scope,))
+            self.assertTrue(ce.get(book, task)['hold_requested'])
+            self.assertFalse(ce.retry(book, task)['hold_requested'])
+            self.assertEqual(ce.claim(book, 'new')['task_id'], task)
+
+    def test_lease_that_expires_waiting_for_the_write_lock_cannot_commit_or_renew(self):
+        operations = {
+            'prepare': lambda book, task: ce.begin_commit(book, task, 'w', prepare_only=True),
+            'begin': lambda book, task: ce.begin_commit(book, task, 'w'),
+            'renew': lambda book, task: ce.renew(book, task, 'w'),
+            'end': lambda book, task: ce.end_commit(book, task, 'w'),
+        }
+        for name, operation in operations.items():
+            with self.subTest(operation=name), tempfile.TemporaryDirectory() as folder:
+                book = project(folder)
+                task = ce.submit(book, {}, priority='P1')['task_id']
+                lease = ce.claim(book, 'w')
+                if name == 'end':
+                    lease = ce.begin_commit(book, task, 'w')
+                deadline = lease['lease_expires']
+                now = deadline - 1
+                write = wb.write_tx
+
+                @contextmanager
+                def delayed(project_path):
+                    nonlocal now
+                    with write(project_path) as database:
+                        now = deadline + 1
+                        yield database
+
+                with patch.object(wb, 'write_tx', side_effect=delayed), \
+                     patch.object(ce, '_now', side_effect=lambda: now):
+                    with self.assertRaises(ce.SchedulerError):
+                        operation(book, task)
+                self.assertEqual(ce.get(book, task)['lease_expires'], deadline)
 
     def test_begin_commit_extends_lease_and_allows_renew(self):
         """审计 C-07：进入提交流程后租约延长到 commit grace，owner 可续期。"""

@@ -10,11 +10,12 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import logging
 import os
 import sys
 import time as time_module
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
@@ -32,6 +33,7 @@ SCHEDULER_PATH = bridge._path_from_env(
     "NOVEL_HELPER_SCHEDULER", COMBINED_ROOT / "integration_data" / "scheduler.json"
 )
 RUNS_ROOT = COMBINED_ROOT / "integration_data" / "runs"
+_LOGGER = logging.getLogger(__name__)
 
 
 def _today() -> str:
@@ -284,11 +286,34 @@ def completed_slots(job,day):
 def material_change(first,second):
     # A word goal authorizes future supplemental cycles, never changes the
     # frozen IDs, account, content qualification or quota of an active cycle.
+    def comparison_job(job):
+        mode = publication_mode(job)
+        comparable = {**job, "publication_mode": mode,
+                      "platform": str(job.get("platform") or "").strip().lower() or "fanqie",
+                      "timezone": str(job.get("timezone") or "").strip() or "Asia/Shanghai",
+                      "approval_mode": job.get("approval_mode", "unattended")}
+        if isinstance(job.get("project"), str) and job["project"].strip():
+            comparable["project"] = str(Path(job["project"].strip()).expanduser().resolve())
+        for key in ("book", "account"):
+            if isinstance(job.get(key), str):
+                comparable[key] = job[key].strip()
+        if mode == "draft_only":
+            comparable["account"] = str(job.get("account") or "").strip()
+        if mode == "platform_scheduled":
+            from . import schedule_buffer
+            comparable["schedule_buffer"] = schedule_buffer.normalize_settings(job.get("schedule_buffer"))
+        return comparable
+
+    first, second = comparison_job(first), comparison_job(second)
     for key in _JOB_FIELDS-{"name","enabled","daily_word_goals","recovery_policy"}:
         a=job_times(first) if key=="daily_times" else job_times(first)[0] if key=="daily_time" else first.get(key)
         b=job_times(second) if key=="daily_times" else job_times(second)[0] if key=="daily_time" else second.get(key)
         if a!=b:return True
     return False
+
+
+def _project_path(value: str) -> Path:
+    return Path(value.strip()).expanduser().resolve()
 
 
 def _validate_job(job: Dict[str, Any]) -> None:
@@ -327,7 +352,7 @@ def _validate_job(job: Dict[str, Any]) -> None:
     if mode == "platform_scheduled":
         from integration import schedule_buffer
         job["schedule_buffer"] = schedule_buffer.validate_settings(job.get("schedule_buffer") or {})
-    root = Path(job["project"]).expanduser().resolve()
+    root = _project_path(job["project"])
     if not root.is_dir() or not (root / "正文").is_dir():
         raise FileNotFoundError(f"项目或正文目录不存在：{root}")
     job["project"] = str(root)
@@ -413,18 +438,33 @@ def _check_duplicate_publication_mode(data: Dict[str, Any], job_id: str, job: Di
             raise DuplicatePublicationMode(f"该作品已有相同发布方式（{mode}）的任务：{other_id}")
 
 
-def update_job(job_id: str, changes: Dict[str, Any]) -> Dict[str, Any]:
+class ScheduleTargetChanged(ValueError):
+    """The scheduling form was read for a different platform target."""
+
+
+def update_job(job_id: str, changes: Dict[str, Any], *,
+               expected_schedule_target: tuple[str, str, str] | None = None) -> Dict[str, Any]:
     if not isinstance(changes, dict) or set(changes) - _JOB_FIELDS:
         raise ValueError("changes 含未知或运行状态字段")
     with config_transaction() as data:
         old = data["jobs"].get(job_id)
         if not isinstance(old, dict):
             raise KeyError(f"找不到日更任务：{job_id}")
+        if expected_schedule_target is not None:
+            from .schedule_buffer import schedule_target
+            if schedule_target(old) != expected_schedule_target:
+                raise ScheduleTargetChanged("排期目标已变更，请刷新后重试")
         job = {**old, **changes}
         _validate_job(job)
         job['approval_mode']=changes.get('approval_mode', old.get('approval_mode', 'unattended'))
+        changed = material_change(job, old)
+        if changed and old.get("last_status") == "running":
+            # The run can have claimed the job before its first cycle is saved.
+            # A stale status after a crash must still allow edits once its lock is gone.
+            with writer_runner.file_lock(_execution_lock_path()):
+                pass
         if old.get("cycle", {}).get("status") != "success" and old.get("cycle"):
-            if material_change(job,old):
+            if changed:
                 cycle = old["cycle"]
                 without_phase_change = {**job, "quota_phases": old.get("quota_phases")}
                 future_phase_only = (
@@ -437,7 +477,7 @@ def update_job(job_id: str, changes: Dict[str, Any]) -> Dict[str, Any]:
                     raise ValueError("未完成批次只能修改 name、enabled或不影响原批次的未来阶段；请先恢复该批次")
         _check_binding(data, job_id, job)
         _check_duplicate_publication_mode(data, job_id, job)
-        if material_change(job,old):
+        if changed:
             job.pop("approved_for", None)
         data["jobs"][job_id] = job
     return _job_summary(job_id, job)
@@ -513,30 +553,44 @@ def due_jobs(now: Optional[datetime] = None) -> List[Dict[str, Any]]:
         return []
     result = []
     for job_id, job in data["jobs"].items():
-        if not isinstance(job, dict):
+        if not isinstance(job, dict) or job.get("enabled", True) is not True:
             continue
-        current = now.astimezone(ZoneInfo(job.get("timezone", "Asia/Shanghai"))) if now else _now_for_job(job)
-        due = next_due(job, current)
-        if not due or datetime.fromisoformat(due) > current:
+        try:
+            summary = _due_job(job_id, job, now)
+        except Exception as exc:
+            _LOGGER.warning("无法读取到期任务 %s（%s）", job_id, type(exc).__name__)
             continue
-        today = current.date().isoformat()
-        if _check_approval(job, today):
-            continue
-        # A failed publication may have reached the server. Retry is an explicit
-        # run-once action, not a daemon loop which blindly repeats side effects.
-        slot=today+"@"+datetime.fromisoformat(due).strftime("%H:%M")
-        recovering = retryable(job, slot) or _draft_retry_at(job) is not None
-        cycle_status = (job.get("cycle") or {}).get("status")
-        if cycle_status not in {"success", "continuing", None} and job.get("last_status") != "awaiting_approval" and not recovering:
-            continue
-        late_goal=False
-        if job.get('delivery_mode')=='serial' and (job.get('cycle') or {}).get('status') in {None,'success'} and job.get('daily_word_goals',{}).get(today):
-            from integration.daily_word_goal import progress
-            goal=progress(job,today);late_goal=goal['confirmed_words']<goal['target'] and not goal['unknown_word_counts']
-        if not late_goal and not recovering and cycle_status != "continuing" and (job.get("last_attempt_slot")==slot or not job.get("last_attempt_slot") and job.get("last_attempt_date")==today) and job.get("last_status")!="awaiting_approval":
-            continue
-        result.append(_job_summary(job_id, job) | {"next_due": due, "recovering": bool(recovering)})
+        if summary is not None:
+            result.append(summary)
     return result
+
+
+def _due_job(job_id: str, job: Dict[str, Any], now: Optional[datetime]) -> Optional[Dict[str, Any]]:
+    current = now.astimezone(ZoneInfo(job.get("timezone", "Asia/Shanghai"))) if now else _now_for_job(job)
+    due = next_due(job, current)
+    if not due:
+        return None
+    due_at = datetime.fromisoformat(due)
+    today = current.date().isoformat()
+    if due_at > current or _check_approval(job, today):
+        return None
+    slot = today + "@" + due_at.strftime("%H:%M")
+    recovering = retryable(job, slot) or _draft_retry_at(job) is not None
+    cycle_status = (job.get("cycle") or {}).get("status")
+    awaiting_approval = job.get("last_status") == "awaiting_approval"
+    if cycle_status not in {"success", "continuing", None} and not awaiting_approval and not recovering:
+        return None
+    late_goal = False
+    if (job.get("delivery_mode") == "serial" and cycle_status in {None, "success"}
+            and job.get("daily_word_goals", {}).get(today)):
+        from integration.daily_word_goal import progress
+        goal = progress(job, today)
+        late_goal = goal["confirmed_words"] < goal["target"] and not goal["unknown_word_counts"]
+    attempt_slot = job.get("last_attempt_slot")
+    already_attempted = attempt_slot == slot or (not attempt_slot and job.get("last_attempt_date") == today)
+    if already_attempted and not (late_goal or recovering or cycle_status == "continuing" or awaiting_approval):
+        return None
+    return _job_summary(job_id, job) | {"next_due": due, "recovering": recovering}
 
 
 def normalize_job_id(value: str) -> str:
@@ -767,12 +821,23 @@ def _check_approval(job: Dict[str, Any], run_date: str) -> Optional[str]:
     return None
 
 
-def _update_run(job_id: str, changes: Dict[str, Any]) -> None:
-    with config_transaction() as data:
-        job = data["jobs"].get(job_id)
-        if not isinstance(job, dict):
-            raise KeyError(f"任务已删除：{job_id}")
-        job.update(copy.deepcopy(changes))
+class _JobConfigurationChanged(Exception):
+    pass
+
+
+def _update_run(job_id: str, changes: Dict[str, Any], *,
+                expected_job: Optional[Dict[str, Any]] = None) -> bool:
+    try:
+        with config_transaction() as data:
+            job = data["jobs"].get(job_id)
+            if expected_job is not None and job != expected_job:
+                raise _JobConfigurationChanged
+            if not isinstance(job, dict):
+                raise KeyError(f"任务已删除：{job_id}")
+            job.update(copy.deepcopy(changes))
+    except _JobConfigurationChanged:
+        return False
+    return True
 
 
 def _unique_txt(folder: Path) -> Dict[int, Path]:
@@ -822,38 +887,58 @@ def _verify_queue(book: str, receipts: Dict[int, Dict[str, Any]]) -> Dict[int, P
     return queue
 
 
-def run_once(job_id: str, force: bool = False) -> Dict[str, Any]:
-    # One pipeline lock protects shared book queues and bridge's global manifest
-    # across jobs/config files. The writer has its own per-project process lock.
+def _execution_lock_path() -> Path:
+    return SCHEDULER_PATH.resolve().parent / "runtime" / "scheduler-execution.lock"
+
+
+def run_once(job_id: str, force: bool = False, *, draft_only: bool = False) -> Dict[str, Any]:
+    # Per-config execution lock plus a project lock spanning chapter selection
+    # and execution, including jobs from separate schedule files.
     try:
         from .model_roles import execution_snapshot
-        with execution_snapshot(), writer_runner.file_lock(bridge.RUNTIME_ROOT / "scheduler-execution.lock"):
-            candidate = load_scheduler()["jobs"].get(job_id)
+        execution_lock = _execution_lock_path()
+        with execution_snapshot(), writer_runner.file_lock(execution_lock), ExitStack() as locks:
+            scheduler_data = load_scheduler()
+            candidate = scheduler_data["jobs"].get(job_id)
             if (
                 isinstance(candidate, dict)
-                and is_publish_job(candidate)
-                and candidate.get("project")
-                and candidate.get("book")
                 and (candidate.get("enabled", True) or force)
+                and (not draft_only or is_draft_only(candidate))
             ):
-                # This is the bridge book lock, not the writer project lock.
-                # Bridge nested calls share its reentrant implementation.
-                with bridge.book_runtime(Path(candidate["project"]), candidate["book"]):
-                    return _run_once_locked(job_id, force)
-            return _run_once_locked(job_id, force)
+                workspace_lock = bridge.RUNTIME_ROOT.resolve() / "scheduler-execution.lock"
+                if workspace_lock != execution_lock:
+                    locks.enter_context(writer_runner.file_lock(workspace_lock))
+                configured_path = candidate.get("project")
+                if isinstance(configured_path, str) and configured_path.strip():
+                    project = _project_path(configured_path)
+                    if project.is_dir():
+                        locks.enter_context(writer_runner.file_lock(project / ".webnovel" / "scheduler-run.lock"))
+                        if is_publish_job(candidate) and candidate.get("book"):
+                            locks.enter_context(bridge.book_runtime(project, candidate["book"]))
+            latest = load_scheduler()
+            current = latest["jobs"].get(job_id)
+            if isinstance(current, dict) and not current.get("enabled", True) and not force:
+                return {"job_id": job_id, "status": "disabled"}
+            if current != candidate:
+                return {"job_id": job_id, "status": "busy", "reason": "configuration_changed"}
+            return _run_once_locked(job_id, force, draft_only=draft_only, scheduler_data=latest)
     except RuntimeError as exc:
         if str(exc).startswith("已有任务正在运行：") or str(exc) == "resource_busy":
             return {"job_id": job_id, "status": "busy"}
         raise
 
 
-def _run_once_locked(job_id: str, force: bool) -> Dict[str, Any]:
-    data = load_scheduler()
+def _run_once_locked(job_id: str, force: bool, *, draft_only: bool = False,
+                     scheduler_data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    data = load_scheduler() if scheduler_data is None else scheduler_data
     job = data["jobs"].get(job_id)
     if not isinstance(job, dict):
         raise KeyError(f"找不到日更任务：{job_id}")
     if not job.get("enabled", True) and not force:
         return {"job_id": job_id, "status": "disabled"}
+    if draft_only and not is_draft_only(job):
+        return {"job_id": job_id, "status": "blocked", "reason": "resident_service_draft_only"}
+    expected_job = copy.deepcopy(job)
     today = _job_today(job)
     cycle = copy.deepcopy(job.get("cycle") or {})
     if not isinstance(cycle, dict):
@@ -880,8 +965,10 @@ def _run_once_locked(job_id: str, force: bool) -> Dict[str, Any]:
         # phase ends. Consume that inactive slot without writing or publishing.
         completed = completed_slots(job, today)
         completed.add(slot)
-        _update_run(job_id, {"completed_slots": sorted(completed)[-56:],
-                            "last_attempt_slot": slot, "last_attempt_date": today})
+        if not _update_run(job_id, {"completed_slots": sorted(completed)[-56:],
+                                   "last_attempt_slot": slot, "last_attempt_date": today},
+                           expected_job=expected_job):
+            return {"job_id": job_id, "status": "busy", "reason": "configuration_changed"}
         return {"job_id": job_id, "status": "already_ran", "reason": "inactive_slot", "slot": slot}
     project = Path(job["project"])
     book, account = job["book"], job["account"]
@@ -891,7 +978,7 @@ def _run_once_locked(job_id: str, force: bool) -> Dict[str, Any]:
             raise RuntimeError("manifest 书籍已绑定其他项目")
     record = {"job_id": job_id, "started_at": bridge.now_iso(), "project": str(project),
               "book": book, "account": account, "run_date": run_date, "slot":slot, "status": "running",
-              "generated": [], "verification": "platform_receipt_and_body_hash"}
+              "generated": [], "verification": "platform_receipt_and_body_hash", "attempt_id": uuid.uuid4().hex}
     from integration.model_roles import routing_snapshot
     record['routing_snapshot']=routing_snapshot()
     dispatch_time = _now_for_job(job)
@@ -901,8 +988,10 @@ def _run_once_locked(job_id: str, force: bool) -> Dict[str, Any]:
         dispatch_slot = today + "@" + datetime.fromisoformat(dispatch_due).strftime("%H:%M")
     elif str(job.get("last_attempt_slot", "")).startswith(today + "@"):
         dispatch_slot = job["last_attempt_slot"]
-    _update_run(job_id, {"last_attempt_date": today, "last_attempt_at": bridge.now_iso(),
-                        "last_status": "running", "last_attempt_slot": dispatch_slot, "last_message": ""})
+    if not _update_run(job_id, {"last_attempt_date": today, "last_attempt_at": bridge.now_iso(),
+                              "last_status": "running", "last_attempt_slot": dispatch_slot,
+                              "last_message": "", "last_attempt_id": record["attempt_id"]}, expected_job=expected_job):
+        return {"job_id": job_id, "status": "busy", "reason": "configuration_changed"}
     try:
         if cycle.get('local_only') is True:
             # Explicit author-approved offline completion keeps the original
@@ -1138,7 +1227,7 @@ def set_job_enabled(job_id: str, enabled: bool) -> Dict[str, Any]:
 
 
 def remove_job(job_id: str) -> None:
-    with writer_runner.file_lock(bridge.RUNTIME_ROOT / "scheduler-execution.lock"):
+    with writer_runner.file_lock(_execution_lock_path()):
         with config_transaction() as data:
             if job_id not in data["jobs"]:
                 raise KeyError(f"找不到日更任务：{job_id}")

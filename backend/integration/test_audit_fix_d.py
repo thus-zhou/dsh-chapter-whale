@@ -409,6 +409,14 @@ class DshIdentityTests(unittest.TestCase):
             self.assertEqual(result['models'], ['m'])
             self.assertEqual([r['path'] for r in server.requests], ['/health'])
 
+    def test_localhost_returns_the_same_address_that_was_verified(self):
+        with RecordingServer(health_ok) as server, \
+                mock.patch.object(free_channels, "owned_ports", return_value=[server.port]) as owners:
+            resolved = providers.verify_dsh_gateway(f"http://localhost:{server.port}/v1")
+        owners.assert_called_once_with("127.0.0.1")
+        self.assertEqual(resolved, f"http://127.0.0.1:{server.port}/v1")
+        self.assertEqual([request["path"] for request in server.requests], ["/health"])
+
     def test_owned_port_with_wrong_health_service_is_rejected(self):
         with RecordingServer(health_wrong_service) as server:
             with mock.patch.object(free_channels, 'owned_ports', return_value=[server.port]):

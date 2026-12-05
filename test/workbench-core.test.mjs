@@ -409,6 +409,56 @@ test('connectEventStream sends Last-Event-ID, streams frames and stops on non-20
   assert.equal(rejected.closed, true);
 });
 
+test('connectEventStream discards a pending read after closure', async () => {
+  let finishRead;
+  const received = [];
+  const connection = WorkbenchCore.connectEventStream({
+    url: '/stream',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      body: { getReader: () => ({
+        read: () => new Promise((resolve) => { finishRead = resolve; }),
+        cancel: async () => {},
+      }) },
+    }),
+    onEvent: (event) => received.push(event),
+  });
+  await waitFor(() => Boolean(finishRead));
+  connection.close();
+  finishRead({ done: false, value: encoder.encode('id: 1\ndata: 旧作品事件\n\n') });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(received, []);
+  assert.equal(connection.lastEventId, null);
+});
+
+test('connectEventStream handles a rejected cancel and stops callbacks in the same chunk', async () => {
+  let cancellationCount = 0;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('id: 1\ndata: first\n\nid: 2\ndata: later\n\n'));
+    },
+    async cancel() {
+      cancellationCount += 1;
+      throw new Error('transport already closed');
+    },
+  });
+  const received = [];
+  const connection = WorkbenchCore.connectEventStream({
+    url: '/stream',
+    fetchImpl: async () => ({ ok: true, status: 200, body }),
+    onEvent: (event) => {
+      received.push(event.data);
+      connection.close();
+    },
+  });
+  await waitFor(() => connection.closed);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(received, ['first']);
+  assert.equal(connection.lastEventId, '1');
+  assert.equal(cancellationCount, 1);
+});
+
 test('generated workbench copies stay byte-identical', () => {
   const staticCopy = readFileSync(new URL('backend/manager/static/workbench-core.js', root));
   assert.deepEqual(staticCopy, readFileSync(new URL('scripts/shared/workbench-core.js', root)));

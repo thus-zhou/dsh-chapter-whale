@@ -43,6 +43,14 @@ class ScenesCase(unittest.TestCase):
         self.assertEqual(planned["source"], "plan")
         self.assertTrue(planned["cards"][0]["calm"])
 
+    def test_scene_preview_counts_actual_cards(self):
+        path = self.root / ".webnovel" / "story_plan.json"
+        plan = json.loads(path.read_text(encoding="utf-8"))
+        plan["chapters"][0]["scenes"] = [{"purpose": "码头会合", "target_chars": 2000}]
+        path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+        preview = scenes.public(self.root, 1, count=3, word_count=2000)
+        self.assertEqual(preview["estimate"]["requests"], 1)
+
     def test_validation_rejects_bad_cards(self):
         with self.assertRaises(ValueError):
             scenes.validate([], 2000)
@@ -84,6 +92,12 @@ class ScenesCase(unittest.TestCase):
         self.assertEqual([s["reused"] for s in again["scenes"]], [True, True])
         self.assertEqual(calls2, [])
         self.assertEqual(again["content"], result["content"])
+
+    def test_non_string_scene_result_is_not_saved(self):
+        with self.assertRaisesRegex(ValueError, "未返回正文文本"):
+            self._draft([{"text": ["假正文" * 30]}])
+        folder = self.root / ".webnovel" / "scenes"
+        self.assertFalse(list(folder.glob("0001-*-s1.json")))
 
     def test_failure_keeps_completed_scene(self):
         class Boom(RuntimeError):

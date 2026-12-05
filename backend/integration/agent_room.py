@@ -52,16 +52,20 @@ def _db_path(db_path=None) -> Path:
 
 
 @contextmanager
-def connect(db_path=None):
+def connect(db_path=None, *, readonly: bool = False):
     path = _db_path(db_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(str(path), timeout=15.0, isolation_level=None)
+    if readonly:
+        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15.0, isolation_level=None)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(str(path), timeout=15.0, isolation_level=None)
     db.row_factory = sqlite3.Row
     try:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA busy_timeout=15000")
-        db.execute("PRAGMA synchronous=NORMAL")
-        db.execute("PRAGMA foreign_keys=ON")
+        if not readonly:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA busy_timeout=15000")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("PRAGMA foreign_keys=ON")
         yield db
     finally:
         db.close()
@@ -535,8 +539,9 @@ def append_event(db_path=None, *, session_id: str, topic_id: str = "default",
 
 def events_after(db_path=None, *, after_seq: int = 0, project_id: Optional[str] = None,
                  session_id: Optional[str] = None, topic_id: Optional[str] = None,
-                 limit: int = 200) -> List[Dict[str, Any]]:
-    initialize(db_path)
+                 limit: int = 200, readonly: bool = False) -> List[Dict[str, Any]]:
+    if not readonly:
+        initialize(db_path)
     clauses = ["seq > ?"]
     params: List[Any] = [int(after_seq)]
     if project_id:
@@ -550,7 +555,7 @@ def events_after(db_path=None, *, after_seq: int = 0, project_id: Optional[str] 
         clauses.append("topic_id=?"); params.append(topic_id)
     query = "SELECT * FROM agent_events WHERE " + " AND ".join(clauses) + " ORDER BY seq LIMIT ?"
     params.append(max(1, min(int(limit), 1000)))
-    with connect(db_path) as db:
+    with connect(db_path, readonly=readonly) as db:
         rows = [dict(row) for row in db.execute(query, tuple(params))]
     for item in rows:
         item["mentions"] = _json(item.pop("mentions_json"), [])
@@ -571,25 +576,27 @@ def max_seq(db_path=None, *, project_id: Optional[str] = None, session_id: Optio
 
 
 def oldest_seq(db_path=None, *, project_id: Optional[str] = None,
-               session_id: Optional[str] = None) -> int:
+               session_id: Optional[str] = None, readonly: bool = False) -> int:
     """Oldest replayable seq for one scope (0 when the scope is empty).
 
     A ``resync_required`` frame carries this so a client can page from the
     beginning instead of guessing a cursor (B3-07).
     """
-    initialize(db_path)
+    if not readonly:
+        initialize(db_path)
     clause, params = "", ()
     if project_id:
         clause, params = " WHERE project_id=?", (project_id,)
     elif session_id:
         clause, params = " WHERE session_id=? AND project_id IS NULL", (session_id,)
-    with connect(db_path) as db:
+    with connect(db_path, readonly=readonly) as db:
         row = db.execute("SELECT COALESCE(MIN(seq),0) FROM agent_events" + clause, params).fetchone()
     return int(row[0])
 
 
 def recent_events(db_path=None, *, project_id: Optional[str] = None,
-                  session_id: Optional[str] = None, limit: int = 200) -> List[Dict[str, Any]]:
+                  session_id: Optional[str] = None, limit: int = 200,
+                  readonly: bool = False) -> List[Dict[str, Any]]:
     """Newest N events for one project/session, returned oldest-first.
 
     ``seq`` is a global AUTOINCREMENT shared by every book.  A fresh SSE
@@ -597,7 +604,8 @@ def recent_events(db_path=None, *, project_id: Optional[str] = None,
     ``global_latest - N``, otherwise a sparse book silently skips its oldest
     history (B3-07).
     """
-    initialize(db_path)
+    if not readonly:
+        initialize(db_path)
     if not project_id and not session_id:
         raise RoomError("project_or_session_required")
     clauses, params = [], []
@@ -608,7 +616,7 @@ def recent_events(db_path=None, *, project_id: Optional[str] = None,
         clauses.append("project_id IS NULL")
     query = "SELECT * FROM agent_events WHERE " + " AND ".join(clauses) + " ORDER BY seq DESC LIMIT ?"
     params.append(max(1, min(int(limit), 1000)))
-    with connect(db_path) as db:
+    with connect(db_path, readonly=readonly) as db:
         rows = [dict(row) for row in db.execute(query, tuple(params))]
     rows.reverse()
     for item in rows:

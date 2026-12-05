@@ -17,6 +17,9 @@ import sys
 from ctypes import wintypes
 
 MAX_INPUT = 8 * 1024 * 1024
+# Node's codec wrapper accepts this much stdout. Allow room for both DPAPI
+# metadata and base64 expansion without increasing the plaintext limit.
+MAX_PROTECTED = 16 * 1024 * 1024
 PROBE_SIZE = 32
 
 
@@ -71,13 +74,19 @@ def main(argv=None):
             return 0
         if mode not in ('encrypt', 'decrypt'):
             raise ValueError('未知的编解码模式')
-        raw = sys.stdin.buffer.read(MAX_INPUT + 1)
-        if len(raw) > MAX_INPUT:
+        limit = MAX_INPUT if mode == 'encrypt' else MAX_PROTECTED
+        raw = sys.stdin.buffer.read(limit + 1)
+        if len(raw) > limit:
             raise ValueError('凭据内容超过大小上限')
         if mode == 'encrypt':
-            sys.stdout.buffer.write(base64.b64encode(transform(raw, True)))
+            output = base64.b64encode(transform(raw, True))
+            if len(output) > MAX_PROTECTED:
+                raise ValueError('凭据密文超过大小上限')
         else:
-            sys.stdout.buffer.write(transform(base64.b64decode(raw.strip(), validate=True), False))
+            output = transform(base64.b64decode(raw.strip(), validate=True), False)
+            if len(output) > MAX_INPUT:
+                raise ValueError('凭据明文超过大小上限')
+        sys.stdout.buffer.write(output)
         sys.stdout.buffer.flush()
         return 0
     except BaseException as error:

@@ -161,11 +161,25 @@ class CrossActionAndMergeParamsTest(unittest.TestCase):
             project = make_project(folder)
             for number in (1, 2, 3, 4):
                 seed(project, number, f"第{number}章正文\n")
-            first = ce.merge_tail(project, op_id="merge-params")
+            binding = ce._tail_binding(project)
+            first = ce.merge_tail(project, op_id="merge-params", expected=binding)
             self.assertEqual(first["status"], "merged")
             self.assertEqual(sorted(cv.chapter_map(project)), [1, 2, 3])
+            replay = ce.merge_tail(project, op_id="merge-params", expected=binding)
+            self.assertTrue(replay["reused"])
             with self.assertRaises(ce.ChapterError) as caught:
-                ce.merge_tail(project, op_id="merge-params")
+                ce.merge_tail(project, op_id="merge-params", expected=ce._tail_binding(project))
+            self.assertEqual(caught.exception.code, "op_id_params_mismatch")
+            self.assertEqual(sorted(cv.chapter_map(project)), [1, 2, 3])
+
+    def test_unbound_legacy_merge_id_cannot_be_reused_on_another_pair(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            for number in (1, 2, 3, 4):
+                seed(project, number, f"第{number}章正文\n")
+            ce.merge_tail(project, op_id="legacy-merge")
+            with self.assertRaises(ce.ChapterError) as caught:
+                ce.merge_tail(project, op_id="legacy-merge")
             self.assertEqual(caught.exception.code, "op_id_params_mismatch")
             self.assertEqual(sorted(cv.chapter_map(project)), [1, 2, 3])
 
@@ -465,7 +479,12 @@ class EvidenceSymlinkTest(unittest.TestCase):
             seed(project, 1, "她推开门。\n")
             outside = Path(folder) / "outside"
             outside.mkdir()
-            (project / ".webnovel" / "snapshots").symlink_to(outside, target_is_directory=True)
+            try:
+                (project / ".webnovel" / "snapshots").symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError) as error:
+                if isinstance(error, OSError) and getattr(error, 'winerror', None) != 1314:
+                    raise
+                self.skipTest("当前环境不能创建符号链接")
             with self.assertRaises(ann.AnnotationError) as caught:
                 add_annotation(project, 1, "她推开门。\n", "她推开门。")
             self.assertEqual(caught.exception.code, "unsafe_evidence_store")
@@ -475,8 +494,13 @@ class EvidenceSymlinkTest(unittest.TestCase):
             project = make_project(folder)
             outside = Path(folder) / "outside"
             outside.mkdir()
-            (project / ".webnovel" / "revision_previews").symlink_to(outside,
-                                                                     target_is_directory=True)
+            try:
+                (project / ".webnovel" / "revision_previews").symlink_to(outside,
+                                                                         target_is_directory=True)
+            except (OSError, NotImplementedError) as error:
+                if isinstance(error, OSError) and getattr(error, 'winerror', None) != 1314:
+                    raise
+                self.skipTest("当前环境不能创建符号链接")
             with self.assertRaises(cv.VersionConflict) as caught:
                 revision_plan.save_preview(project, 1, "前", "后")
             self.assertEqual(str(caught.exception), "unsafe_evidence_store")

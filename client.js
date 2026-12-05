@@ -1047,12 +1047,20 @@ const WorkbenchCore = (() => {
       }
     }
 
-    function emit(event) {
-      if (event && event.id !== null && event.id !== undefined) lastEventId = event.id;
-      try {
-        onEvent(event);
-      } catch (ignored) {
-        /* consumer error handlers must not kill the stream loop */
+    function consume(events, parser) {
+      for (let i = 0; i < events.length && !closed; i += 1) {
+        const event = events[i];
+        if (event.id !== null) lastEventId = event.id;
+        try {
+          onEvent(event);
+        } catch (ignored) {
+          /* consumer callbacks must not kill the stream loop */
+        }
+      }
+      if (closed) return;
+      if (parser.lastEventId !== null) lastEventId = parser.lastEventId;
+      if (respectRetryField && parser.retry !== null) {
+        serverRetry = Math.min(Math.max(0, parser.retry), maximumDelay);
       }
     }
 
@@ -1111,22 +1119,10 @@ const WorkbenchCore = (() => {
         reader = response.body.getReader();
         while (!closed) {
           const step = await reader.read();
-          if (step.done) break;
-          const events = parser.feed(step.value);
-          for (let i = 0; i < events.length; i += 1) emit(events[i]);
-          if (parser.lastEventId !== null) lastEventId = parser.lastEventId;
-          if (respectRetryField && parser.retry !== null) {
-            serverRetry = Math.min(Math.max(0, parser.retry), maximumDelay);
-          }
+          if (closed || step.done) break;
+          consume(parser.feed(step.value), parser);
         }
-        if (!closed) {
-          const tail = parser.flush();
-          for (let i = 0; i < tail.length; i += 1) emit(tail[i]);
-          if (parser.lastEventId !== null) lastEventId = parser.lastEventId;
-          if (respectRetryField && parser.retry !== null) {
-            serverRetry = Math.min(Math.max(0, parser.retry), maximumDelay);
-          }
-        }
+        if (!closed) consume(parser.flush(), parser);
       } catch (error) {
         if (!closed) report(error);
       } finally {
@@ -1148,7 +1144,7 @@ const WorkbenchCore = (() => {
       if (controller) controller.abort();
       if (reader) {
         try {
-          reader.cancel();
+          Promise.resolve(reader.cancel()).catch(() => {});
         } catch (ignored) {
           /* a reader already closed by the transport is fine */
         }
@@ -7195,7 +7191,10 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             try {
               const result = await api(`/projects/${owner.id}/chapters/merge-tail`, {
                 method: 'POST',
-                body: { op_id: wbOpId('merge') },
+                body: { op_id: wbOpId('merge'), expected: {
+                  previous: pair.previous, last: pair.last,
+                  previous_sha256: details[0].sha256, last_sha256: details[1].sha256,
+                } },
               });
               if (!projectRef.current || String(projectRef.current.id) !== String(owner.id)) {
                 toast.push('作品已切换，合并已完成但未打开结果章节', 'ok');
@@ -11061,6 +11060,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const { job, navigate, refreshOverview } = props;
           const toast = useToast();
           const jobId = (job && job.id) || '';
+          const jobScope = JSON.stringify([jobId, job?.platform, job?.account, job?.book]);
           const [busy, setBusy] = React.useState('');
           const [errMsg, setErrMsg] = React.useState('');
           const [capForm, setCapForm] = React.useState({
@@ -11071,9 +11071,9 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             can_schedule: false,
             can_confirm_schedule: false,
             can_confirm_body: false,
-            lead_time_minutes: '30',
-            max_scheduled: '20',
-            max_chapters_per_day: '2',
+            lead_time_minutes: '',
+            max_scheduled: '',
+            max_chapters_per_day: '',
           });
           const [bufForm, setBufForm] = React.useState({
             enabled: false,
@@ -11092,14 +11092,12 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
 
           const schedPoll = usePoll(
             () => (jobId ? api(`/jobs/${encodeURIComponent(jobId)}/schedule`) : Promise.resolve(null)),
-            [jobId],
+            [jobScope],
             POLL_MS,
           );
-          const reviewPoll = usePoll(
-            () => (jobId ? api(`/jobs/${encodeURIComponent(jobId)}/schedule/review`) : Promise.resolve({ items: [] })),
-            [jobId],
-            POLL_MS,
-          );
+          const viewScope = JSON.stringify([jobScope, schedPoll.data?.target ?? null]);
+          const currentScope = React.useRef(viewScope);
+          currentScope.current = viewScope;
 
           const syncFromServer = (data) => {
             if (!data) return;
@@ -11121,9 +11119,9 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               can_schedule: Boolean(cap.can_schedule),
               can_confirm_schedule: Boolean(cap.can_confirm_schedule),
               can_confirm_body: Boolean(cap.can_confirm_body),
-              lead_time_minutes: String(cap.lead_time_minutes ?? 30),
-              max_scheduled: String(cap.max_scheduled ?? 20),
-              max_chapters_per_day: String(cap.max_chapters_per_day ?? 2),
+              lead_time_minutes: String(cap.lead_time_minutes ?? ''),
+              max_scheduled: String(cap.max_scheduled ?? ''),
+              max_chapters_per_day: String(cap.max_chapters_per_day ?? ''),
             });
           };
 
@@ -11132,12 +11130,18 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               setSyncedKey('');
               return;
             }
-            if (schedPoll.data && syncedKey !== jobId) {
+            if (schedPoll.data && syncedKey !== viewScope) {
               syncFromServer(schedPoll.data);
-              if (schedPoll.data.preview) setPreviewData(schedPoll.data.preview);
-              setSyncedKey(jobId);
+              setPreviewData(schedPoll.data.preview || null);
+              setReconcileText('');
+              setReconcileComplete(true);
+              setReconcileSource('author_import');
+              setResolveNotes({});
+              setErrMsg('');
+              setBusy('');
+              setSyncedKey(viewScope);
             }
-          }, [jobId, schedPoll.data, syncedKey]);
+          }, [jobId, viewScope, schedPoll.data, syncedKey]);
 
           if (!job) {
             return e(
@@ -11148,10 +11152,16 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             );
           }
 
-          const sd = schedPoll.data || {};
+          if (!schedPoll.data || syncedKey !== viewScope) {
+            return e(Card, { title: '排期缓冲' },
+              e(Empty, null, schedPoll.error || '正在读取当前任务的排期'),
+              schedPoll.error ? e(Button, { onClick: () => schedPoll.reload(true) }, '重试读取排期') : null,
+            );
+          }
+          const sd = schedPoll.data;
           const state = sd.state || {};
           const cov = state.coverage || {};
-          const reviewItems = (reviewPoll.data && reviewPoll.data.items) || sd.review || [];
+          const reviewItems = sd.review || [];
 
           const parsedBufferBody = () => ({
             enabled: Boolean(bufForm.enabled),
@@ -11166,24 +11176,35 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           });
 
           const callSched = async (actionKey, label, path, body) => {
+            if (currentScope.current !== viewScope) return null;
             setBusy(actionKey);
             setErrMsg('');
             try {
-              const res = await api(`/jobs/${encodeURIComponent(jobId)}${path}`, { method: 'POST', body: body || {} });
+              const requestBody = { ...body, ...(sd.target ? { expected_target: sd.target } : {}) };
+              const res = await api(`/jobs/${encodeURIComponent(jobId)}${path}`, { method: 'POST', body: requestBody });
+              if (currentScope.current !== viewScope) return null;
               toast.push(`${label} 完成`, 'ok');
               await schedPoll.reload(true);
-              await reviewPoll.reload(true);
+              if (currentScope.current !== viewScope) return null;
               if (refreshOverview) refreshOverview();
               return res;
             } catch (error) {
+              if (currentScope.current !== viewScope) return null;
               const code = error && error.code ? ` [${error.code}]` : '';
               const msg = `${label} 失败${code}：${error.message}`;
               setErrMsg(msg);
               toast.push(msg, 'err');
               return null;
             } finally {
-              setBusy('');
+              if (currentScope.current === viewScope) setBusy('');
             }
+          };
+
+          const observedLimit = (value) => {
+            const text = String(value ?? '').trim();
+            if (!text) return null;
+            const limit = Number(text);
+            return Number.isSafeInteger(limit) ? limit : text;
           };
 
           const saveCapability = () =>
@@ -11195,9 +11216,9 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               can_schedule: Boolean(capForm.can_schedule),
               can_confirm_schedule: Boolean(capForm.can_confirm_schedule),
               can_confirm_body: Boolean(capForm.can_confirm_body),
-              lead_time_minutes: Math.max(0, parseInt(capForm.lead_time_minutes, 10) || 0),
-              max_scheduled: Math.max(0, parseInt(capForm.max_scheduled, 10) || 0),
-              max_chapters_per_day: Math.max(1, parseInt(capForm.max_chapters_per_day, 10) || 1),
+              lead_time_minutes: observedLimit(capForm.lead_time_minutes),
+              max_scheduled: observedLimit(capForm.max_scheduled),
+              max_chapters_per_day: observedLimit(capForm.max_chapters_per_day),
             });
 
           const runPreview = async () => {
@@ -11214,23 +11235,22 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
 
           const parseReconcileRows = () => {
             const raw = String(reconcileText || '').trim();
-            if (!raw) return [];
-            if (raw.startsWith('[')) {
-              const arr = JSON.parse(raw);
-              return Array.isArray(arr) ? arr : [];
-            }
-            return raw
+            if (!raw) throw new Error('请输入对账记录。若平台清单为空，请填写 []');
+            if (raw.startsWith('[')) return JSON.parse(raw);
+            const rows = raw
               .split(/\r?\n/)
               .map((line) => line.trim())
               .filter((line) => line && !line.startsWith('#'))
               .map((line) => {
-                const [ch, st, planned] = line.split(/[,\t]+/).map((s) => s.trim());
+                const [ch, st, planned] = line.split(/[,\t]/).map((s) => s.trim());
                 return {
                   chapter_id: /^\d+$/.test(ch || '') ? Number(ch) : ch,
                   state: st || 'scheduled',
                   planned_at: planned || '',
                 };
               });
+            if (!rows.length) throw new Error('未找到对账记录。若平台清单为空，请填写 []');
+            return rows;
           };
 
           const submitReconcile = async () => {
@@ -11318,9 +11338,9 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                     { className: 'nh-formgrid' },
                     e(Field, { label: '观测时间 (ISO)' }, e(TextInput, { value: capForm.observed_at, onChange: (v) => setCapForm({ ...capForm, observed_at: v }) })),
                     e(Field, { label: '观测来源' }, e(TextInput, { value: capForm.source, onChange: (v) => setCapForm({ ...capForm, source: v }) })),
-                    e(Field, { label: '提前分钟限制' }, e(TextInput, { type: 'number', value: capForm.lead_time_minutes, onChange: (v) => setCapForm({ ...capForm, lead_time_minutes: v }) })),
-                    e(Field, { label: '最大排期总数' }, e(TextInput, { type: 'number', value: capForm.max_scheduled, onChange: (v) => setCapForm({ ...capForm, max_scheduled: v }) })),
-                    e(Field, { label: '单日上限章数' }, e(TextInput, { type: 'number', value: capForm.max_chapters_per_day, onChange: (v) => setCapForm({ ...capForm, max_chapters_per_day: v }) })),
+                    e(Field, { label: '提前分钟限制' }, e(TextInput, { type: 'number', value: capForm.lead_time_minutes, min: 0, placeholder: '未知', onChange: (v) => setCapForm({ ...capForm, lead_time_minutes: v }) })),
+                    e(Field, { label: '最大排期总数' }, e(TextInput, { type: 'number', value: capForm.max_scheduled, min: 0, placeholder: '未知', onChange: (v) => setCapForm({ ...capForm, max_scheduled: v }) })),
+                    e(Field, { label: '单日上限章数' }, e(TextInput, { type: 'number', value: capForm.max_chapters_per_day, min: 0, placeholder: '未知', onChange: (v) => setCapForm({ ...capForm, max_chapters_per_day: v }) })),
                     e(Field, { label: '证据 / 备注' }, e(TextInput, { value: capForm.evidence, placeholder: '截图或页面观察说明', onChange: (v) => setCapForm({ ...capForm, evidence: v }) })),
                   ),
                   e(
@@ -11348,7 +11368,13 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                     'div',
                     { className: 'nh-row', style: { gap: 8 } },
                     e(Button, { busy: busy === 'cap', onClick: saveCapability }, '记录能力观测'),
-                    e(Button, { kind: 'ghost', onClick: async () => { const res = await schedPoll.reload(true); if (res) syncFromServer(res); } }, '从服务端同步表单'),
+                    e(Button, { kind: 'ghost', onClick: async () => {
+                      const res = await schedPoll.reload(true);
+                      if (res && currentScope.current === viewScope
+                          && JSON.stringify(res.target ?? null) === JSON.stringify(sd.target ?? null)) {
+                        syncFromServer(res);
+                      }
+                    } }, '从服务端同步表单'),
                   ),
                 ),
               ),
@@ -11422,7 +11448,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               { className: 'nh-grid', style: { gridTemplateColumns: 'repeat(auto-fit,minmax(320px,1fr))' } },
               e(
                 Card,
-                { title: '人工对账回填', hint: '每行：章节号,状态,计划时间（或 JSON 数组）' },
+                { title: '人工对账回填', hint: '按行填写章节号、状态及计划时间，或粘贴 JSON 数组。空清单填写 []。' },
                 e(
                   'div',
                   { className: 'nh-col', style: { gap: 8 } },
@@ -11439,7 +11465,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                     'label',
                     { className: 'nh-row', style: { gap: 6, fontSize: 12, cursor: 'pointer' } },
                     e('input', { type: 'checkbox', checked: reconcileComplete, onChange: (ev) => setReconcileComplete(ev.target.checked) }),
-                    '本次为完整平台列表（缺席条目按已核销处理）',
+                    '本次包含完整的平台清单',
                   ),
                   e('div', { className: 'nh-row' }, e(Button, { busy: busy === 'reconcile', onClick: submitReconcile }, '提交对账结果')),
                 ),
@@ -11471,8 +11497,8 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                               placeholder: '核对备注（可选）',
                               onChange: (v) => setResolveNotes((prev) => ({ ...prev, [item.chapter_id]: v })),
                             }),
-                            e(Button, { size: 'sm', busy: busy === `res-${item.chapter_id}`, onClick: () => resolveReviewItem(item.chapter_id, 'planned') }, '标为已排'),
-                            e(Button, { size: 'sm', kind: 'ghost', busy: busy === `res-${item.chapter_id}`, onClick: () => resolveReviewItem(item.chapter_id, 'cancelled') }, '标为取消'),
+                            e(Button, { size: 'sm', busy: busy === `res-${item.chapter_id}`, onClick: () => resolveReviewItem(item.chapter_id, 'planned') }, '确认未排，加入计划'),
+                            e(Button, { size: 'sm', kind: 'ghost', busy: busy === `res-${item.chapter_id}`, onClick: () => resolveReviewItem(item.chapter_id, 'cancelled') }, '取消本地计划'),
                           ),
                         ),
                       ),
@@ -11488,7 +11514,11 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const toast = useToast();
           const jobId = (job && job.id) || '';
           const [busy, setBusy] = React.useState('');
-          const [runDetail, setRunDetail] = React.useState(null);
+          const [selectedRun, setSelectedRun] = React.useState(null);
+          const detailRequest = React.useRef(null);
+          const activeJob = React.useRef(jobId);
+          activeJob.current = jobId;
+          const runDetail = selectedRun?.jobId === jobId ? selectedRun.detail : null;
           const [recipientForm, setRecipientForm] = React.useState({ url: '', secret: '' });
           const [outboxNotes, setOutboxNotes] = React.useState({});
 
@@ -11509,7 +11539,11 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             setBusy(key);
             try {
               const res = await api(path, options || { method: 'POST', body: {} });
-              toast.push(`${label} 完成`, 'ok');
+              if (res?.test === true && res.state !== 'sent') {
+                toast.push(res.last_error || '尚未确认测试通知送达', 'warn');
+              } else {
+                toast.push(res?.test === true ? '测试通知已送达' : `${label} 完成`, 'ok');
+              }
               await runsPoll.reload(true);
               await notifPoll.reload(true);
               if (refreshOverview) refreshOverview();
@@ -11524,14 +11558,21 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
 
           const openRunDetail = async (runId) => {
             if (!jobId) return;
-            setBusy(`run-${runId}`);
+            const request = {};
+            const key = `run-${jobId}-${runId}`;
+            detailRequest.current = request;
+            setBusy(key);
             try {
               const detail = await api(`/jobs/${encodeURIComponent(jobId)}/runs/${encodeURIComponent(runId)}`);
-              setRunDetail(detail);
+              if (activeJob.current === jobId && detailRequest.current === request) {
+                setSelectedRun({ jobId, detail });
+              }
             } catch (error) {
-              toast.push(`读取运行详情失败：${error.message}`, 'err');
+              if (activeJob.current === jobId && detailRequest.current === request) {
+                toast.push(`读取运行详情失败：${error.message}`, 'err');
+              }
             } finally {
-              setBusy('');
+              if (detailRequest.current === request) setBusy((value) => value === key ? '' : value);
             }
           };
 
@@ -11554,7 +11595,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             e(
               'div',
               { className: 'nh-note', 'data-tone': 'warn' },
-              '通知与 Webhook 说明：未对真实外网接收端做实测；若未配置接收端，提醒事件仍保存在本机待办与发件箱，不会对外发起真实网络请求。',
+              '通知事件保存在本机。添加接收端后，新通知会进入发送队列。',
             ),
             e(
               Card,
@@ -11562,7 +11603,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 title: '任务运行历史',
                 hint: job ? `${job.name || job.id} · ${runs.length} 条记录` : '未选择任务',
                 actions: job
-                  ? e(Button, { size: 'sm', busy: busy === 'resolve-job', onClick: () => callNotif('resolve-job', '清空任务通知', `/jobs/${encodeURIComponent(jobId)}/notifications/resolve`, { method: 'POST', body: {} }) }, '标记任务通知已处理')
+                  ? e(Button, { size: 'sm', busy: busy === 'resolve-job', onClick: () => callNotif('resolve-job', '标记任务通知已处理', `/jobs/${encodeURIComponent(jobId)}/notifications/resolve`, { method: 'POST', body: {} }) }, '标记任务通知已处理')
                   : null,
               },
               !job
@@ -11581,10 +11622,10 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                             e('div', { className: 'nh-row', style: { gap: 8, flexWrap: 'wrap' } },
                               e('strong', { className: 'nh-mono' }, run.run_id),
                               e(Badge, { tone: run.status === 'success' ? 'ok' : run.status === 'failed' ? 'err' : 'warn' }, run.status || 'unknown'),
-                              e(Badge, { tone: 'mute' }, run.mode || 'draft_only'),
+                              e(Badge, { tone: 'mute' }, PUBLICATION_LABELS[run.publication_mode] || run.publication_mode || '—'),
                               run.remote_state ? e(Badge, { tone: 'mute' }, run.remote_state) : null,
                             ),
-                            e(Button, { size: 'sm', kind: 'ghost', busy: busy === `run-${run.run_id}`, onClick: () => openRunDetail(run.run_id) }, '查看详情'),
+                            e(Button, { size: 'sm', kind: 'ghost', busy: busy === `run-${jobId}-${run.run_id}`, onClick: () => openRunDetail(run.run_id) }, '查看详情'),
                           ),
                           e('div', { className: 'nh-muted', style: { marginTop: 4 } }, `开始：${run.started_at || '—'} · 结束：${run.finished_at || '—'} · 时段：${run.slot || '—'}`),
                           run.error ? e('div', { className: 'nh-inline-err', style: { marginTop: 4 } }, run.error) : null,
@@ -11606,7 +11647,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                     'div',
                     { className: 'nh-formgrid' },
                     e(Field, { label: 'Webhook URL' }, e(TextInput, { value: recipientForm.url, placeholder: 'https://example.com/hook', onChange: (v) => setRecipientForm({ ...recipientForm, url: v }) })),
-                    e(Field, { label: '签名 Secret（可选）' }, e(TextInput, { value: recipientForm.secret, onChange: (v) => setRecipientForm({ ...recipientForm, secret: v }) })),
+                    e(Field, { label: '签名 Secret（可选）' }, e(TextInput, { type: 'password', value: recipientForm.secret, onChange: (v) => setRecipientForm({ ...recipientForm, secret: v }) })),
                   ),
                   e('div', { className: 'nh-row' }, e(Button, { busy: busy === 'add-rec', onClick: addRecipient }, '添加接收端')),
                   recipients.length
@@ -11650,14 +11691,16 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                             ),
                             item.last_error ? e('div', { className: 'nh-inline-err', style: { marginTop: 4 } }, item.last_error) : null,
                             e('div', { className: 'nh-row', style: { gap: 6, marginTop: 6, flexWrap: 'wrap' } },
-                              e(TextInput, {
-                                value: outboxNotes[item.id] || '',
-                                placeholder: '处理备注（可选）',
-                                onChange: (v) => setOutboxNotes((prev) => ({ ...prev, [item.id]: v })),
-                              }),
                               e(Button, { size: 'sm', busy: busy === `req-${item.id}`, onClick: () => callNotif(`req-${item.id}`, '重新入队', `/notifications/outbox/${encodeURIComponent(item.id)}/requeue`, { method: 'POST', body: {} }) }, '重新入队'),
-                              e(Button, { size: 'sm', kind: 'ghost', busy: busy === `sent-${item.id}`, onClick: () => callNotif(`sent-${item.id}`, '标为已发', `/notifications/outbox/${encodeURIComponent(item.id)}/resolve`, { method: 'POST', body: { state: 'sent', note: outboxNotes[item.id] || '' } }) }, '标为已发'),
-                              e(Button, { size: 'sm', kind: 'ghost', busy: busy === `dead-${item.id}`, onClick: () => callNotif(`dead-${item.id}`, '标为死信', `/notifications/outbox/${encodeURIComponent(item.id)}/resolve`, { method: 'POST', body: { state: 'dead', note: outboxNotes[item.id] || '' } }) }, '标为死信'),
+                              item.state === 'unknown' ? e(React.Fragment, null,
+                                e(TextInput, {
+                                  value: outboxNotes[item.id] || '',
+                                  placeholder: '处理备注（可选）',
+                                  onChange: (v) => setOutboxNotes((prev) => ({ ...prev, [item.id]: v })),
+                                }),
+                                e(Button, { size: 'sm', kind: 'ghost', busy: busy === `sent-${item.id}`, onClick: () => callNotif(`sent-${item.id}`, '标为已发', `/notifications/outbox/${encodeURIComponent(item.id)}/resolve`, { method: 'POST', body: { state: 'sent', note: outboxNotes[item.id] || '' } }) }, '标为已发'),
+                                e(Button, { size: 'sm', kind: 'ghost', busy: busy === `dead-${item.id}`, onClick: () => callNotif(`dead-${item.id}`, '标为死信', `/notifications/outbox/${encodeURIComponent(item.id)}/resolve`, { method: 'POST', body: { state: 'dead', note: outboxNotes[item.id] || '' } }) }, '标为死信'),
+                              ) : null,
                             ),
                           ),
                         ),
@@ -11684,7 +11727,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             e(Modal, {
               open: Boolean(runDetail),
               title: runDetail ? `运行详情 · ${runDetail.run_id || ''}` : '运行详情',
-              onClose: () => setRunDetail(null),
+              onClose: () => setSelectedRun(null),
               children: runDetail
                 ? e(
                     'div',
@@ -11765,9 +11808,13 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const quota = (job && job.effective_quota) || {};
           const runtime = (job && job.runtime) || {};
           const budget = runtime.recovery_budget || {};
-          const activeDailyOp = (props.allOperations || overview.operations || []).find(
-            (op) => op && OP_ACTIVE_STATUSES.includes(op.status) && op.kind === 'daily' && (!job || op.identity === job.id || op.project_id === (project && project.id)),
-          ) || null;
+          const activeDailyOp = job
+            ? (props.allOperations || overview.operations || []).find((op) => {
+              if (!op || op.kind !== 'daily' || !OP_ACTIVE_STATUSES.includes(op.status)) return false;
+              const operationJob = op.job_id || String(op.identity || '').replace(/^job:/, '');
+              return operationJob === job.id;
+            }) || null
+            : null;
 
           const act = async (label, path, body, method, busyKey) => {
             const key = busyKey || label;
@@ -11886,6 +11933,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           }
 
           const saveJob = async () => {
+            if (!draft || draft._jobId !== job.id) return;
             setBusy((current) => ({ ...current, save: true }));
             try {
               const mode = ['draft_only', 'publish_now', 'platform_scheduled'].includes(draft.publication_mode)
@@ -11929,7 +11977,6 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               });
               toast.push('任务配置已保存', 'ok');
               await Promise.resolve(refreshOverview());
-              setDraft((current) => (current ? { ...current, _jobId: job.id } : null));
             } catch (error) {
               toast.push(`保存失败：${error.message}`, 'err');
             } finally {
@@ -11972,7 +12019,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               e(
                 Card,
                 { title: '任务配置', hint: `${job.name} · ${PUBLICATION_LABELS[job.publication_mode] || job.publication_mode || 'draft_only'}` },
-                draft
+                draft?._jobId === job.id
                   ? e(
                       'div',
                       { className: 'nh-col', style: { gap: 12 } },
@@ -13450,7 +13497,8 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const [revision, setRevision] = React.useState(null);
           const [bench, setBench] = React.useState(null);
           const [precheck, setPrecheck] = React.useState(null);
-          const [ignoreDraft, setIgnoreDraft] = React.useState('');
+          const [precheckError, setPrecheckError] = React.useState('');
+          const [ignoreDraft, setIgnoreDraft] = React.useState(null);
           const [precheckBusy, setPrecheckBusy] = React.useState(false);
           const [precheckNote, setPrecheckNote] = React.useState('');
           const [versionBody, setVersionBody] = React.useState(null);
@@ -13460,7 +13508,17 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const [loading, setLoading] = React.useState(false);
           const [loadError, setLoadError] = React.useState('');
           const loadedKeyRef = React.useRef('');
+          const versionRequestRef = React.useRef(0);
           const toast = useToast();
+
+          const clearVersion = () => {
+            versionRequestRef.current += 1;
+            setVersionBody(null);
+          };
+
+          React.useEffect(() => () => {
+            versionRequestRef.current += 1;
+          }, []);
 
           React.useEffect(() => {
             if (!props.open || !props.projectId || !props.chapter) return undefined;
@@ -13469,6 +13527,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             const switching = loadedKeyRef.current !== key;
             loadedKeyRef.current = key;
             setLoadError('');
+            setPrecheckError('');
             if (switching) {
               setLoading(true);
               setData(null);
@@ -13476,9 +13535,9 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               setRevision(null);
               setBench(null);
               setPrecheck(null);
-              setVersionBody(null);
+              clearVersion();
               setPrecheckNote('');
-              setIgnoreDraft('');
+              setIgnoreDraft(null);
             }
             api(`/projects/${props.projectId}/chapters/${props.chapter}`)
               .then((value) => {
@@ -13513,12 +13572,12 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               });
             api(`/projects/${props.projectId}/precheck?chapter=${props.chapter}`)
               .then((value) => {
-                if (!alive) return;
-                setPrecheck(value);
-                setIgnoreDraft((value && Array.isArray(value.ignore_terms) ? value.ignore_terms : []).join('\n'));
+                if (alive) setPrecheck(value);
               })
-              .catch(() => {
-                if (alive) setPrecheck(null);
+              .catch((error) => {
+                if (!alive) return;
+                setPrecheck(null);
+                setPrecheckError(String(error?.message || error || '读取失败'));
               });
             return () => {
               alive = false;
@@ -13526,6 +13585,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           }, [props.open, props.projectId, props.chapter, tick]);
 
           const preview = revision && revision.preview;
+          const ignoreText = ignoreDraft ?? (Array.isArray(precheck?.ignore_terms) ? precheck.ignore_terms.join('\n') : '');
           const stopLabels = {
             ready: '候选已就绪，可直接接受',
             no_change: '修订没有改变正文',
@@ -13571,15 +13631,18 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const saveIgnoreTerms = async () => {
             setPrecheckBusy(true);
             try {
-              const terms = String(ignoreDraft || '')
+              const terms = ignoreText
                 .split(/[\r\n,，]+/)
                 .map((s) => s.trim())
                 .filter(Boolean);
-              await api(`/projects/${props.projectId}/precheck/ignore`, {
+              const result = await api(`/projects/${props.projectId}/precheck/ignore`, {
                 method: 'PUT',
                 body: { terms },
               });
-              toast.push(`忽略词表已保存（${terms.length} 项）`, 'ok');
+              const savedTerms = Array.isArray(result?.terms) ? result.terms : terms;
+              setPrecheck((current) => current ? { ...current, ignore_terms: savedTerms } : current);
+              setIgnoreDraft((current) => current === ignoreDraft ? null : current);
+              toast.push(`忽略词表已保存（${savedTerms.length} 项）`, 'ok');
               setTick((v) => v + 1);
             } catch (error) {
               toast.push(`保存忽略词表失败：${error.message}`, 'err');
@@ -13589,11 +13652,12 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           };
 
           const showVersion = async (versionId) => {
+            const request = ++versionRequestRef.current;
             try {
               const value = await api(`/projects/${props.projectId}/chapters/${props.chapter}/versions/${versionId}`);
-              setVersionBody(value);
+              if (request === versionRequestRef.current) setVersionBody(value);
             } catch (error) {
-              toast.push(`读取版本失败：${error.message}`, 'err');
+              if (request === versionRequestRef.current) toast.push(`读取版本失败：${error.message}`, 'err');
             }
           };
           const restoreVersion = async (versionId) => {
@@ -13606,7 +13670,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               });
               const reason = (value.report_status || {}).stale_reason;
               toast.push(reason ? `已恢复；质量报告${reason === 'body_changed' ? '因正文变化需复核' : '需要重算'}` : '已恢复，报告仍然有效', 'ok');
-              setVersionBody(null);
+              clearVersion();
               setTick((item) => item + 1);
             } catch (error) {
               toast.push(`恢复失败：${error.message}`, 'err');
@@ -13653,7 +13717,10 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           return e(Modal, {
             open: props.open,
             title: data ? `第 ${data.id} 章 · ${data.title || ''}` : `第 ${props.chapter} 章`,
-            onClose: props.onClose,
+            onClose: () => {
+              clearVersion();
+              props.onClose();
+            },
             children: loading
               ? e('div', null, e(Skeleton, {}), e(Skeleton, {}), e(Skeleton, {}))
               : data
@@ -13915,7 +13982,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                               'div',
                               { className: 'nh-row', style: { gap: 8, marginBottom: 4 } },
                               e('span', { className: 'nh-muted' }, `历史版本 ${versionBody.version_id.slice(0, 10)}…`),
-                              e(Button, { size: 'sm', kind: 'ghost', onClick: () => setVersionBody(null) }, '收起'),
+                              e(Button, { size: 'sm', kind: 'ghost', onClick: clearVersion }, '收起'),
                             ),
                             e(
                               'pre',
@@ -13994,7 +14061,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                                     className: 'nh-textarea',
                                     style: { minHeight: 80 },
                                     rows: 3,
-                                    value: ignoreDraft,
+                                    value: ignoreText,
                                     placeholder: '输入需要跳过预检检查的专有名词或习惯表达',
                                     onChange: (ev) => setIgnoreDraft(ev.target.value),
                                   }),
@@ -14013,7 +14080,12 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                                     )
                                   : null,
                               )
-                            : e(Skeleton, {}),
+                            : precheckError
+                              ? e('div', { className: 'nh-row' },
+                                  e('span', { className: 'nh-inline-err' }, `预检读取失败：${precheckError}`),
+                                  e(Button, { size: 'sm', onClick: () => setTick((v) => v + 1) }, '重试'),
+                                )
+                              : e(Skeleton, {}),
                         )
                       : null,
                   )
@@ -14976,7 +15048,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               e(AppearancePanel, { open: appearanceOpen, onClose: () => setAppearanceOpen(false), value: appearance, onChange: setAppearance }),
               e(NewBookModal, { open: newBookOpen, onClose: () => setNewBookOpen(false), openCreatedProject }),
               e(ChapterModal, {
-                key: project?.id || 'empty',
+                key: JSON.stringify([project?.id, chapter]),
                 open: chapter !== null,
                 chapter,
                 projectId: project ? project.id : null,
@@ -15043,9 +15115,8 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
         exports.name = 'dsh-chapter-whale';
         exports.inject = inject;
         exports.apply = apply;
-        /* Pure functions the panel's own test harness drives across every cycle
-           shape. Exposed read-only: nothing here touches React or the DOM. */
-        exports.__internals = { workHeadline, chapterTiming, estimateChapterMs, fmtDuration, chapterStage, matchesProject, chapterMetrics, readAppearance, apiErrorMessage, NAV, HUBS, DashboardPage, Bars, CostsPage, ReadersPage, ChaptersPage, JobsPage, PricingPage, PublishPage, FreeChannelCard, buildPricingPayload, pricingRateKey, pendingBatchId, safeHttpUrl, safeQrSrc, loginPollReady, FREE_CHANNEL_FALLBACKS, OP_ACTIVE_STATUSES, WorkbenchPage, wbPickProject, wbDraftIdentityFrom, wbInitialDocument, wbDraftPayload, wbVersionPayload, wbMergeTexts, wbOutlineExcerpt, wbVisibleWords, wbParagraphCount, wbFormatTime, wbShortId, wbIssueTone, wbDraftEpochCandidates, wbRetryDraftWithoutActive, wbResetComposition, wbDraftFollowUp, wbRememberDraftEpoch, wbRecallDraftEpoch, wbDraftBaseAdoption, wbMergeBaseCompatible, wbSameChapterRef, wbMergeTailDraftMessage, wbChapterKeyChangeAction, wbConflictBaseNeedsFetch, wbMergeTailIds };
+        /* Helpers and components used by the panel's test harness. */
+        exports.__internals = { workHeadline, chapterTiming, estimateChapterMs, fmtDuration, chapterStage, matchesProject, chapterMetrics, readAppearance, apiErrorMessage, NAV, HUBS, DashboardPage, Bars, CostsPage, ReadersPage, ChaptersPage, ChapterModal, JobsPage, PricingPage, PublishPage, FreeChannelCard, buildPricingPayload, pricingRateKey, pendingBatchId, safeHttpUrl, safeQrSrc, loginPollReady, FREE_CHANNEL_FALLBACKS, OP_ACTIVE_STATUSES, WorkbenchPage, wbPickProject, wbDraftIdentityFrom, wbInitialDocument, wbDraftPayload, wbVersionPayload, wbMergeTexts, wbOutlineExcerpt, wbVisibleWords, wbParagraphCount, wbFormatTime, wbShortId, wbIssueTone, wbDraftEpochCandidates, wbRetryDraftWithoutActive, wbResetComposition, wbDraftFollowUp, wbRememberDraftEpoch, wbRecallDraftEpoch, wbDraftBaseAdoption, wbMergeBaseCompatible, wbSameChapterRef, wbMergeTailDraftMessage, wbChapterKeyChangeAction, wbConflictBaseNeedsFetch, wbMergeTailIds };
         return module.exports;
       },
     });

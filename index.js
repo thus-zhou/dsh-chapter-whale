@@ -19,7 +19,9 @@
  * to report state and spawns the manager the user configured.
  */
 import Schema from '@deepseek-ai/schemastery';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { Agent as HttpAgent, request as httpRequest } from 'node:http';
+import { Readable } from 'node:stream';
 import {
   closeSync,
   existsSync,
@@ -238,6 +240,7 @@ const WRITE_ROUTES = [
   'POST /api/projects/:identity/import-chapters',
   'POST /api/projects/:identity/trash/:entry/restore',
   'POST /api/projects/:identity/chapters/:chapter/author-confirm',
+  'POST /api/projects/:identity/chapters/:chapter/author-confirm/clear-quality-veto',
   'DELETE /api/projects/:identity/chapters/:chapter/author-confirm',
   'POST /api/projects/:identity/chapters/:chapter/sync-memory',
   'PUT /api/projects/:identity/outline/files/:filename',
@@ -417,6 +420,16 @@ function routeMatches(route, method, segments) {
   }
   return true;
 }
+
+const AUTHOR_ROUTES = [
+  '/api/chief/messages',
+  '/api/projects/:identity/chief/messages',
+  '/api/projects/:identity/approvals/:approval/resolve',
+  '/api/projects/:identity/approvals/:approval/capability',
+  '/api/projects/:identity/approvals/:approval/recreate',
+  '/api/projects/:identity/costs/resolve-gaps',
+  '/api/projects/:identity/chapters/:chapter/author-confirm/clear-quality-veto',
+].map((path) => ({ method: 'POST', segments: path.split('/').filter(Boolean) }));
 
 /**
  * @returns whether `method path` is a whitelisted mutation of the manager.
@@ -926,6 +939,55 @@ function sendJson(response, status, value, extraHeaders) {
   response.end(body);
 }
 
+function requestOnSocket(url, options, body, verifiedSocket, authorToken) {
+  return new Promise((resolveRequest, reject) => {
+    const upstream = httpRequest(url, options, resolveRequest);
+    upstream.once('error', reject);
+    upstream.once('socket', (socket) => {
+      if (verifiedSocket && socket !== verifiedSocket) {
+        upstream.destroy(new Error('已核验的作者通道连接已关闭'));
+        return;
+      }
+      if (authorToken) upstream.setHeader('x-novel-author-token', authorToken);
+      upstream.end(body);
+    });
+  });
+}
+
+async function verifiedAuthorRequest(config, target, options, body, authorToken) {
+  const nonce = randomBytes(16).toString('hex');
+  const health = await requestOnSocket(`${baseUrl(config)}/api/health?author_probe=${nonce}`, {
+    agent: options.agent,
+    signal: AbortSignal.any([options.signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]),
+    headers: { accept: 'application/json' },
+  });
+  const socket = health.socket;
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of health) {
+    size += chunk.length;
+    if (size > 16 * 1024) throw new Error('作者通道健康响应过大');
+    chunks.push(chunk);
+  }
+  const status = health.statusCode === 200 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null;
+  const id = status?.startup_id;
+  const proof = createHmac('sha256', authorToken)
+    .update(`chapter-whale-author-probe-v1\n${id}\n${nonce}`).digest('hex');
+  if (!socket || socket.destroyed || status?.service !== 'novel-helper-manager'
+      || typeof id !== 'string' || !id || typeof status.root !== 'string'
+      || normalizePath(status.root) !== normalizePath(config.rootDir) || Number(status.port) !== config.port
+      || !tokenMatches(status.author_proof, proof)) {
+    throw new Error('作者通道未通过本地管理器核验');
+  }
+  const incoming = await requestOnSocket(target, options, body, socket, authorToken);
+  const withoutBody = [204, 205, 304].includes(incoming.statusCode);
+  if (withoutBody) incoming.resume();
+  return new Response(withoutBody ? null : Readable.toWeb(incoming), {
+    status: incoming.statusCode,
+    headers: incoming.headers,
+  });
+}
+
 async function forward(request, response, config, context, targetPath, search) {
   const method = (request.method || 'GET').toUpperCase();
   const headers = { accept: request.headers.accept || 'application/json, text/plain, */*' };
@@ -939,9 +1001,10 @@ async function forward(request, response, config, context, targetPath, search) {
   // gate 3 authenticated the caller. Only mutations carry it upstream.
   if (!SAFE_METHODS.has(method)) {
     headers['x-novel-helper'] = '1';
-    // P4-D02 / B4-02: Authenticated local DSH panel writes (Gate 1–4 passed)
-    // carry the author-channel marker; Agent tool calls use requestUpstream()
-    // and never set this header.
+  }
+  const authorRoute = AUTHOR_ROUTES.some((route) => routeMatches(route, method, context.segments));
+  const authorToken = authorRoute ? process.env.CHAPTER_WHALE_AUTHOR_TOKEN : null;
+  if (authorRoute) {
     headers['x-novel-author'] = '1';
   }
 
@@ -955,6 +1018,7 @@ async function forward(request, response, config, context, targetPath, search) {
   response.once?.('close', abortAll);
   let body;
   let timer = null;
+  let authorAgent;
   try {
     if (!SAFE_METHODS.has(method)) {
       try {
@@ -972,7 +1036,11 @@ async function forward(request, response, config, context, targetPath, search) {
     }
 
     timer = setTimeout(() => controller.abort(), config.upstreamTimeoutMs);
-    const upstream = await fetch(`${baseUrl(config)}${targetPath}${search}`, {
+    const target = `${baseUrl(config)}${targetPath}${search}`;
+    if (authorToken) authorAgent = new HttpAgent({ keepAlive: true, maxSockets: 1, maxFreeSockets: 1 });
+    const upstream = authorAgent ? await verifiedAuthorRequest(config, target, {
+      method, headers, signal: controller.signal, agent: authorAgent,
+    }, body, authorToken) : await fetch(target, {
       method,
       headers,
       body,
@@ -1039,6 +1107,7 @@ async function forward(request, response, config, context, targetPath, search) {
     });
   } finally {
     if (timer) clearTimeout(timer);
+    authorAgent?.destroy();
     request.off?.('aborted', abortAll);
     response.off?.('close', abortAll);
   }

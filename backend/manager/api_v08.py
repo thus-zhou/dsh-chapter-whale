@@ -18,13 +18,14 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from integration import chapter_editor, outline_editor
 from integration import chapter_versions as versions
 from integration import maintenance, revision_plan, workbench_db
 from integration import transaction_journal
+from .api_v085 import verify_author_channel
 
 
 def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
@@ -139,7 +140,18 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
     @app.post("/api/projects/{identity}/chapters/{chapter}/author-confirm")
     @guard
     def author_confirm(identity: str, chapter: int, data: dict | None = None):
+        if (data or {}).get("clear_quality_veto", False) is not False:
+            raise chapter_editor.ChapterError("quality_veto_requires_author_channel", status=403)
         return chapter_editor.author_confirm(_book(identity), chapter, data or {})
+
+    @app.post("/api/projects/{identity}/chapters/{chapter}/author-confirm/clear-quality-veto")
+    @guard
+    def author_confirm_and_clear_quality_veto(identity: str, chapter: int, request: Request,
+                                              data: dict | None = None):
+        host = request.client.host if request.client else ""
+        if not verify_author_channel(request.headers, host):
+            raise chapter_editor.ChapterError("quality_veto_requires_author_channel", status=403)
+        return chapter_editor.author_confirm(_book(identity), chapter, {**(data or {}), "clear_quality_veto": True})
 
     @app.delete("/api/projects/{identity}/chapters/{chapter}/author-confirm")
     @guard
@@ -167,16 +179,21 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
     @app.post("/api/projects/{identity}/chapters/merge-tail")
     @guard
     def merge_tail(identity: str, data: dict | None = None):
-        return chapter_editor.merge_tail(_book(identity), op_id=str((data or {}).get("op_id") or ""))
+        body = data or {}
+        return chapter_editor.merge_tail(_book(identity), op_id=str(body.get("op_id") or ""),
+                                         expected=body.get("expected"))
 
     @app.post("/api/projects/{identity}/import-chapters")
     @guard
     def import_chapters(identity: str, data: dict | None = None):
         body = data or {}
+        preview = body.get("preview", True)
+        if type(preview) is not bool:
+            raise chapter_editor.ChapterError("invalid_preview")
         return chapter_editor.import_chapters(
             _book(identity), text=str(body.get("text") or ""),
             start_chapter=body.get("start_chapter"),
-            preview=bool(body.get("preview", True)),
+            preview=preview,
             op_id=str(body.get("op_id") or ""))
 
     @app.get("/api/projects/{identity}/trash")

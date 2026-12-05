@@ -17,6 +17,8 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from threading import Lock
+from typing import Any, Dict
 from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
@@ -31,16 +33,10 @@ MISSED_EVENTS = 0
 # to disk, so keep them in-process (per project) and make the fallback gate and
 # report fail closed until the process restarts (R-03).
 UNRECORDED_GAPS = {}
-_INITIALIZED_DBS = set()
-_INIT_GUARD = None
-
-
-def _init_guard():
-    global _INIT_GUARD
-    if _INIT_GUARD is None:
-        import threading
-        _INIT_GUARD = threading.Lock()
-    return _INIT_GUARD
+_INITIALIZED_DBS = {}
+_INIT_GUARD = Lock()
+_CAP_FIELDS = ("requests_per_day", "request_tokens", "chapter_tokens",
+               "project_tokens", "chapter_cost_cny", "project_cost_cny")
 
 
 @contextmanager
@@ -48,6 +44,10 @@ def scope(**values):
     token = META.set({**META.get(), **{key:value for key,value in values.items() if value is not None}})
     try: yield
     finally: META.reset(token)
+
+
+def ledger_path():
+    return META.get().get("db") or os.getenv("NOVEL_HELPER_COST_DB") or None
 
 
 def attributed(stage, project=None, chapter=None, role=None):
@@ -100,8 +100,11 @@ def connection(db_path):
         pass
     key = str(path.resolve())
     try:
-        with _init_guard():
-            if key not in _INITIALIZED_DBS:
+        with _INIT_GUARD:
+            file = path.stat()
+            file_identity = (file.st_dev, file.st_ino)
+            schema = db.execute("PRAGMA schema_version").fetchone()[0]
+            if _INITIALIZED_DBS.get(key) != (*file_identity, schema):
                 db.executescript("""
             CREATE TABLE IF NOT EXISTS usage_events(id TEXT PRIMARY KEY, created_at TEXT NOT NULL, project TEXT NOT NULL,
               chapter INTEGER NOT NULL, stage TEXT NOT NULL, model TEXT NOT NULL, payload TEXT NOT NULL);
@@ -119,7 +122,8 @@ def connection(db_path):
             CREATE INDEX IF NOT EXISTS directive_links_directive
               ON directive_budget_links(directive_id);
                 """)
-                _INITIALIZED_DBS.add(key)
+                schema = db.execute("PRAGMA schema_version").fetchone()[0]
+                _INITIALIZED_DBS[key] = (*file_identity, schema)
     except BaseException:
         db.close()
         raise
@@ -127,10 +131,21 @@ def connection(db_path):
 
 
 def _project_key(value):
+    if not value:
+        return ""
     try:
-        return str(Path(str(value)).resolve()).casefold() if value else ""
+        return str(Path(str(value)).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return str(value)
+
+
+def _same_project(first, second):
+    if first == second:
+        return True
+    try:
+        return os.path.samefile(first, second)
     except (OSError, ValueError):
-        return str(value or "").casefold()
+        return os.path.normcase(first) == os.path.normcase(second)
 
 
 def record_gap(db_path, kind, project=None):
@@ -185,7 +200,7 @@ def ledger_gaps(db_path, *, within_hours=None, project=None, unresolved_only=Tru
         if unresolved_only and document.get('resolved_at'):
             continue
         recorded = document.get('project')
-        if wanted and recorded and _project_key(recorded) != wanted:
+        if wanted and recorded and not _same_project(_project_key(recorded), wanted):
             continue
         count += 1
     return count
@@ -202,7 +217,8 @@ def unrecorded_gap_count(project=None):
         return 0
     if project:
         key = _project_key(project)
-        return int(UNRECORDED_GAPS.get(key, 0)) + int(UNRECORDED_GAPS.get("*", 0))
+        return sum(int(count) for name, count in tuple(UNRECORDED_GAPS.items())
+                   if name == "*" or _same_project(name, key))
     return sum(int(value) for value in UNRECORDED_GAPS.values())
 
 
@@ -216,7 +232,7 @@ def gap_records(db_path, *, project=None, unresolved_only=True):
         if unresolved_only and document.get('resolved_at'):
             continue
         recorded = document.get('project')
-        if wanted and recorded and _project_key(recorded) != wanted:
+        if wanted and recorded and not _same_project(_project_key(recorded), wanted):
             continue
         result.append({'path': str(path), 'kind': document.get('kind'),
                        'at': document.get('at'), 'project': recorded,
@@ -237,7 +253,7 @@ def resolve_gaps(db_path, *, kind=None, project=None):
         if kind is not None and document.get('kind') != kind:
             continue
         recorded = document.get('project')
-        if wanted and recorded and _project_key(recorded) != wanted:
+        if wanted and recorded and not _same_project(_project_key(recorded), wanted):
             continue
         document['resolved_at'] = datetime.now(timezone.utc).isoformat()
         atomic_json(path, document)
@@ -294,6 +310,32 @@ def budget_limits(config=None):
     return limits(config)
 
 
+def _enforce_resource_limits(db, project, day, chapter, policy, tokens, amount, *, exclude=None):
+    args = (project, exclude) if exclude else (project,)
+    rows = db.execute("SELECT chapter,day,state,tokens,cost_cny FROM request_budget WHERE project=?"
+                      + (" AND id<>?" if exclude else ""), args).fetchall()
+    active = [row for row in rows if row["state"] != "released"]
+    daily = sum(row["day"] == day for row in active)
+    chapter_rows = [row for row in active if int(row["chapter"]) == int(chapter or 0)]
+
+    def cost_of(group):
+        return sum((Decimal(row["cost_cny"]) for row in group if row["cost_cny"] is not None), Decimal(0))
+
+    checks = (
+        ("requests_per_day", daily, 1, "今日请求次数已到上限"),
+        ("request_tokens", 0, tokens, "本次请求 Token 超过单次上限"),
+        ("chapter_tokens", sum(int(row["tokens"]) for row in chapter_rows), tokens, "本章 Token 已到上限"),
+        ("project_tokens", sum(int(row["tokens"]) for row in active), tokens, "本书 Token 已到上限"),
+        ("chapter_cost_cny", cost_of(chapter_rows), amount, "本章费用已到上限"),
+        ("project_cost_cny", cost_of(active), amount, "本书费用已到上限"),
+    )
+    for key, used, delta, message in checks:
+        limit = policy.get(key)
+        if limit is not None and Decimal(used) + Decimal(delta) > Decimal(limit):
+            raise BudgetExceeded(message, {"limit": key, "limit_value": str(limit),
+                                           "used": str(used), "requested": str(delta)})
+
+
 def reserve_request(db_path, project, chapter, stage, *, tokens=0, cost_cny=None,
                     operation=None, config=None, limits=None,
                     directive_id=None, guard=None, agent_role=None,
@@ -319,8 +361,7 @@ def reserve_request(db_path, project, chapter, stage, *, tokens=0, cost_cny=None
             # than silently accepting the call (B4-07).
             raise ValueError('budget_db_required')
         return None
-    capped = any(policy[key] is not None for key in ('requests_per_day', 'request_tokens', 'chapter_tokens',
-                                                     'chapter_cost_cny', 'project_tokens', 'project_cost_cny'))
+    capped = any(policy.get(key) is not None for key in _CAP_FIELDS)
     guard = dict(guard or {}) if directive_id else {}
     if not capped and not guard:
         return None
@@ -328,7 +369,8 @@ def reserve_request(db_path, project, chapter, stage, *, tokens=0, cost_cny=None
     tokens = int(tokens or 0)
     amount = None if cost_cny is None else Decimal(str(cost_cny))
     if count_only and amount is None:
-        if guard.get('budget_cap_cny') is not None:
+        if (guard.get('budget_cap_cny') is not None
+                or any(policy.get(key) is not None for key in ("chapter_cost_cny", "project_cost_cny"))):
             conservative = reserve_cost if reserve_cost is not None else policy['unknown_reserve_cny']
             reserve_amount = Decimal(str(conservative))
             unknown_cost = 1 if reserve_amount > 0 else 0
@@ -344,27 +386,8 @@ def reserve_request(db_path, project, chapter, stage, *, tokens=0, cost_cny=None
     try:
         db = connection(db_path)
         db.execute('BEGIN IMMEDIATE')
-        rows = db.execute("SELECT chapter,day,state,tokens,cost_cny,unknown_cost FROM request_budget WHERE project=?",
-                          (project,)).fetchall()
-        today_rows = [row for row in rows if row['day'] == day and row['state'] != 'released']
-        chapter_rows = [row for row in rows if int(row['chapter']) == int(chapter or 0)]
-        def cost_of(group):
-            return sum((Decimal(row['cost_cny']) for row in group if row['cost_cny'] is not None), Decimal(0))
-        checks = (
-            ('requests_per_day', len(today_rows), 1, '今日请求次数已到上限'),
-            ('request_tokens', 0, tokens, '本次请求 Token 超过单次上限'),
-            ('chapter_tokens', sum(int(row['tokens']) for row in chapter_rows), tokens, '本章 Token 已到上限'),
-            ('project_tokens', sum(int(row['tokens']) for row in rows), tokens, '本书 Token 已到上限'),
-            ('chapter_cost_cny', cost_of(chapter_rows), reserve_amount, '本章费用已到上限'),
-            ('project_cost_cny', cost_of(rows), reserve_amount, '本书费用已到上限'),
-        )
-        for key, used, delta, message in checks:
-            limit = policy.get(key)
-            if limit is None:
-                continue
-            if Decimal(used) + Decimal(delta) > Decimal(limit):
-                raise BudgetExceeded(message, {'limit': key, 'limit_value': str(limit),
-                                               'used': str(used), 'requested': str(delta)})
+        if capped:
+            _enforce_resource_limits(db, project, day, chapter, policy, tokens, reserve_amount)
         usage = None
         if guard:
             usage = _directive_usage_db(db, directive_id)
@@ -420,11 +443,11 @@ def reserve_request(db_path, project, chapter, stage, *, tokens=0, cost_cny=None
             db.close()
 
 
-def _directive_usage_db(db, directive_id: str) -> Dict[str, Any]:
+def _directive_usage_db(db, directive_id: str, *, exclude: str = "") -> Dict[str, Any]:
     rows = db.execute(
         "SELECT b.state, b.chapter, b.tokens, b.cost_cny, b.unknown_cost "
         "FROM request_budget b JOIN directive_budget_links l ON l.request_id=b.id "
-        "WHERE l.directive_id=?", (str(directive_id),)).fetchall()
+        "WHERE l.directive_id=? AND b.id<>?", (str(directive_id), exclude)).fetchall()
     states = {'reserved': 0, 'dispatched': 0, 'settled': 0, 'unknown_charge': 0, 'released': 0}
     chapters = set()
     cost = Decimal(0)
@@ -553,7 +576,8 @@ def _maybe_recover(db_path) -> None:
         return
 
 
-def adopt_reservation(db_path, identity: str, *, tokens=None, cost_cny=None) -> bool:
+def adopt_reservation(db_path, identity: str, *, tokens=None, cost_cny=None, limits=None,
+                      directive_id=None, directive_guard=None) -> bool:
     """Attach an existing gateway reservation row to a service attempt.
 
     ``ModelGateway`` reserves one row for the whole logical call (including a
@@ -566,16 +590,32 @@ def adopt_reservation(db_path, identity: str, *, tokens=None, cost_cny=None) -> 
     db = connection(db_path)
     try:
         db.execute('BEGIN IMMEDIATE')
-        row = db.execute("SELECT state FROM request_budget WHERE id=?", (identity,)).fetchone()
+        row = db.execute("SELECT * FROM request_budget WHERE id=?", (identity,)).fetchone()
         if not row or str(row['state']) not in {'reserved', 'dispatched'}:
             db.rollback()
             return False
+        unpriced = cost_cny is None
+        directive_cap = (directive_guard or {}).get("budget_cap_cny")
+        amount = Decimal(str(cost_cny if cost_cny is not None else row["cost_cny"] or "0"))
+        if unpriced and (directive_cap is not None or any(
+                (limits or {}).get(key) is not None for key in ("chapter_cost_cny", "project_cost_cny"))):
+            amount = max(amount, Decimal(str((limits or {}).get("unknown_reserve_cny", "1"))))
+            cost_cny = amount
+        if limits is not None and any(limits.get(key) is not None for key in _CAP_FIELDS):
+            _enforce_resource_limits(db, row["project"], row["day"], row["chapter"], limits,
+                                     int(row["tokens"] if tokens is None else tokens), amount, exclude=identity)
+        if directive_cap is not None:
+            used = _directive_usage_db(db, directive_id, exclude=identity)["cost_cny"]
+            if used + amount > Decimal(str(directive_cap)):
+                raise BudgetExceeded("该指令费用已到上限",
+                                     {"limit": "budget_cap_cny", "limit_value": str(directive_cap),
+                                      "used": str(used)})
         updates, params = [], []
         if tokens is not None:
             updates.append('tokens=?'); params.append(int(tokens))
         if cost_cny is not None:
             updates.append('cost_cny=?'); params.append(str(Decimal(str(cost_cny))))
-            updates.append('unknown_cost=0')
+            updates.append('unknown_cost=?'); params.append(int(unpriced))
         if updates:
             db.execute("UPDATE request_budget SET " + ", ".join(updates) + " WHERE id=?",
                        (*params, identity))
@@ -697,6 +737,19 @@ def price_for(doc, base_url, model, provider_id=None):
         return None
     found = next((rate for rate in rates if isinstance(rate, dict) and rate.get("base_url")==base_url and rate.get("model")==model and (not rate.get('provider_id') or rate.get('provider_id') == provider_id)), None)
     return {**found, "revision":doc.get("revision",0), "usd_to_cny":doc.get("usd_to_cny")} if found else None
+
+
+def provider_price(item, model, db_path=None, *, provider_id=None):
+    free_price = {"input": "0", "output": "0", "cached": "0", "currency": "CNY"}
+    if model in (item.get("free_models") or []):
+        return dict(free_price, revision=item.get("revision", 0))
+    if item.get("protocol") == "free_pool":
+        return free_price
+    price = (item.get("pricing") or {}).get(model)
+    if price is None and item.get("legacy_pricing") and db_path:
+        price = price_for(pricing(db_path), provider(item["base_url"]), model,
+                          provider_id or item.get("id"))
+    return price
 
 
 def save_prices(db_path, payload):
@@ -910,7 +963,7 @@ def _reserve_cost(price, input_tokens, max_tokens):
 
 class Attempt:
     def __init__(self, base_url, model, inputs, attempt=1, embedding=False, secret="", stage=None):
-        self.db_path=META.get().get("db") or os.getenv("NOVEL_HELPER_COST_DB")
+        self.db_path=ledger_path()
         self.secret=secret
         self.embedding=embedding; self.started=time.monotonic();self.usage=None;self.completed=False;self.output_chars=0;self.output_cjk=0
         self.input_estimate=estimate(inputs)
@@ -919,10 +972,8 @@ class Attempt:
         if not self.db_path: return
         capped = True  # A policy-read failure must not disable the budget.
         try:
-            policy = budget_limits()
-            capped = any(policy.get(key) is not None for key in (
-                'requests_per_day', 'request_tokens', 'chapter_tokens',
-                'project_tokens', 'chapter_cost_cny', 'project_cost_cny'))
+            policy = META.get().get("resource_limits") or budget_limits()
+            capped = any(policy.get(key) is not None for key in _CAP_FIELDS)
             meta=META.get();url=provider(base_url)
             if secret: url=url.replace(secret,"[redacted]");model=str(model).replace(secret,"[redacted]")
             project=str(Path(meta["project"]).resolve()) if meta.get("project") else ""
@@ -938,24 +989,29 @@ class Attempt:
             # 预留必须发生在发请求之前：超限时这里直接抛 BudgetExceeded，不产生费用。
             try:
                 owner = str(meta.get('budget_owner') or '')
+                guard = meta.get("directive_guard")
+                max_tokens = int((inputs or {}).get("max_tokens") or 0)
+                tokens = self.input_estimate + max_tokens
+                estimated_cost = _reserve_cost(self.event["price"], self.input_estimate, max_tokens)
                 adopted = False
-                if owner:
+                if owner and attempt == 1:
                     # The gateway already reserved (and dispatched) one row for
                     # this logical call.  Adopt it instead of reserving a
                     # second row (B3-10).
                     adopted = adopt_reservation(
                         self.db_path, owner,
-                        tokens=self.input_estimate + int((inputs or {}).get("max_tokens") or 0),
-                        cost_cny=_reserve_cost(self.event["price"], self.input_estimate,
-                                               (inputs or {}).get("max_tokens")))
+                        tokens=tokens, cost_cny=estimated_cost,
+                        limits=policy, directive_id=meta.get("directive"), directive_guard=guard)
                 if adopted:
                     self.reservation = owner
                 else:
                     self.reservation = reserve_request(
                         self.db_path, self.event["project"], self.event["chapter"], self.event["stage"],
-                        tokens=self.input_estimate + int((inputs or {}).get("max_tokens") or 0),
-                        cost_cny=_reserve_cost(self.event["price"], self.input_estimate, (inputs or {}).get("max_tokens")),
-                        operation=self.event["operation"], limits=policy)
+                        tokens=tokens, cost_cny=estimated_cost,
+                        operation=self.event["operation"], limits=policy,
+                        directive_id=meta.get("directive") if guard is not None else None,
+                        guard=guard, agent_role=meta.get("agent_role"),
+                        count_only=guard is not None, guard_tokens=max_tokens)
             except BudgetExceeded:
                 raise
             except Exception as exc:

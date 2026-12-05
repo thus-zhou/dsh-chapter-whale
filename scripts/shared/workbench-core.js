@@ -1022,12 +1022,20 @@ const WorkbenchCore = (() => {
       }
     }
 
-    function emit(event) {
-      if (event && event.id !== null && event.id !== undefined) lastEventId = event.id;
-      try {
-        onEvent(event);
-      } catch (ignored) {
-        /* consumer error handlers must not kill the stream loop */
+    function consume(events, parser) {
+      for (let i = 0; i < events.length && !closed; i += 1) {
+        const event = events[i];
+        if (event.id !== null) lastEventId = event.id;
+        try {
+          onEvent(event);
+        } catch (ignored) {
+          /* consumer callbacks must not kill the stream loop */
+        }
+      }
+      if (closed) return;
+      if (parser.lastEventId !== null) lastEventId = parser.lastEventId;
+      if (respectRetryField && parser.retry !== null) {
+        serverRetry = Math.min(Math.max(0, parser.retry), maximumDelay);
       }
     }
 
@@ -1086,22 +1094,10 @@ const WorkbenchCore = (() => {
         reader = response.body.getReader();
         while (!closed) {
           const step = await reader.read();
-          if (step.done) break;
-          const events = parser.feed(step.value);
-          for (let i = 0; i < events.length; i += 1) emit(events[i]);
-          if (parser.lastEventId !== null) lastEventId = parser.lastEventId;
-          if (respectRetryField && parser.retry !== null) {
-            serverRetry = Math.min(Math.max(0, parser.retry), maximumDelay);
-          }
+          if (closed || step.done) break;
+          consume(parser.feed(step.value), parser);
         }
-        if (!closed) {
-          const tail = parser.flush();
-          for (let i = 0; i < tail.length; i += 1) emit(tail[i]);
-          if (parser.lastEventId !== null) lastEventId = parser.lastEventId;
-          if (respectRetryField && parser.retry !== null) {
-            serverRetry = Math.min(Math.max(0, parser.retry), maximumDelay);
-          }
-        }
+        if (!closed) consume(parser.flush(), parser);
       } catch (error) {
         if (!closed) report(error);
       } finally {
@@ -1123,7 +1119,7 @@ const WorkbenchCore = (() => {
       if (controller) controller.abort();
       if (reader) {
         try {
-          reader.cancel();
+          Promise.resolve(reader.cancel()).catch(() => {});
         } catch (ignored) {
           /* a reader already closed by the transport is fine */
         }

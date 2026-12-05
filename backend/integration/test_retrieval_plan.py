@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from integration import chapter_versions, memory_library, retrieval_plan as rp
 
@@ -10,6 +11,15 @@ BODY = "第{n}章\n\n雨停之后，林砚把伞收起来。\n\n钥匙在口袋�
 
 
 class RetrievalPlanTests(unittest.TestCase):
+    def test_explicit_trace_option_can_fall_back_after_trace_failure(self):
+        self.fact(title="钥匙", content="钥匙在口袋里")
+        with mock.patch.object(rp, "_write_trace", side_effect=OSError("fixture trace failure")) as trace:
+            response = rp.search(self.project, 5, "钥匙", trace=True)
+        self.assertEqual(response["mode"], "text_fallback")
+        self.assertEqual(response["fallback"]["reason"], "index_unavailable")
+        self.assertTrue(response["supplied"])
+        trace.assert_called_once()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

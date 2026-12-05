@@ -44,30 +44,24 @@ def _db_exists(project) -> bool:
     return wb.db_path(project).exists()
 
 
-def _is_readonly_error(exc: BaseException) -> bool:
-    text = str(exc).lower()
-    return any(token in text for token in
-               ("readonly", "read-only", "unable to open database", "permission denied", "locked"))
-
-
-def _ensure_readable(project) -> bool:
-    """Read paths must not create ``workbench.sqlite3`` (audit C3-04).
-
-    A read-only database returns empty data; a corrupt one is 503
-    ``db_unavailable`` instead of a fake "no reviews" dashboard (C4-05).
-    """
+def _stored_reviews(project, chapter=None) -> List[Dict[str, Any]]:
+    """Read the existing quality table without migrating older databases."""
     if not _db_exists(project):
-        return False
-    from integration import maintenance
+        return []
     try:
-        maintenance.ensure_schema(project)
-        wb.initialize(project)
-    except sqlite3.Error as exc:
-        if _is_readonly_error(exc):
-            return False
+        with wb.connect(project, readonly=True) as db:
+            exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quality_reviews'").fetchone()
+            if exists is None:
+                return []
+            if chapter is None:
+                rows = db.execute("SELECT * FROM quality_reviews ORDER BY id DESC")
+            else:
+                rows = db.execute("SELECT * FROM quality_reviews WHERE chapter_id=? ORDER BY id DESC",
+                                  (int(chapter),))
+            return [dict(row) for row in rows]
+    except (sqlite3.Error, OSError):
         raise QualityError("db_unavailable", status=503,
                            detail={"reason": "database_unavailable"}) from None
-    return True
 
 
 def _ensure_writable(project) -> None:
@@ -79,11 +73,12 @@ def _ensure_writable(project) -> None:
     wb.initialize(project)
 
 
-def _chapter_text(project, chapter: int) -> str:
-    path = versions.chapter_path(project, int(chapter))
-    if path is None:
-        raise QualityError("chapter_missing", status=404)
-    return path.read_bytes().decode("utf-8", errors="replace").lstrip("\ufeff")
+def _decode_chapter(raw: bytes) -> str:
+    return raw.decode("utf-8", errors="replace").lstrip("\ufeff")
+
+
+def _chapter_text(path: Path) -> str:
+    return _decode_chapter(path.read_bytes())
 
 
 def _clamp(value: float) -> float:
@@ -154,27 +149,60 @@ def _review_key(version_id: str, text: str) -> str:
     return "sha256:" + _content_sha(text)
 
 
-def _current_review_key(project, chapter: int) -> str:
-    current_id = str((versions.current_version(project, chapter) or {}).get("version_id") or "")
-    if current_id:
-        return current_id
+def _tracked_version(project, chapter: int, digest: str, *, index=None) -> str:
+    meta = versions.current_version(project, chapter, index=index) or {}
+    return str(meta.get("version_id") or "") if meta.get("sha256") == digest else ""
+
+
+def _current_review_identity(project, chapter: int, path: Path, index):
     try:
-        return _review_key("", _chapter_text(project, chapter))
-    except (QualityError, OSError):
-        return ""
+        raw = path.read_bytes()
+    except OSError:
+        return "", ""
+    digest = versions.raw_sha256(raw)
+    current_id = _tracked_version(project, chapter, digest, index=index)
+    return _review_key(current_id, _decode_chapter(raw)), digest
+
+
+def effective_review(rows, keys, digest, legacy_key):
+    """Choose the newest publication evidence for this exact body and version."""
+    legacy_seen = False
+    has_evidence = False
+    for row in rows:
+        if (not isinstance(row, dict) or row.get("evidence_sha256") == ""
+                or str(row.get("reviewer") or "").strip() in ("", "A-local")):
+            continue
+        has_evidence = True
+        stored = str(row.get("version_id") or "")
+        evidence = row.get("evidence_sha256")
+        if evidence and stored in keys and evidence == digest:
+            return row, has_evidence
+        if evidence is None and legacy_key and stored == legacy_key and not legacy_seen:
+            legacy_seen = True
+            if row.get("verdict") == "block":
+                return row, has_evidence
+    return None, has_evidence
 
 
 def review(project, chapter: int, *, judgments: Optional[Iterable[Dict[str, Any]]] = None,
-           reviewer: str = "auto", force: bool = False) -> Dict[str, Any]:
+           reviewer: str = "auto", force: bool = False,
+           expected_content_sha256: str = "", reviewed_sha256: str = "") -> Dict[str, Any]:
     chapter = int(chapter)
     if reviewer not in {"auto", "author"}:
         raise QualityError("invalid_reviewer")
     judgment_list = list(judgments) if judgments is not None else None
     if judgment_list is not None and len(judgment_list) > 8:
         raise QualityError("too_many_reviewers")
-    text = _chapter_text(project, chapter)
-    meta = versions.current_version(project, chapter) or {}
-    version_id = str(meta.get("version_id") or "")
+    path = versions.chapter_path(project, chapter)
+    if path is None:
+        raise QualityError("chapter_missing", status=404)
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if ((expected_content_sha256 and expected_content_sha256 != digest)
+            or (reviewed_sha256 and (judgment_list is None or reviewed_sha256 != digest))):
+        raise QualityError("chapter_changed", status=409)
+    text = _decode_chapter(raw)
+    version_id = _tracked_version(project, chapter, digest)
     review_key = _review_key(version_id, text)
     # 审计 C-02：chapter_uid 在写事务之前解析，避免嵌套 BEGIN IMMEDIATE。
     chapter_uid = wb.chapter_uid(project, chapter)
@@ -184,6 +212,9 @@ def review(project, chapter: int, *, judgments: Optional[Iterable[Dict[str, Any]
     fused = fuse(rows)
     _ensure_writable(project)
     stored_reviewer = reviewer if judgment_list is not None else "A-local"
+    evidence = reviewed_sha256
+    if judgment_list is not None and fused["verdict"] == "block":
+        evidence = evidence or expected_content_sha256
     # 审计 C-25：传了 judgments 就是 B 轨，与 reviewer 名字无关。
     track = "B" if judgment_list is not None else "A"
     with wb.write_tx(project) as db:
@@ -195,39 +226,39 @@ def review(project, chapter: int, *, judgments: Optional[Iterable[Dict[str, Any]
                 raise QualityError("auto_review_limit", status=409,
                                    detail={"max_auto_reviews": MAX_AUTO_REVIEWS})
         db.execute("INSERT INTO quality_reviews(chapter_id, chapter_uid, version_id, reviewer, "
-                   "scores_json, total, verdict, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                   "scores_json, evidence_sha256, total, verdict, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
                    (chapter, chapter_uid, review_key, stored_reviewer,
-                    json.dumps(fused["scores"], ensure_ascii=False), fused["total"],
+                    json.dumps(fused["scores"], ensure_ascii=False), evidence or "", fused["total"],
                     fused["verdict"], _now()))
     return {"status": "reviewed", "chapter_id": chapter, "version_id": version_id,
             "review_key": review_key, **fused, "track": track}
 
 
 def history(project, chapter: int) -> List[Dict[str, Any]]:
-    if not _ensure_readable(project):
-        return []
-    with wb.connect(project) as db:
-        rows = db.execute("SELECT * FROM quality_reviews WHERE chapter_id=? ORDER BY id DESC",
-                          (int(chapter),)).fetchall()
-    result = []
-    for row in rows:
-        item = dict(row)
+    rows = _stored_reviews(project, chapter)
+    for item in rows:
         try:
-            item["scores"] = json.loads(item.pop("scores_json"))
-        except ValueError:
+            item["scores"] = json.loads(item.pop("scores_json", "{}"))
+        except (TypeError, ValueError):
             item["scores"] = {}
-        result.append(item)
-    return result
+    return rows
+
+
+def clear_veto(project, chapter: int, *, chapter_uid: str, version_id: str, digest: str) -> None:
+    """Record an explicit author decision for the exact confirmed version."""
+    _ensure_writable(project)
+    with wb.write_tx(project) as db:
+        db.execute("INSERT INTO quality_reviews(chapter_id, chapter_uid, version_id, reviewer, "
+                   "scores_json, evidence_sha256, total, verdict, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                   (chapter, chapter_uid, version_id, "author", "{}", digest, 0, "veto_cleared", _now()))
 
 
 def dashboard(project, *, limit: int = 200, offset: int = 0) -> Dict[str, Any]:
     mapping = versions.chapter_map(project)
-    latest = {}
-    # 审计 C3-04：只读项目/未初始化作品只返回纯文件计算结果，绝不建库。
-    if _ensure_readable(project):
-        with wb.connect(project) as db:
-            for row in db.execute("SELECT * FROM quality_reviews ORDER BY id"):
-                latest[int(row["chapter_id"])] = dict(row)
+    history_by_chapter = {}
+    for row in _stored_reviews(project):
+        history_by_chapter.setdefault(int(row["chapter_id"]), []).append(row)
+    index = versions.load_index(project) if history_by_chapter else None
     order = sorted(mapping)
     total_chapters = len(order)
     offset = max(0, int(offset))
@@ -235,27 +266,37 @@ def dashboard(project, *, limit: int = 200, offset: int = 0) -> Dict[str, Any]:
     # 审计 C3-27：averages/reviewed 必须是全书聚合，不能随分页窗口变化。
     # stale 判定对全书只做一次，窗口渲染直接复用。
     stale_by_chapter: Dict[int, bool] = {}
+    effective_by_chapter = {}
     b_track_rows = []
     local_checked = 0
     b_track_reviewed = 0
     passed_count = 0
     blocked_count = 0
     revise_count = 0
+    effective_counts = {"pass": 0, "block": 0, "revise": 0}
     for chapter in order:
-        row = latest.get(chapter)
-        if not row:
+        rows = history_by_chapter.get(chapter)
+        if not rows:
             continue
+        row = rows[0]
         stored_key = str(row.get("version_id") or "")
-        current_key = _current_review_key(project, chapter)
-        stale = bool(current_key and stored_key != current_key)
+        current_key, digest = _current_review_identity(project, chapter, mapping[chapter], index)
+        effective, _ = effective_review(rows, {current_key, "sha256:" + digest}, digest, current_key)
+        verdict = (effective or {}).get("verdict")
+        effective_by_chapter[chapter] = verdict
+        if verdict in effective_counts:
+            effective_counts[verdict] += 1
+        stale = not current_key or stored_key != current_key
         stale_by_chapter[chapter] = stale
         if not stale:
             reviewer_name = str(row.get("reviewer") or "").strip()
             if reviewer_name in ("", "A-local"):
                 local_checked += 1
                 continue
-            b_track_reviewed += 1
             verdict_val = str(row.get("verdict") or "")
+            if verdict_val == "veto_cleared":
+                continue
+            b_track_reviewed += 1
             if verdict_val == "pass":
                 passed_count += 1
             elif verdict_val == "block":
@@ -271,14 +312,17 @@ def dashboard(project, *, limit: int = 200, offset: int = 0) -> Dict[str, Any]:
     window = order[offset:offset + limit]
     chapters = []
     for chapter in window:
-        row = latest.get(chapter)
+        rows = history_by_chapter.get(chapter)
+        row = rows[0] if rows else None
         item = {"chapter_id": chapter, "title": versions.parse_chapter_name(mapping[chapter].name)[1]}
+        item["effective_verdict"] = effective_by_chapter.get(chapter)
         if row:
             try:
                 item["scores"] = json.loads(row["scores_json"])
             except ValueError:
                 item["scores"] = {}
-            item.update({"total": row["total"], "verdict": row["verdict"],
+            item.update({"total": None if row["verdict"] == "veto_cleared" else row["total"],
+                         "verdict": row["verdict"],
                          "reviewed_at": row["created_at"], "version_id": row["version_id"],
                          "review_key": row["version_id"]})
             # 审计 C-12：无版本章节用正文哈希比较，重写后必须显示 stale。
@@ -287,7 +331,7 @@ def dashboard(project, *, limit: int = 200, offset: int = 0) -> Dict[str, Any]:
                 item["verdict"] = "stale"
         else:
             try:
-                item["scores"] = local_scores(_chapter_text(project, chapter))
+                item["scores"] = local_scores(_chapter_text(mapping[chapter]))
                 item["total"] = round(sum(item["scores"][dim] * WEIGHTS[dim] for dim in DIMENSIONS), 2)
                 item["verdict"] = "unreviewed"
             except (QualityError, OSError):
@@ -307,6 +351,7 @@ def dashboard(project, *, limit: int = 200, offset: int = 0) -> Dict[str, Any]:
             "reviewed": b_track_reviewed, "b_track_reviewed": b_track_reviewed,
             "local_checked": local_checked, "passed": passed_count,
             "blocked": blocked_count, "revise": revise_count,
+            "effective_verdict_counts": effective_counts,
             "unreviewed": max(0, total_chapters - b_track_reviewed),
             "total": total_chapters, "total_chapters": total_chapters,
             "returned": len(chapters), "offset": offset, "limit": limit,

@@ -5,13 +5,17 @@ import json
 import os
 import sqlite3
 import stat
+import sys
 import tempfile
+import threading
 import types
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
 from unittest import mock
 
+from integration import chapter_editor, chapter_versions
 from integration import transaction_journal as journal
 
 
@@ -136,6 +140,74 @@ class TransactionJournalTest(JournalCase):
             journal.prepare(self.root, [{"kind": "write", "path": "正文/第1章.md",
                                          "content": "B"}], tx_id="fixed001")
         self.assertEqual(caught.exception.code, "tx_exists")
+
+    def test_concurrent_prepare_cannot_confirm_different_bytes_for_one_id(self):
+        wait_started, release = threading.Event(), threading.Event()
+        atomic_write = journal._atomic_write_bytes
+
+        def pause_first_staging(path, data):
+            if Path(path).name == "step_000.bin" and data == b"first":
+                wait_started.set()
+                if not release.wait(20):
+                    raise AssertionError("fixture did not release first staging")
+            return atomic_write(path, data)
+
+        def prepare(content):
+            return journal.prepare(self.root, [{"kind": "write", "path": "正文/第1章.md",
+                                                 "content": content}], tx_id="shared")
+
+        with mock.patch.object(journal, "_atomic_write_bytes", side_effect=pause_first_staging):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(prepare, "first")
+                second = None
+                try:
+                    self.assertTrue(wait_started.wait(10))
+                    second = pool.submit(prepare, "second")
+                    try:
+                        second.exception(timeout=1)
+                    except FutureTimeout:
+                        pass
+                finally:
+                    release.set()
+                self.assertEqual(first.result(timeout=20), "shared")
+                with self.assertRaises(journal.TransactionConflict) as caught:
+                    second.result(timeout=20)
+                self.assertEqual(caught.exception.code, "tx_exists")
+        self.assertEqual(journal.apply(self.root, "shared")["state"], "done")
+        self.assertEqual((self.root / "正文" / "第1章.md").read_bytes(), b"first")
+
+    def test_concurrent_apply_cannot_reopen_a_completed_transaction(self):
+        tx_id = journal.prepare(self.root, [{"kind": "write", "path": "正文/第1章.md", "content": "body"}])
+        paused, release = threading.Event(), threading.Event()
+        apply_step = journal._apply_step
+
+        def fail_first(project, record, step):
+            if not paused.is_set():
+                paused.set()
+                if not release.wait(20):
+                    raise AssertionError("fixture did not release first apply")
+                raise OSError("fixture first apply failed")
+            return apply_step(project, record, step)
+
+        with mock.patch.object(journal, "_apply_step", side_effect=fail_first):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(journal.apply, self.root, tx_id)
+                second = None
+                try:
+                    self.assertTrue(paused.wait(10))
+                    second = pool.submit(journal.apply, self.root, tx_id)
+                    try:
+                        second.exception(timeout=1)
+                    except FutureTimeout:
+                        pass
+                finally:
+                    release.set()
+                with self.assertRaisesRegex(journal.TransactionConflict, "fixture first apply failed"):
+                    first.result(timeout=20)
+                self.assertEqual(second.result(timeout=20)["state"], "done")
+        self.assertEqual(journal.pending(self.root), [])
+        self.assertFalse(journal.apply(self.root, tx_id)["applied"])
+        self.assertEqual((self.root / "正文" / "第1章.md").read_bytes(), b"body")
 
     def test_apply_trusts_only_tx_record_not_index_json(self):
         chapter = self.root / "正文" / "第1章-标题.md"
@@ -289,6 +361,90 @@ class TransactionJournalTest(JournalCase):
         self.assertTrue(source.exists())
         self.assertFalse(target.exists())
 
+    def test_transaction_rename_preserves_an_independent_equal_target(self):
+        source = self.root / "正文" / "源.md"
+        target = source.with_name("目标.md")
+        source.write_bytes(b"same")
+        target.write_bytes(b"same")
+        tx_id = journal.prepare(self.root, [{"kind": "rename", "from_path": "正文/源.md",
+                                            "to_path": "正文/目标.md"}])
+        result, = journal.recover(self.root)
+        self.assertEqual(result["tx_id"], tx_id)
+        self.assertEqual((result["action"], result.get("error")), ("conflict", "target_exists"))
+        self.assertEqual(source.read_bytes(), b"same")
+        self.assertEqual(target.read_bytes(), b"same")
+
+    def test_transaction_rename_keeps_target_that_appears_during_rename(self):
+        source = self.root / "正文" / "源.md"
+        target = source.with_name("目标.md")
+        source.write_bytes(b"source")
+        tx_id = journal.prepare(self.root, [{"kind": "rename", "from_path": "正文/源.md",
+                                            "to_path": "正文/目标.md"}])
+        file_sha = journal._file_sha
+
+        def update_target(path):
+            digest = file_sha(path)
+            if Path(path) == target and digest is None:
+                target.write_bytes(b"independent")
+            return digest
+
+        with mock.patch.object(journal, "_file_sha", side_effect=update_target):
+            result, = journal.recover(self.root)
+        self.assertEqual(result["tx_id"], tx_id)
+        self.assertEqual((result["action"], result.get("error")), ("conflict", "target_exists"))
+        self.assertEqual(source.read_bytes(), b"source")
+        self.assertEqual(target.read_bytes(), b"independent")
+
+    def test_transaction_rename_changes_case_without_deleting_the_source(self):
+        source = self.root / "正文" / "Title.md"
+        source.write_bytes(b"body")
+        result = journal.rename(self.root, "正文/Title.md", "正文/title.md")
+        self.assertEqual(result["state"], "done")
+        self.assertEqual([file.name for file in source.parent.iterdir()], ["title.md"])
+        self.assertEqual((source.parent / "title.md").read_bytes(), b"body")
+
+    @unittest.skipIf(os.name == "nt", "Windows moves files without linking")
+    def test_transaction_rename_recovers_an_existing_link_to_its_source(self):
+        source = self.root / "正文" / "源.md"
+        target = source.with_name("目标.md")
+        source.write_bytes(b"body")
+        tx_id = journal.prepare(self.root, [{"kind": "rename", "from_path": "正文/源.md",
+                                            "to_path": "正文/目标.md"}])
+        os.link(source, target)
+        result, = journal.recover(self.root)
+        self.assertEqual(result["tx_id"], tx_id)
+        self.assertEqual(result["action"], "applied")
+        self.assertFalse(source.exists())
+        self.assertEqual(target.read_bytes(), b"body")
+
+    @unittest.skipIf(os.name == "nt", "Windows moves files without linking")
+    def test_atomic_snapshot_write_does_not_use_overwriting_fallback(self):
+        target = self.root / ".webnovel" / "snapshot.json"
+        with (mock.patch.object(journal.os, "link", side_effect=OSError(errno.ENOTSUP, "fixture no hard links")),
+              mock.patch.object(journal, "_rename_posix_exclusive", return_value=False)):
+            with self.assertRaises(OSError) as caught:
+                journal._create_bytes_exclusive(target, b"snapshot")
+        self.assertEqual(caught.exception.errno, errno.ENOTSUP)
+        self.assertFalse(target.exists())
+        self.assertEqual(list(target.parent.glob("snapshot.json.*.tmp")), [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") or sys.platform == "darwin",
+                         "Linux or macOS native rename API")
+    def test_native_rename_handles_unsupported_links_without_overwriting(self):
+        source = self.root / "正文" / "源.md"
+        target = source.with_name("目标.md")
+        source.write_bytes(b"first version")
+        unsupported = OSError(errno.ENOTSUP, "fixture no hard links")
+        with mock.patch.object(journal.os, "link", side_effect=unsupported):
+            journal.rename_no_replace(source, target)
+            self.assertFalse(source.exists())
+            self.assertEqual(target.read_bytes(), b"first version")
+            source.write_bytes(b"another version")
+            with self.assertRaises(FileExistsError):
+                journal.rename_no_replace(source, target)
+        self.assertEqual(source.read_bytes(), b"another version")
+        self.assertEqual(target.read_bytes(), b"first version")
+
     def test_rename_and_delete_convenience(self):
         (self.root / "正文" / "旧名.md").write_text("正文", encoding="utf-8")
         renamed = journal.rename(self.root, "正文/旧名.md", "正文/新名.md")
@@ -420,6 +576,188 @@ class BackupBarrierTest(JournalCase):
         (self.root / ".webnovel" / "story_plan_meta.json").write_text("{}", encoding="utf-8")
         write_sqlite(self.root / ".webnovel" / "workbench.sqlite3", 7)
         return self.root
+
+    def write_annotation_reference(self, digest):
+        database = self.root / ".webnovel" / "workbench.sqlite3"
+        connection = sqlite3.connect(database)
+        try:
+            connection.execute("CREATE TABLE annotations (anchor_json TEXT)")
+            connection.execute("INSERT INTO annotations VALUES (?)",
+                               (json.dumps({"base_snapshot_id": digest}),))
+            connection.commit()
+        finally:
+            connection.close()
+
+    def test_backup_rejects_missing_workbench_annotation_snapshot(self):
+        digest = "a" * 64
+        self.write_annotation_reference(digest)
+        destination = self.folder / "backup"
+        journal.backup(self.root, destination)
+        checked = journal.inspect_backup(destination)
+        self.assertFalse(checked["manifest"]["evidence_consistency"]["ok"])
+        self.assertIn(f"annotation_snapshot_missing:{digest}", checked["problems"])
+        self.assertFalse(checked["valid"])
+        with self.assertRaisesRegex(journal.TransactionConflict, "backup_corrupt"):
+            journal.restore_backup(self.root, destination)
+
+    def test_backup_recopies_workbench_snapshot_created_during_sqlite_copy(self):
+        snapshot = b"annotation source"
+        digest = hashlib.sha256(snapshot).hexdigest()
+        source = self.root / ".webnovel" / "snapshots" / f"{digest}.txt"
+        self.write_annotation_reference(digest)
+        destination = self.folder / "backup"
+        sqlite_backup = journal._sqlite_backup
+
+        def late_snapshot(database, target):
+            source.parent.mkdir()
+            source.write_bytes(snapshot)
+            return sqlite_backup(database, target)
+
+        with mock.patch.object(journal, "_sqlite_backup", side_effect=late_snapshot):
+            journal.backup(self.root, destination)
+        checked = journal.inspect_backup(destination)
+        self.assertTrue(checked["valid"], checked["problems"])
+        self.assertEqual(checked["manifest"]["evidence_consistency"]["snapshots"], 1)
+        self.assertEqual((destination / source.relative_to(self.root)).read_bytes(), snapshot)
+
+    def test_backup_validates_historical_objects_without_a_current_version(self):
+        digest = "b" * 64
+        index = self.root / ".webnovel" / "chapter_versions" / "index.json"
+        index.write_text(json.dumps({"chapters": {"1": {"versions": [{"sha256": digest}]}}}), encoding="utf-8")
+        destination = self.folder / "backup"
+        journal.backup(self.root, destination)
+        checked = journal.inspect_backup(destination)
+        self.assertFalse(checked["valid"])
+        self.assertIn(f"index_object_missing:1:{digest}", checked["problems"])
+
+    def test_backup_keeps_each_live_file_for_a_duplicate_chapter(self):
+        chapter_versions.write_chapter(self.root, 1, "正式正文\n", title="A", op_id="seed", allow_new=True)
+        indexed = self.root / "正文" / "第1章-A.md"
+        duplicate = indexed.with_name("第1章-Z.md")
+        duplicate.write_bytes(b"independent copy")
+        destination = self.folder / "backup"
+
+        journal.backup(self.root, destination)
+
+        self.assertEqual((destination / indexed.relative_to(self.root)).read_bytes(), indexed.read_bytes())
+        self.assertEqual((destination / duplicate.relative_to(self.root)).read_bytes(), b"independent copy")
+        checked = journal.inspect_backup(destination)
+        self.assertIn("index_body_duplicate:1", checked["problems"])
+        self.assertFalse(checked["valid"])
+
+    def test_backup_handles_an_uppercase_markdown_filename(self):
+        chapter_versions.write_chapter(self.root, 1, "正式正文\n", title="A", op_id="seed", allow_new=True)
+        indexed = self.root / "正文" / "第1章-A.md"
+        uppercase = indexed.with_suffix(".MD")
+        indexed.rename(uppercase)
+        destination = self.folder / "backup"
+
+        journal.backup(self.root, destination)
+
+        checked = journal.inspect_backup(destination)
+        self.assertTrue(checked["manifest"]["chapter_versions_consistency"]["ok"])
+        self.assertTrue(checked["valid"], checked["problems"])
+        self.assertEqual((destination / uppercase.relative_to(self.root)).read_bytes(), uppercase.read_bytes())
+
+    def test_backup_validates_unattributed_legacy_originals(self):
+        originals = self.root / ".webnovel" / "originals"
+        originals.mkdir()
+        (originals / "legacy.md").write_bytes(b"older material")
+        original, = chapter_versions.adopt_originals(self.root)
+        digest = original["sha256"]
+        (chapter_versions.store_root(self.root) / "objects" / f"{digest}.txt").unlink()
+        destination = self.folder / "backup"
+
+        journal.backup(self.root, destination)
+        checked = journal.inspect_backup(destination)
+        self.assertFalse(checked["valid"])
+        self.assertIn(f"index_object_missing:unattributed:{digest}", checked["problems"])
+
+    def test_backup_rejects_trash_whose_older_version_no_longer_exists(self):
+        first = chapter_versions.write_chapter(self.root, 1, "旧稿\n", title="开端", op_id="first", allow_new=True)
+        latest = chapter_versions.write_chapter(self.root, 1, "当前稿\n", title="开端", op_id="latest")
+        deleted = chapter_editor.delete_chapter(self.root, 1, expected_version_id=latest["version_id"],
+                                                expected_content_sha256=latest["content_sha256"], op_id="delete")
+        digest = first["content_sha256"]
+        (chapter_versions.store_root(self.root) / "objects" / f"{digest}.txt").unlink()
+        destination = self.folder / "backup"
+
+        journal.backup(self.root, destination)
+        checked = journal.inspect_backup(destination)
+        self.assertFalse(checked["manifest"]["evidence_consistency"]["ok"])
+        self.assertFalse(checked["valid"])
+        self.assertIn(f"trash_object_missing:{deleted['trash_entry']}:{digest}", checked["problems"])
+
+    def test_backup_receipts_are_copied_with_the_backed_up_chapter_index(self):
+        first = chapter_versions.write_chapter(self.root, 1, "first", title="开端", op_id="first", allow_new=True)
+        receipts = self.root / ".webnovel" / "writer_receipts.json"
+
+        def save_receipt(commit):
+            journal._atomic_write_bytes(receipts, journal._json_bytes({
+                "1": {"sha256": commit["content_sha256"], "version_id": commit["version_id"],
+                      "review": {"success": True}},
+            }))
+
+        save_receipt(first)
+        reconcile = journal._reconcile_backup_index
+
+        def save_second_after_reconciliation(*args):
+            result = reconcile(*args)
+            second = chapter_versions.write_chapter(self.root, 1, "second", title="开端", op_id="second")
+            save_receipt(second)
+            return result
+
+        destination = self.folder / "backup"
+        with mock.patch.object(journal, "_reconcile_backup_index", side_effect=save_second_after_reconciliation):
+            journal.backup(self.root, destination)
+
+        captured = json.loads((destination / receipts.relative_to(self.root)).read_text(encoding="utf-8"))["1"]
+        self.assertEqual(captured["version_id"], first["version_id"])
+        self.assertEqual(captured["sha256"], first["content_sha256"])
+        self.assertEqual((destination / "正文" / "第1章-开端.md").read_bytes(), b"first")
+        self.assertTrue(journal.inspect_backup(destination)["valid"])
+
+    def test_inspection_rejects_a_receipt_from_a_later_backup_generation(self):
+        first = chapter_versions.write_chapter(self.root, 1, "first", title="开端", op_id="first", allow_new=True)
+        receipts = self.root / ".webnovel" / "writer_receipts.json"
+        receipts.write_bytes(journal._json_bytes({
+            "1": {"version_id": first["version_id"], "sha256": first["content_sha256"]},
+        }))
+        destination = self.folder / "backup"
+        journal.backup(self.root, destination)
+        second = chapter_versions.write_chapter(self.root, 1, "second", title="开端", op_id="second")
+        manifest_path = destination / "backup_manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        rel = receipts.relative_to(self.root).as_posix()
+        mixed = journal._json_bytes({
+            "1": {"version_id": second["version_id"], "sha256": second["content_sha256"]},
+        })
+        (destination / rel).write_bytes(mixed)
+        entry = next(row for row in manifest["files"] if row["path"] == rel)
+        entry.update(sha256=hashlib.sha256(mixed).hexdigest(), size=len(mixed))
+        manifest_path.write_bytes(journal._json_bytes(manifest))
+
+        checked = journal.inspect_backup(destination)
+        self.assertIn("receipt_version_unavailable:1", checked["problems"])
+        self.assertFalse(checked["valid"])
+        with self.assertRaisesRegex(journal.TransactionConflict, "receipt_version_unavailable"):
+            journal.restore_backup(self.root, destination)
+        self.assertEqual(chapter_versions.read_version(self.root, 1)["text"], "second")
+
+    def test_backup_keeps_a_receipt_for_an_included_older_version(self):
+        first = chapter_versions.write_chapter(self.root, 1, "first", title="开端", op_id="first", allow_new=True)
+        chapter_versions.write_chapter(self.root, 1, "second", title="开端", op_id="second")
+        receipts = self.root / ".webnovel" / "writer_receipts.json"
+        receipts.write_bytes(journal._json_bytes({
+            "1": {"version_id": first["version_id"], "sha256": first["content_sha256"]},
+        }))
+        destination = self.folder / "backup"
+
+        journal.backup(self.root, destination)
+
+        checked = journal.inspect_backup(destination)
+        self.assertTrue(checked["valid"], checked["problems"])
+        self.assertEqual((destination / receipts.relative_to(self.root)).read_bytes(), receipts.read_bytes())
 
     def test_backup_manifest_hashes_and_preview_restore(self):
         self.build_full_project()

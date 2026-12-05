@@ -1,6 +1,10 @@
 """ModelGateway：唯一出口、隐私域、op_id、空输出与诊断脱敏。"""
 import asyncio
+import json
+import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +13,7 @@ from unittest import mock
 from integration import costs
 from integration import free_pool
 from integration import model_gateway as mg
+from integration import model_roles
 from integration.provider_client import ProviderClient
 
 
@@ -54,6 +59,48 @@ class MeteredService(FakeService):
         meter.output(str(self.reply))
         meter.finish()
         return self.reply
+
+
+class RetryingService(FakeService):
+    async def chat(self, messages, **kwargs):
+        for attempt in (1, 2):
+            meter = costs.Attempt("https://api.example.com/v1", "m1",
+                                  {"messages": list(messages), "max_tokens": 10}, attempt)
+            self.calls.append(attempt)
+            if attempt == 2:
+                meter.completed = True
+                meter.output(self.reply)
+            meter.finish()
+        return self.reply
+
+
+class StructuredRoleOutputTests(unittest.TestCase):
+    def test_configured_credentials_are_removed_after_json_decoding(self):
+        credential = 'fixture-密钥-"\\end'
+        response = {"brief": [f"示例 {credential}", {credential: "保留"}], "count": 12}
+        service = FakeService(json.dumps(response, ensure_ascii=True))
+        config = {"api_key": "fixture-", "roles": {"A": {"api_key": credential}}}
+        with mock.patch.object(model_roles, "service", return_value=service):
+            result = asyncio.run(model_roles.json_call("A", "结构化回复", config))
+        self.assertEqual(result, {"brief": ["示例 [redacted]", {"[redacted]": "保留"}], "count": 12})
+
+    def test_legacy_environment_credential_is_removed_from_results(self):
+        credential = "fixture-env-only"
+        service = FakeService(json.dumps({"reason": credential}))
+        with mock.patch.dict(os.environ, {"AI_API_KEY": credential}), \
+                mock.patch.object(model_roles, "service", return_value=service):
+            result = asyncio.run(model_roles.json_call("E", "结构化回复", {}))
+        self.assertEqual(result, {"reason": "[redacted]"})
+
+    def test_invalid_optional_gate_environment_does_not_break_import(self):
+        env = {**os.environ, "NOVEL_HELPER_GATE_TIMEOUT": "", "NOVEL_HELPER_GATE_TOKENS": "unknown",
+               "NOVEL_HELPER_GATE_MEMORY_CHARS": "0"}
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", "from integration import model_roles as m;"
+             "print(m.GATE_TIMEOUT, m.GATE_MAX_TOKENS, m.GATE_MEMORY_CHARS)"],
+            cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "300 8192 0")
 
 
 class GatewayTest(unittest.TestCase):
@@ -269,6 +316,43 @@ class ProbeAuthorizationTest(unittest.TestCase):
             with costs.scope(stage="probe", project=str(self.book_a.resolve())):
                 client._choices([{"role": "user", "content": "密" * 2000}])
 
+    def test_case_distinct_projects_do_not_share_provider_or_pool_authorization(self):
+        other = self.root / self.book_a.name.upper()
+        other.mkdir(exist_ok=True)
+        if other.samefile(self.book_a):
+            self.skipTest("case-insensitive filesystem")
+        standard = ProviderClient("B", self.dsh_config(), object(), lambda binding: object())
+        provider = self.dsh_config()["providers"]["dsh"]
+        pool = free_pool.FreePoolClient("B", {"providers": {
+            "free-pool": {"base_url": "http://127.0.0.1:9/v1", "allowed_projects": [str(self.book_a)],
+                          "pool_members": [{"model_id": "first/free", "roles": ["B"]}]},
+            "ofm-standalone": {"base_url": "http://127.0.0.1:9/v1"},
+        }}, lambda binding: None)
+        with mock.patch("integration.ofm_runtime.ensure_started", return_value={"url": "http://127.0.0.1:9"}), \
+                mock.patch("integration.free_channels.ofm_token_saver_enabled", return_value=False):
+            with costs.scope(project=str(self.book_a), stage="probe"):
+                standard._authorize_project(provider, [], "project denied")
+                self.assertEqual(pool._choices([])[0], str(self.book_a))
+            with costs.scope(project=str(other), stage="probe"):
+                with self.assertRaisesRegex(ValueError, "project denied"):
+                    standard._authorize_project(provider, [], "project denied")
+                with self.assertRaisesRegex(ValueError, "未授权"):
+                    pool._choices([])
+
+    def test_free_pool_probe_size_includes_tools(self):
+        pool = free_pool.FreePoolClient("B", {"providers": {
+            "free-pool": {"base_url": "http://127.0.0.1:9/v1",
+                          "pool_members": [{"model_id": "first/free", "roles": ["B"]}]},
+            "ofm-standalone": {"base_url": "http://127.0.0.1:9/v1"},
+        }}, lambda binding: None)
+        with mock.patch("integration.ofm_runtime.ensure_started", return_value={"url": "http://127.0.0.1:9"}), \
+                mock.patch("integration.free_channels.ofm_token_saver_enabled", return_value=False), \
+                mock.patch.object(pool, "_client") as call, costs.scope(stage="probe"):
+            with self.assertRaisesRegex(ValueError, "小型探测请求"):
+                asyncio.run(pool.chat_with_tools([{"role": "user", "content": "检测"}],
+                                                [{"description": "字段" * 1000}]))
+        call.assert_not_called()
+
     def test_gateway_guard_without_directive_is_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
             gateway = mg.ModelGateway(config=config(),
@@ -349,6 +433,56 @@ class AuditBGatewayTest(unittest.TestCase):
                                     directive_guard={"budget_cap_cny": "2"})
             self.assertEqual(caught.exception.detail["limit"], "budget_cap_cny")
 
+    def test_network_retries_use_the_directive_call_and_cost_limits(self):
+        for guard, max_attempts, expected_limit in (
+            ({"max_calls": 1}, [1], "max_calls"),
+            ({"budget_cap_cny": "1"}, [1], "budget_cap_cny"),
+            ({"max_calls": 2}, [1, 2], None),
+            ({"budget_cap_cny": "2"}, [1, 2], None),
+        ):
+            with self.subTest(guard=guard), tempfile.TemporaryDirectory() as folder:
+                db = Path(folder) / "costs.sqlite3"
+                service = RetryingService("ok")
+                gateway = mg.ModelGateway(config=config(), db_path=db, project=folder,
+                                          service_factory=lambda role, cfg: service)
+                def invoke():
+                    price = {"input": "0", "output": "100000", "cached": "0", "currency": "CNY"}
+                    with costs.scope(provider_price=price):
+                        return gateway.invoke_sync(
+                            "E", [{"role": "user", "content": "x"}], op_id="amendment",
+                            directive_id="directive", directive_guard=guard, max_tokens=10)
+                if expected_limit:
+                    with self.assertRaises(costs.BudgetExceeded) as caught:
+                        invoke()
+                    self.assertEqual(caught.exception.detail["limit"], expected_limit)
+                else:
+                    self.assertEqual(invoke(), "ok")
+                self.assertEqual(service.calls, max_attempts)
+                self.assertEqual(costs.directive_usage(db, "directive")["attempts"],
+                                 len(service.calls))
+                self.assertEqual(costs.ledger_gaps(db), 0)
+
+    def test_guarded_request_uses_the_legacy_provider_rate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "costs.sqlite3"
+            settings = config()
+            settings["providers"]["p1"]["legacy_pricing"] = True
+            settings["resource_limits"] = {"project_cost_cny": "0.50", "unknown_reserve_cny": "1"}
+            costs.save_prices(db, {"revision": 0, "rates": [
+                {"base_url": "https://api.example.com/v1", "model": "m1",
+                 "input_per_million": "1", "output_per_million": "1"}]})
+            service = MeteredService("ok")
+            gateway = mg.ModelGateway(
+                config=settings, db_path=db, project=folder,
+                service_factory=lambda role, cfg: ProviderClient(role, cfg, service, lambda binding: service))
+            self.assertEqual(gateway.invoke_sync(
+                "E", [{"role": "user", "content": "x"}], op_id="amend-legacy", max_tokens=10,
+                directive_id="legacy", directive_guard={"max_calls": 1}), "ok")
+            self.assertEqual(len(service.calls), 1)
+            self.assertEqual(costs.directive_usage(db, "legacy")["attempts"], 1)
+            events = costs.event_rows(db, project=folder)
+            self.assertEqual(events[0]["price"]["input"], "1")
+
     def test_gateway_and_attempt_share_one_request_budget_row(self):
         # B3-10: one logical call used to consume two request_budget rows
         # (gateway count-only + AIService Attempt), halving the daily limit.
@@ -375,6 +509,34 @@ class AuditBGatewayTest(unittest.TestCase):
                                     op_id="single-3", directive_id="dir_single",
                                     directive_guard={"max_calls": 2})
             self.assertEqual(caught.exception.detail["limit"], "max_calls")
+
+    def test_directive_request_respects_the_workspace_token_cap_before_invoking(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = Path(folder) / "costs.sqlite3"
+            service = MeteredService("fixture")
+            settings = {**config(), "resource_policy": {"request_tokens": 0}}
+            gateway = mg.ModelGateway(config=settings, service_factory=lambda *_: service, db_path=ledger)
+            with self.assertRaises(costs.BudgetExceeded) as error:
+                gateway.invoke_sync("C", [{"role": "user", "content": "fixture"}],
+                                    op_id="cap", directive_id="directive", directive_guard={"max_calls": 2})
+            self.assertEqual(error.exception.detail["limit"], "request_tokens")
+            self.assertEqual(service.calls, [])
+            self.assertEqual(costs.directive_usage(ledger, "directive")["attempts"], 0)
+
+    def test_larger_provider_request_rechecks_the_workspace_budget(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = Path(folder) / "costs.sqlite3"
+            service = MeteredService("fixture")
+            messages = [{"role": "user", "content": "fixture"}]
+            settings = {**config(), "resource_policy": {"request_tokens": costs.estimate(messages) + 1}}
+            gateway = mg.ModelGateway(config=settings, service_factory=lambda *_: service, db_path=ledger)
+            with self.assertRaises(costs.BudgetExceeded) as error:
+                gateway.invoke_sync("C", messages, max_tokens=1, op_id="adopt",
+                                    directive_id="directive", directive_guard={"max_calls": 2})
+            self.assertEqual(error.exception.detail["limit"], "request_tokens")
+            self.assertEqual(service.meters, [])
+            self.assertEqual(costs.directive_usage(ledger, "directive")["states"]["released"], 1)
+            self.assertEqual(costs.event_rows(ledger), [])
 
     def test_annotation_prompt_escapes_inner_closing_tags(self):
         service = FakeService("<replacement>改好了</replacement>")

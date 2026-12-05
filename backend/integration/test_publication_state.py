@@ -159,6 +159,84 @@ class BridgeStageReceiptTest(unittest.TestCase):
         self.staged = bridge.stage_project(self.project, "测试书")
         self.assertEqual(self.staged["staged_count"], 2)
 
+    def archive(self, text, *, account="archived-account", title="开端"):
+        path = bridge.UPLOADED_ROOT / "测试书" / "001 第1章 开端.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+        bridge.atomic_json(bridge.journal_path(path), {
+            "schema": 1, "state": "platform_confirmed", "platform_status": "已发布",
+            "verification": "chapter_list_and_body", "verified_at": "2026-12-05T00:00:00+08:00",
+            "account": account, "book": "测试书", "book_url": "https://fanqienovel.com/fixture",
+            "chapter_id": 1, "title": title, "file_sha256": digest_file(path),
+        })
+        return path
+
+    def test_archive_backfill_requires_exported_body_match(self):
+        path = self.archive("已发布的是另一段正文。\n")
+        result = bridge.stage_project(self.project, "测试书", selected_ids={1})
+        self.assertEqual(result["skipped"][0]["uploaded_path"], str(path))
+        self.assertEqual(result["skipped"][0]["publication_state"]["reason"], "archive_body_mismatch")
+        self.assertNotIn("published_sha256", publication_state.chapter_receipt(self.project, 1))
+
+    def test_matching_archive_preview_is_read_only_then_records_real_account(self):
+        markdown = cv.chapter_path(self.project, 1).read_text(encoding="utf-8")
+        self.archive(bridge.markdown_to_plaintext(markdown, 1))
+        before = publication_state.receipts_path(self.project).read_bytes()
+        preview = bridge.stage_project(self.project, "测试书", selected_ids={1}, dry_run=True)
+        self.assertEqual(preview["skipped"][0]["status"], "published")
+        self.assertEqual(publication_state.receipts_path(self.project).read_bytes(), before)
+
+        bridge.stage_project(self.project, "测试书", selected_ids={1})
+        receipt = publication_state.chapter_receipt(self.project, 1)
+        self.assertEqual(receipt["published_sha256"], _disk_sha(self.project, 1))
+        self.assertEqual(receipt["publish"]["account"], "archived-account")
+
+    def test_foreign_account_archive_does_not_set_published_receipt(self):
+        markdown = cv.chapter_path(self.project, 1).read_text(encoding="utf-8")
+        self.archive(bridge.markdown_to_plaintext(markdown, 1), account="other-account")
+        manifest = bridge.load_manifest()
+        manifest["books"]["测试书"]["account"] = "current-account"
+        bridge.save_manifest(manifest)
+        result = bridge.stage_project(self.project, "测试书", selected_ids={1})
+        self.assertEqual(result["skipped"][0]["status"], "archive_unverified")
+        self.assertNotIn("published_sha256", publication_state.chapter_receipt(self.project, 1))
+
+    def test_archive_with_previous_title_does_not_mark_current_version_published(self):
+        markdown = cv.chapter_path(self.project, 1).read_text(encoding="utf-8")
+        self.archive(bridge.markdown_to_plaintext(markdown, 1), title="旧标题")
+        result = bridge.stage_project(self.project, "测试书", selected_ids={1})
+        self.assertEqual(result["skipped"][0]["publication_state"]["reason"], "archive_title_mismatch")
+        self.assertNotIn("published_sha256", publication_state.chapter_receipt(self.project, 1))
+
+    def test_staging_does_not_bind_old_text_to_later_disk_bytes(self):
+        other = self.root / "other"
+        body_dir = other / "正文"
+        body_dir.mkdir(parents=True)
+        source = body_dir / "第1章-开端.MD"
+        source.write_text("排队时读到的正文。\n", encoding="utf-8", newline="\n")
+        original_sha = digest_file(source)
+        render = bridge.markdown_to_plaintext
+
+        def edit_after_read(markdown, chapter):
+            source.write_text("作者随后改写的正文。\n", encoding="utf-8", newline="\n")
+            return render(markdown, chapter)
+
+        with patch.object(bridge, "markdown_to_plaintext", side_effect=edit_after_read):
+            result = bridge.stage_project(other, "另一本")
+        self.assertEqual(result["staged"][0]["source_sha256"], original_sha)
+        self.assertFalse(result["publication_receipts"][0]["recorded"])
+
+    def test_chapter_scans_include_uppercase_files_and_ignore_directories(self):
+        body_dir = self.project / "正文"
+        (body_dir / "第3章-外部导入.MD").write_text("已有正文", encoding="utf-8")
+        (body_dir / "第10章-同名目录.md").mkdir()
+        archive_dir = bridge.UPLOADED_ROOT / "测试书"
+        archive_dir.mkdir(parents=True)
+        (archive_dir / "第4章-历史章节.TXT").write_text("旧正文", encoding="utf-8")
+        (archive_dir / "第11章-也是目录.txt").mkdir()
+        self.assertEqual([item[1] for item in bridge.iter_source_chapters(self.project)], [1, 2, 3])
+        self.assertEqual(list(bridge.archived_chapters(archive_dir)), [4])
+
     def test_stage_writes_staged_receipts(self):
         receipts = publication_state.load_receipts(self.project)
         for number in ("1", "2"):

@@ -309,13 +309,13 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
     @guard
     def commit_task(identity: str, task_id: str, data: dict | None = None):
         body = data or {}
-        return concurrent_engine.begin_commit(_book(identity), task_id, _owner(body))
+        return concurrent_engine.begin_commit(_book(identity), task_id, _owner(body), pause_path=pause_path)
 
     @app.post("/api/projects/{identity}/tasks/{task_id}/complete")
     @guard
     def complete_task(identity: str, task_id: str, data: dict | None = None):
         body = data or {}
-        return concurrent_engine.complete(_book(identity), task_id, owner=_owner(body))
+        return concurrent_engine.complete(_book(identity), task_id, owner=_owner(body), pause_path=pause_path)
 
     @app.post("/api/projects/{identity}/tasks/{task_id}/fail")
     @guard
@@ -427,9 +427,13 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
     @guard
     def quality_review(identity: str, chapter: int, data: dict | None = None):
         body = data or {}
+        expected_sha = str(body.get("expected_content_sha256") or "")
+        if body.get("judgments") is not None and not expected_sha:
+            raise quality.QualityError("review_binding_required", status=400)
         return quality.review(_book(identity), int(chapter), judgments=body.get("judgments"),
                               reviewer=str(body.get("reviewer") or "auto"),
-                              force=_bool(body, "force", False))
+                              force=_bool(body, "force", False),
+                              expected_content_sha256=expected_sha)
 
     # --------------------------------------------------------- diagnostics
     @app.get("/api/system/diagnostics")

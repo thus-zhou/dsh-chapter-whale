@@ -1,7 +1,9 @@
 """三层批注：锚点、XML 防截断、分诊、A/B 与逐块采纳/撤销。"""
 import json
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -116,6 +118,167 @@ class RunApplyUndoTest(unittest.TestCase):
             "scope": "selection", "instruction": "改得更克制", "against": "version",
             "anchor": anchor_for(text, quote)})["id"]
 
+    def test_annotation_operation_id_is_bound_to_its_chapter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            seed(project)
+            (project / "正文" / "第2章-转折.md").write_text("第二章。\n", encoding="utf-8")
+            for chapter in (1, 2):
+                ann.create_annotation(project, chapter, {"scope": "chapter", "instruction": "加强节奏"})
+            data = {"op_id": "chapter-operation"}
+            generated = []
+
+            def generate(annotation, _context):
+                generated.append(annotation["chapter_id"])
+                return "<replacement>作者已核对的临时示例。</replacement>"
+
+            first = ann.run_annotations(project, 1, data, generate=generate)
+            self.assertEqual(ann.run_annotations(project, 1, data, generate=generate), first)
+            with self.assertRaises(ann.AnnotationError) as caught:
+                ann.run_annotations(project, 2, data, generate=generate)
+            self.assertEqual(caught.exception.code, "op_id_params_mismatch")
+            self.assertEqual(generated, [1])
+
+    def test_legacy_completed_annotation_is_reused_only_on_its_recorded_chapter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            op_id = "legacy-annotation"
+            key = {"actor": "author", "project_id": str(project.resolve()),
+                   "action": "annotations.run", "op_id": op_id}
+            params = {"annotation_ids": [], "variants": 0, "against": "draft", "triage": True}
+            first = wb.idempotency_begin(project, **key, params=params)
+            response = {"chapter_id": 1, "status": "proposed", "previews": []}
+            wb.idempotency_complete(project, **key, response=response, attempt_id=first["attempt_id"])
+            self.assertEqual(ann.run_annotations(project, 1, {"op_id": op_id}), response)
+            with self.assertRaises(ann.AnnotationError) as caught:
+                ann.run_annotations(project, 2, {"op_id": op_id})
+            self.assertEqual(caught.exception.code, "op_id_params_mismatch")
+
+    def test_legacy_rejection_with_lost_response_recovers_on_its_chapter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            text = "雨点敲在铁皮上。\n她推开门。\n"
+            seed(project, text)
+            aid = self._create(project, text, "她推开门。")
+            ann.run_annotations(project, 1, {"op_id": "run-old", "annotation_ids": [aid]},
+                                generate=lambda *_: "<replacement>她合上门。</replacement>")
+            hunk = ann.list_previews(project, 1)["previews"][0]["hunks"][0]["id"]
+            op_id = "legacy-rejection"
+            params = {"hunk_ids": [hunk]}
+            wb.idempotency_begin(project, actor="author", project_id=str(project.resolve()),
+                                 action="annotations.reject_hunks", op_id=op_id, params=params)
+            ann._reject_hunks_impl(project, 1, [hunk])
+
+            data = {"op_id": op_id, **params}
+            with self.assertRaises(ann.AnnotationError) as other_chapter:
+                ann.reject_hunks(project, 2, data)
+            self.assertEqual(other_chapter.exception.code, "op_id_params_mismatch")
+            self.assertEqual(ann.reject_hunks(project, 1, data), {
+                "status": "rejected", "chapter_id": 1, "rejected": [hunk], "already_rejected": True,
+            })
+
+    def test_rejection_during_generation_never_creates_a_candidate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            seed(project)
+            aid = ann.create_annotation(project, 1, {
+                "scope": "chapter", "instruction": "生成候选"})["id"]
+
+            def generate(*_):
+                ann.update_annotation(project, 1, aid, {"status": "rejected"})
+                return "<replacement>已经撤回的候选文字。</replacement>"
+
+            data = {"op_id": "rejected-generation", "annotation_ids": [aid]}
+            result = ann.run_annotations(project, 1, data, generate=generate)
+            self.assertEqual(result["previews"], [])
+            self.assertEqual(ann.get_annotation(project, 1, aid)["status"], "rejected")
+            self.assertEqual(ann.list_previews(project, 1)["count"], 0)
+            self.assertEqual(ann.revision_plan.list_previews(project, 1), [])
+
+    def test_instruction_change_during_variant_b_discards_both_old_variants(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            seed(project)
+            aid = ann.create_annotation(project, 1, {
+                "scope": "chapter", "instruction": "旧要求"})["id"]
+
+            def generate(annotation, _context):
+                if annotation["variant"] == 1:
+                    ann.update_annotation(project, 1, aid, {"instruction": "新要求"})
+                return "<replacement>旧指令的候选文字。</replacement>"
+
+            data = {"op_id": "old-variants", "annotation_ids": [aid], "variants": 2}
+            result = ann.run_annotations(project, 1, data, generate=generate)
+            self.assertEqual(result["previews"], [])
+            current = ann.get_annotation(project, 1, aid)
+            self.assertEqual((current["status"], current["instruction"]), ("open", "新要求"))
+            self.assertEqual(ann.list_previews(project, 1)["count"], 0)
+            updated = ann.run_annotations(project, 1, {**data, "op_id": "new-variant", "variants": 1},
+                                          generate=lambda *_: "<replacement>新指令的候选文字。</replacement>")
+            self.assertEqual(len(updated["previews"]), 1)
+
+    def test_rejection_while_preview_file_is_saved_keeps_it_out_of_pending(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            seed(project)
+            aid = ann.create_annotation(project, 1, {
+                "scope": "chapter", "instruction": "生成候选"})["id"]
+            real_save = ann.revision_plan.save_preview
+
+            def save_then_reject(*args, **kwargs):
+                result = real_save(*args, **kwargs)
+                ann.update_annotation(project, 1, aid, {"status": "rejected"})
+                return result
+
+            with patch.object(ann.revision_plan, "save_preview", side_effect=save_then_reject):
+                with self.assertRaises(ann.AnnotationError) as caught:
+                    ann.run_annotations(project, 1, {"op_id": "reject-during-write", "annotation_ids": [aid]},
+                                        generate=lambda *_: "<replacement>撤回前生成的候选文字。</replacement>")
+            self.assertEqual(caught.exception.code, "annotation_changed")
+            self.assertEqual(ann.get_annotation(project, 1, aid)["status"], "rejected")
+            self.assertEqual(ann.list_previews(project, 1)["count"], 0)
+            self.assertIsNone(ann.revision_plan.latest(project, 1))
+
+    def test_hunk_rejected_during_apply_never_enters_draft(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            text = "雨点敲在铁皮上。\n她推开门。\n"
+            seed(project, text)
+            aid = self._create(project, text, "她推开门。")
+            ann.run_annotations(project, 1, {"op_id": "run-before-rejection", "annotation_ids": [aid]},
+                                generate=lambda *_: "<replacement>她合上门。</replacement>")
+            hid = ann.list_previews(project, 1)["previews"][0]["hunks"][0]["id"]
+            merge = ann.text_merge.apply_hunks
+
+            def merge_then_reject(*args, **kwargs):
+                result = merge(*args, **kwargs)
+                ann.reject_hunks(project, 1, {"op_id": "reject-during-apply", "hunk_ids": [hid]})
+                return result
+
+            with patch.object(ann.text_merge, "apply_hunks", side_effect=merge_then_reject):
+                with self.assertRaises(ann.AnnotationError) as caught:
+                    ann.apply_hunks(project, 1, {"op_id": "apply-obsolete-hunk", "hunk_ids": [hid]})
+            self.assertEqual(caught.exception.code, "hunks_changed")
+            self.assertIsNone(wb.get_draft(project, 1))
+            self.assertEqual(ann.list_previews(project, 1)["previews"][0]["hunks"][0]["status"], "rejected")
+
+    def test_damaged_snapshot_is_reported_and_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            content = "作者原始记录。\n"
+            digest = ann.save_snapshot(project, content)
+            snapshot = project / ".webnovel" / "snapshots" / f"{digest}.txt"
+            damaged = b"changed fixture bytes"
+            snapshot.write_bytes(damaged)
+
+            with self.assertRaises(ann.AnnotationError) as read_error:
+                ann.read_snapshot(project, digest)
+            with self.assertRaises(ann.AnnotationError) as reuse_error:
+                ann.save_snapshot(project, content)
+            self.assertEqual((read_error.exception.code, reuse_error.exception.code),
+                             ("snapshot_corrupt", "snapshot_corrupt"))
+            self.assertEqual(snapshot.read_bytes(), damaged)
+
     def test_run_xml_creates_preview_and_hunks(self):
         with tempfile.TemporaryDirectory() as folder:
             project = make_project(folder)
@@ -135,6 +298,41 @@ class RunApplyUndoTest(unittest.TestCase):
             self.assertEqual(len(preview["hunks"]), 1)
             self.assertTrue(preview["hunks"][0]["id"].startswith(aid))
             self.assertEqual(ann.get_annotation(project, 1, aid)["status"], "proposed")
+
+    def test_live_annotation_cannot_be_reclaimed_after_the_cache_timeout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            text = "雨点敲在铁皮上。\n她推开门。\n"
+            seed(project, text)
+            aid = self._create(project, text, "她推开门。")
+            data = {"op_id": "live-annotation", "annotation_ids": [aid]}
+            started, release = threading.Event(), threading.Event()
+            calls = []
+
+            def generate(_annotation, _context):
+                calls.append(1)
+                started.set()
+                if not release.wait(10):
+                    raise AssertionError("annotation fixture did not receive the release signal")
+                return "<replacement>她轻轻推开门。</replacement>"
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                active = pool.submit(ann.run_annotations, project, 1, data, generate=generate)
+                try:
+                    self.assertTrue(started.wait(10))
+                    with wb.write_tx(project) as db:
+                        db.execute("UPDATE idempotency_keys SET created_at='2000-01-01T00:00:00Z' WHERE op_id=?",
+                                   (data["op_id"],))
+                    with self.assertRaises(ann.AnnotationError) as error:
+                        ann.run_annotations(project, 1, data, generate=generate)
+                    self.assertEqual(error.exception.code, "op_in_progress")
+                finally:
+                    release.set()
+                result = active.result(timeout=10)
+
+            self.assertEqual(result["status"], "proposed")
+            self.assertEqual(ann.run_annotations(project, 1, data, generate=generate), result)
+            self.assertEqual(calls, [1])
 
     def test_apply_then_undo_keeps_later_typing(self):
         with tempfile.TemporaryDirectory() as folder:

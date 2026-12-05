@@ -173,7 +173,8 @@ class RAGAdapter:
 
     # ==================== 向量存储 ====================
 
-    async def store_chunks(self, chunks: List[Dict], *, replace_chapter: Optional[int] = None) -> int:
+    async def store_chunks(self, chunks: List[Dict], *, replace_chapter: Optional[int] = None,
+                           before_write=None) -> int:
         """
         存储场景切片的向量
 
@@ -203,6 +204,8 @@ class RAGAdapter:
         # 存储到数据库（跳过嵌入失败的 chunk）
         stored = 0
         skipped = 0
+        if before_write is not None:
+            before_write()
         with self._get_conn() as conn:
             cursor = conn.cursor()
 

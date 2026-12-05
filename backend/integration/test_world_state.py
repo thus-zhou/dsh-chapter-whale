@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from integration import chapter_editor as ce
 from integration import outline_editor as oe
@@ -23,6 +24,78 @@ def seed(project, chapter, text, title=None):
 
 
 class FactTest(unittest.TestCase):
+    def test_fact_identity_keeps_distinct_domains(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            base = {"entity_id": "ent_lin", "subject": "林溪", "predicate": "位置", "object": "码头",
+                    "authority_level": "confirmed_prose", "valid_from_chapter": 1}
+            character = ws.upsert_fact(project, {**base, "domain": "character"})["fact"]
+            event = ws.upsert_fact(project, {**base, "domain": "event_fact"})["fact"]
+
+            self.assertNotEqual(character["fact_id"], event["fact_id"])
+            self.assertEqual(ws.get_fact(project, character["fact_id"])["domain"], "character")
+            self.assertEqual(ws.get_fact(project, event["fact_id"])["domain"], "event_fact")
+
+    def test_confirming_a_fact_keeps_windows_in_other_domains(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            base = {"entity_id": "ent_lin", "subject": "林溪", "predicate": "位置",
+                    "authority_level": "confirmed_prose"}
+            character = ws.upsert_fact(project, {**base, "domain": "character", "object": "码头",
+                                                "valid_from_chapter": 1})["fact"]
+            event = ws.upsert_fact(project, {**base, "domain": "event_fact", "object": "车站",
+                                            "status": "pending_confirm", "valid_from_chapter": 2})["fact"]
+            ws.confirm_fact(project, event["fact_id"])
+
+            self.assertIsNone(ws.get_fact(project, character["fact_id"])["valid_until_chapter"])
+            self.assertEqual({row["fact_id"] for row in ws.facts_for_chapter(project, 2)},
+                             {character["fact_id"], event["fact_id"]})
+
+    def test_flashback_facts_stay_distinct_and_only_compare_matching_story_time(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            base = {"entity_id": "ent_lin", "subject": "林溪", "predicate": "位置", "domain": "character",
+                    "authority_level": "confirmed_prose", "valid_from_chapter": 8}
+            past = ws.upsert_fact(project, {**base, "object": "码头", "story_time": "第一天"})["fact"]
+            repeat = ws.upsert_fact(project, {**base, "object": "码头", "story_time": "第二天"})["fact"]
+            ws.upsert_fact(project, {**base, "object": "车站", "story_time": "第三天"})
+            self.assertNotEqual(past["fact_id"], repeat["fact_id"])
+            self.assertEqual(ws.detect_conflicts(project, 8), [])
+
+            competing = ws.upsert_fact(project, {**base, "object": "车站", "story_time": "第一天"})["fact"]
+            conflicts = ws.detect_conflicts(project, 8)
+            self.assertEqual(len(conflicts), 1)
+            self.assertEqual({fact["fact_id"] for fact in conflicts[0]["facts"]},
+                             {past["fact_id"], competing["fact_id"]})
+
+    def test_future_author_rule_does_not_replace_current_rule_before_effective_chapter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            base = {"domain": "author_rule", "subject": "渡船", "predicate": "出航", "authority_level": "author_locked"}
+            old = ws.upsert_fact(project, {**base, "object": "只在白天", "valid_from_chapter": 1})["fact"]
+            future = ws.upsert_fact(project, {**base, "object": "只在夜里", "valid_from_chapter": 2,
+                                             "effective_from_chapter": 5})["fact"]
+
+            self.assertEqual([row["fact_id"] for row in ws.facts_for_chapter(project, 4)], [old["fact_id"]])
+            self.assertEqual([row["fact_id"] for row in ws.facts_for_chapter(project, 5)], [future["fact_id"]])
+            self.assertEqual(ws.get_fact(project, old["fact_id"])["valid_until_chapter"], 4)
+
+    def test_flashback_does_not_close_present_fact_and_context_retains_both_dates(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            base = {"domain": "character", "subject": "林溪", "predicate": "生死",
+                    "authority_level": "confirmed_prose"}
+            present = ws.upsert_fact(project, {**base, "object": "死亡", "valid_from_chapter": 1,
+                                              "story_time": "第三天"})["fact"]
+            ws.upsert_fact(project, {**base, "object": "存活", "valid_from_chapter": 5,
+                                    "story_time": "第一天"})
+            self.assertIsNone(ws.get_fact(project, present["fact_id"])["valid_until_chapter"])
+
+            context = ws.build_context(project, 6, persist=False)["text"]
+            self.assertIn("林溪生死死亡（故事时间：第三天）", context)
+            self.assertIn("林溪生死存活（故事时间：第一天）", context)
+            self.assertEqual(ws.detect_conflicts(project, 6), [])
+
     def test_validity_windows_and_authority(self):
         with tempfile.TemporaryDirectory() as folder:
             project = make_project(folder)
@@ -270,6 +343,53 @@ class AuthorityAndDedupTest(unittest.TestCase):
 
 
 class ExtractionTest(unittest.TestCase):
+    def test_invalid_candidates_are_rejected_without_hiding_other_results(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            seed(project, 1, "林溪拿到两张票。\n")
+            base = {"domain": "item", "subject": "林溪", "predicate": "持有", "confidence": 0.92}
+            response = ws.extract_candidates(project, 1, {"facts": [
+                {**base, "object": "第一张票"},
+                {**base, "object": "错误引文", "source_quote": {"text": "不是字符串"}},
+                {**base, "object": "错误区间", "valid_from_chapter": 6, "valid_until_chapter": 3},
+                {**base, "object": "超大章号", "valid_from_chapter": 10 ** 40},
+                {**base, "object": "错误置信度", "confidence": True},
+                {**base, "object": "超大置信度", "confidence": 10 ** 500},
+                {**base, "object": "第二张票"},
+            ]})
+            self.assertEqual(response["counts"], {"accepted": 2, "pending_confirm": 0, "rejected": 5})
+            self.assertEqual({fact["object"] for fact in ws.facts_for_chapter(project, 1)},
+                             {"第一张票", "第二张票"})
+
+    def test_extraction_records_one_source_version_for_the_batch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            seed(project, 1, "林溪拿到两张票。\n")
+            base = {"domain": "item", "subject": "林溪", "predicate": "持有", "confidence": 0.93}
+            with patch.object(ws.versions, "current_version", side_effect=[
+                {"version_id": "ver_original"}, {"version_id": "ver_new_edit"},
+            ]) as source:
+                response = ws.extract_candidates(project, 1, {"facts": [
+                    {**base, "object": "第一张票"}, {**base, "object": "第二张票"},
+                ]})
+            self.assertEqual([fact["source_version_id"] for fact in response["accepted"]],
+                             ["ver_original", "ver_original"])
+            source.assert_called_once_with(project, 1)
+
+    def test_repeated_extraction_keeps_rejected_fact_out_of_pending_results(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            seed(project, 1, "林溪听见冲突消息。\n")
+            candidate = {"domain": "character", "subject": "林溪", "predicate": "死亡",
+                         "object": "死亡", "confidence": 0.98}
+            first = ws.extract_candidates(project, 1, {"facts": [candidate]})
+            identity = first["pending_confirm"][0]["fact_id"]
+            ws.reject_fact(project, identity)
+            again = ws.extract_candidates(project, 1, {"facts": [candidate]})
+            self.assertEqual(again["pending_confirm"], [])
+            self.assertEqual(again["rejected"], [{"reason": "archived", "fact_id": identity}])
+            self.assertEqual(ws.get_fact(project, identity)["status"], "archived")
+
     def test_high_risk_goes_pending_and_low_confidence_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
             project = make_project(folder)

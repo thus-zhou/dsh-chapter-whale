@@ -174,11 +174,8 @@ def _assert_no_ssrf(base_url: str, registered=False, *, allow_loopback: bool = T
     return None
 
 
-def _redact_secret(text: str, key: str) -> str:
-    """P3-C10: 仅在密钥非空时执行脱敏替换，避免空串触发每字符插入 [redacted]。"""
-    if key:
-        return text.replace(key, "[redacted]")
-    return text
+def _redact_secret(text: str, *keys: str) -> str:
+    return model_roles.redact_credentials(text, keys)
 
 
 def discover(base_url, key, saved, registered=False, *, allow_loopback=True):
@@ -253,8 +250,8 @@ def converse(project, title, message, saved, revision):
         if revision != doc["revision"]:
             raise ValueError("创作约定已被更新，请重新载入后继续沟通")
         selected=model_roles.connection("E",saved)
-        base_url,key=selected["base_url"],selected["api_key"]
-        message = _redact_secret(message, key)
+        credentials = [selected["api_key"], *model_roles.secrets(saved)]
+        message = _redact_secret(message, *credentials)
         chapter = writer_runner.next_chapter_id(project)
         outline = writer_runner._find_outline(project, chapter)[:4000]
         prompt = (f"你是作者的小说策划搭档。作品：{title}。请使用中文，帮助作者明确小说具体怎么写；"
@@ -274,23 +271,23 @@ def converse(project, title, message, saved, revision):
         for item in reversed(doc["history"][-12:]):
             if total + len(item["content"]) > 18000:
                 break
-            recent.insert(0, {"role": item["role"], "content": item["content"]})
+            recent.insert(0, {"role": item["role"], "content": _redact_secret(item["content"], *credentials)})
             total += len(item["content"])
         ai = model_roles.service('E',saved) if saved.get('provider_schema')==1 else AIService(**selected)
         ai.timeout = 25
         try:
-            raw = asyncio.run(asyncio.wait_for(ai.chat([{"role":"system","content":prompt}, *recent,
+            raw = asyncio.run(asyncio.wait_for(ai.chat([{"role":"system",
+                "content":_redact_secret(prompt, *credentials)}, *recent,
                 {"role":"user","content":message}], temperature=0.6, max_tokens=2200), timeout=35))
         except Exception as exc:
             raise ValueError("AI 沟通失败或超时；请检查已保存的模型连接，原有约定与对话未改变") from exc
         raw = str(raw or "").strip()
         if not raw or raw.startswith("[ERROR]"):
             raise ValueError("AI 没有返回有效回复，原有约定未改变")
-        # Defense against accidental credential echo in an external response.
-        raw = _redact_secret(raw, key)
         proposal = {}
         try:
             parsed = json.loads(raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip())
+            parsed = model_roles.redact_credentials(parsed, credentials)
             reply = parsed.get("reply", "")
             if not isinstance(reply, str) or not reply.strip():
                 raise ValueError()
@@ -300,7 +297,9 @@ def converse(project, title, message, saved, revision):
                 proposal = {k:normalized[k] for k in suggested}
                 brief_service.validate_brief({**doc["brief"], **proposal})
         except (ValueError, TypeError, AttributeError):
-            reply, proposal = raw, {}
+            escaped = [json.dumps(key, ensure_ascii=ascii_only)[1:-1]
+                       for key in credentials if isinstance(key, str) and key for ascii_only in (True, False)]
+            reply, proposal = _redact_secret(raw, *credentials, *escaped), {}
         reply = reply[:12000]
         doc["history"] = [*doc["history"], {"role":"user","content":message},
             {"role":"assistant","content":reply,"proposal":proposal}][-40:]

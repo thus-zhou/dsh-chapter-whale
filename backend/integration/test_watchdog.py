@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from integration import bridge, owned_service, run_description, watchdog, writer_runner
 
@@ -105,6 +108,38 @@ class WatchdogTest(unittest.TestCase):
         self.assertFalse(watchdog.manager_ready(manager.port))
         self.assertEqual(watchdog.manager_health(manager.port)["service"], "some-other-service")
 
+    def test_health_ignores_non_object_payload_without_starting_duplicate_manager(self):
+        manager = self.serve()
+        manager.set_payload(["unexpected"])
+        self.assertIsNone(watchdog.manager_health(manager.port))
+        with patch.object(watchdog, "start_manager") as start:
+            with self.assertRaisesRegex(RuntimeError, "保留现有进程"):
+                watchdog.check(self.root, manager.port, mode="standalone")
+        start.assert_not_called()
+
+    def test_new_manager_must_match_child_and_workspace(self):
+        child = Mock(pid=25_701)
+        child.poll.return_value = None
+        expected = {"service": run_description.SERVICE_NAME, "root": str(self.root), "pid": child.pid}
+        observed = [{**expected, "pid": child.pid + 1}, {**expected, "root": str(self.root.parent)}, expected]
+        with patch.object(watchdog.subprocess, "Popen", return_value=child), \
+                patch.object(watchdog.time, "sleep"), \
+                patch.object(watchdog, "manager_health", side_effect=observed) as health:
+            result = watchdog.start_manager(self.root, 19001, sys.executable)
+        self.assertEqual(result["pid"], child.pid)
+        self.assertEqual(health.call_count, 3)
+
+    def test_manager_exiting_after_start_prevents_coordinator_recovery(self):
+        with patch.object(watchdog, "manager_health", return_value=None), \
+                patch.object(watchdog, "port_in_use", return_value=False), \
+                patch.object(watchdog, "start_manager", return_value={"pid": 25_701}), \
+                patch.object(watchdog, "serial_ready", return_value=True), \
+                patch.object(watchdog, "ensure_started", return_value={"started": False}) as coordinator:
+            with self.assertRaisesRegex(RuntimeError, "无法确认刚启动"):
+                watchdog.check(self.root, 19001, mode="standalone")
+        coordinator.assert_not_called()
+        self.assertEqual(run_description.read(self.root), {})
+
     # ------------------------------------------------------------- 身份与冲突
 
     def test_foreign_service_is_reported_not_killed(self):
@@ -147,8 +182,10 @@ class WatchdogTest(unittest.TestCase):
     # ------------------------------------------------------------------ 自动拉起
 
     def test_dsh_managed_mode_never_starts_a_second_manager(self):
-        with patch.object(watchdog, "start_manager", side_effect=AssertionError("托管模式不得自启")):
-            state = watchdog.check(root=self.root, port=self.serve({}).port + 1000, mode="dsh_managed")
+        with patch.object(watchdog, "start_manager", side_effect=AssertionError("托管模式不得自启")), \
+                patch.object(watchdog, "manager_health", return_value=None), \
+                patch.object(watchdog, "port_in_use", return_value=False):
+            state = watchdog.check(root=self.root, port=19001, mode="dsh_managed")
         self.assertEqual(state["status"], "waiting_for_host")
         self.assertEqual(state["reason"], "host_owned_manager")
 
@@ -219,6 +256,31 @@ class WatchdogTest(unittest.TestCase):
                                           "checked_at": bridge.now_iso()}), encoding="utf-8")
         with patch("subprocess.run", side_effect=AssertionError("新鲜心跳不得重启")):
             self.assertFalse(owned_service.restart_stale_coordinator(self.root, state_file))
+
+    @unittest.skipUnless(os.name == "nt", "Windows coordinator recovery only")
+    def test_stale_idle_coordinator_with_brackets_in_install_path(self):
+        root = self.root / "backend [copy]"
+        script = root / "integration" / "serial_service.py"
+        script.parent.mkdir(parents=True)
+        script.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+        started = datetime.now(timezone.utc)
+        process = subprocess.Popen(
+            [sys._base_executable, "-X", "utf8", "-u", str(script)],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        try:
+            state_file = root / "serial.json"
+            state_file.write_text(json.dumps({
+                "pid": process.pid,
+                "started_at": started.isoformat(),
+                "checked_at": (started - timedelta(minutes=2)).isoformat(),
+            }), encoding="utf-8")
+            self.assertTrue(owned_service.restart_stale_coordinator(root, state_file))
+            process.wait(timeout=10)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
 
     # ------------------------------------------------------------- 只读身份核对
 

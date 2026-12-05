@@ -118,6 +118,26 @@ class DueJobsRecoveryTest(unittest.TestCase):
                         last_attempt_slot="2026-11-20@08:00", last_attempt_date="2026-11-20"))
         self.assertEqual(scheduler.due_jobs(self.now), [])
 
+    def test_invalid_jobs_do_not_block_other_due_jobs(self):
+        self.write(_job())
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        valid = data["jobs"]["tide"]
+        data["jobs"] = {
+            "old-disabled": {**valid, "enabled": False, "timezone": "Invalid/Timezone"},
+            "broken-timezone": {**valid, "timezone": "Invalid/Timezone"},
+            "broken-cycle": {**valid, "cycle": True},
+            "tide": valid,
+        }
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+
+        with self.assertLogs("integration.scheduler", level="WARNING") as logged:
+            due = scheduler.due_jobs(self.now)
+
+        self.assertEqual([job["id"] for job in due], ["tide"])
+        self.assertEqual(len(logged.output), 2)
+        self.assertTrue(any("broken-timezone" in item for item in logged.output))
+        self.assertTrue(any("broken-cycle" in item for item in logged.output))
+
     def test_continuing_cycle_is_due_same_slot_and_next_slot(self):
         self.write(_job(cycle={"status": "continuing"}, last_status="continuing",
                         last_attempt_slot="2026-11-21@08:00", last_attempt_date="2026-11-21"))

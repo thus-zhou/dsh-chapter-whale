@@ -51,6 +51,30 @@ class CharacterCase(unittest.TestCase):
         self.assertNotEqual(left["id"], right["id"])
         self.assertEqual(people.resolve(self.root, "林舟"), left["id"])
 
+    def test_explicit_rename_cannot_take_another_persons_name_or_alias(self):
+        first = people.upsert_person(self.root, name="林舟", aliases=["阿舟"])["person"]
+        second = people.upsert_person(self.root, name="沈青")["person"]
+        for duplicate in ("林舟", "阿舟"):
+            with self.subTest(duplicate=duplicate), self.assertRaisesRegex(ValueError, "名称已被其他人物使用"):
+                people.upsert_person(self.root, name=duplicate, person=second["id"])
+        self.assertEqual(people.resolve(self.root, "林舟"), first["id"])
+        self.assertEqual(people.resolve(self.root, "沈青"), second["id"])
+
+    def test_relation_keeps_new_evidence_after_a_body_edit(self):
+        people.upsert_person(self.root, name="林舟")
+        people.upsert_person(self.root, name="沈青")
+        relation = {"source": "林舟", "target": "沈青", "kind": "同伴", "direction": "mutual",
+                    "chapter": 1, "event": "码头会合", "quote": "林舟在码头等到黄昏。"}
+        first = people.relate(self.root, **relation, sha256=self.sha)["relation"]
+        path = self.root / "正文" / "第1章-测试.md"
+        path.write_text(BODY + "码头起雾了。", encoding="utf-8")
+        new_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+        updated = people.relate(self.root, **relation, sha256=new_hash)
+        self.assertEqual(updated["status"], "saved")
+        self.assertEqual(people.source_status(self.root, first), "pending_review")
+        self.assertEqual(people.source_status(self.root, updated["relation"]), "current")
+        self.assertEqual(people.relate(self.root, **relation, sha256=new_hash)["status"], "reused")
+
     def test_knowledge_requires_learning_event(self):
         person = people.upsert_person(self.root, name="沈青")["person"]
         people.learn(self.root, person=person["id"], info="怀表停在七点二十", chapter=1,

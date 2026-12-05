@@ -1,15 +1,20 @@
 """引用计数 GC、诊断包剥离与资源账本。"""
 import json
 import os
+import sqlite3
+from contextlib import closing
 import tempfile
 import time
 import unittest
 import zipfile
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from integration import annotations
 from integration import chapter_editor as ce
 from integration import maintenance
+from integration import publication_state, quality
 from integration import workbench_db as wb
 
 
@@ -21,6 +26,95 @@ def project(folder):
 
 
 class MaintenanceTest(unittest.TestCase):
+    def test_gc_preserves_current_veto_and_automatic_review_quota(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book = project(folder)
+            ce.new_chapter(book, {"chapter": 1, "title": "开端", "content": "正文内容\n",
+                                  "op_id": "gc-quality"})
+            body = next((book / "正文").glob("*.md"))
+            digest = ce.versions.file_sha256(body)
+            judgments = [{"scores": dict.fromkeys(quality.DIMENSIONS, 48)}]
+            quality.review(book, 1, judgments=judgments, reviewed_sha256=digest)
+            quality.review(book, 1, judgments=judgments)
+            self.assertEqual(publication_state.quality_advisory(book, 1)["verdict"], "block")
+            for _ in range(21):
+                quality.review(book, 1)
+
+            result = maintenance.collect_garbage(book, dry_run=False, min_age_seconds=0)
+
+            self.assertEqual(publication_state.quality_advisory(book, 1)["verdict"], "block")
+            self.assertEqual(result["db_retention"]["quality_reviews"], 1)
+            with self.assertRaises(quality.QualityError) as caught:
+                quality.review(book, 1, judgments=judgments)
+            self.assertEqual(caught.exception.code, "auto_review_limit")
+
+    def test_diagnostic_export_preserves_file_created_during_export(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book = project(folder)
+            destination = Path(folder) / "diag.zip"
+            existing = b"file saved by another request"
+
+            def add_competing_file(_project):
+                destination.write_bytes(existing)
+                return {"status": "ok"}
+
+            with patch.object(maintenance, "health", side_effect=add_competing_file):
+                with self.assertRaises(maintenance.MaintenanceError) as caught:
+                    maintenance.export_bundle(book, destination)
+            self.assertEqual(caught.exception.code, "destination_exists")
+            self.assertEqual(destination.read_bytes(), existing)
+            self.assertFalse(list(Path(folder).glob("*.tmp")))
+
+    def test_schema_report_refreshes_when_database_is_replaced(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book = project(folder)
+            wb.initialize(book)
+            path = wb.db_path(book)
+            self.assertTrue(maintenance.schema_report(book)["current"])
+            with wb.connect(book, readonly=True) as db:
+                stamp = db.execute("PRAGMA schema_version").fetchone()[0]
+            replacement = path.with_name("replacement.sqlite3")
+            with closing(sqlite3.connect(replacement)) as db, db:
+                db.execute("CREATE TABLE workbench_meta (key TEXT PRIMARY KEY, value TEXT)")
+                db.execute("INSERT INTO workbench_meta VALUES ('schema_version', ?)",
+                           (str(wb.SCHEMA_VERSION),))
+                db.execute(f"PRAGMA schema_version = {int(stamp)}")
+            os.replace(replacement, path)
+
+            report = maintenance.schema_report(book)
+
+            self.assertFalse(report["current"])
+            self.assertIn("quality_reviews", report["missing_tables"])
+
+    def test_gc_keeps_artifacts_and_leaves_the_old_database_bytes_intact(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book = project(folder)
+            artifact = book / ".webnovel/history/retained.txt"
+            artifact.parent.mkdir()
+            artifact.write_text("保留的资料", encoding="utf-8")
+            path = wb.db_path(book)
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE older_project (id INTEGER PRIMARY KEY)")
+                db.commit()
+            before = path.read_bytes()
+            for dry_run in (True, False):
+                with self.subTest(dry_run=dry_run):
+                    result = maintenance.collect_garbage(book, dry_run=dry_run, min_age_seconds=0)
+                    self.assertEqual(result["count"], 0)
+                    self.assertTrue(artifact.is_file())
+                    self.assertEqual(path.read_bytes(), before)
+
+    def test_gc_keeps_nested_evidence_if_references_cannot_be_parsed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book = project(folder)
+            evidence = book / ".webnovel/snapshots/older/fixture.txt"
+            evidence.parent.mkdir(parents=True)
+            evidence.write_text("待保留证据", encoding="utf-8")
+            with patch.object(maintenance, "_referenced_snapshot_ids", return_value=(set(), True)):
+                report = maintenance.collect_garbage(book, dry_run=True, min_age_seconds=0)
+            self.assertEqual(report["count"], 0)
+            self.assertTrue(evidence.is_file())
+
     def test_gc_protects_current_versions(self):
         with tempfile.TemporaryDirectory() as folder:
             book = project(folder)

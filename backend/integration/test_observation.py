@@ -3,8 +3,11 @@
 import datetime as dt
 import json
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from integration import observation as ob
 from integration import reader_metrics as rm
@@ -32,8 +35,8 @@ class ObservationTest(unittest.TestCase):
         (self.project / ".webnovel").mkdir()
         self.now = dt.datetime(2026, 11, 20, 12, 0, tzinfo=dt.timezone.utc)
 
-    def import_rows(self, *rows):
-        plan = rm.preview(self.project, rm.parse_csv(csv(*rows))["rows"], work_id="demo-book")
+    def import_rows(self, *rows, work_id="demo-book"):
+        plan = rm.preview(self.project, rm.parse_csv(csv(*rows))["rows"], work_id=work_id)
         return rm.commit(self.project, filename="a.csv", token=plan["token"])
 
     def seed(self):
@@ -70,6 +73,52 @@ class ObservationTest(unittest.TestCase):
         self.assertEqual(stored["snapshot"]["value"], 62.5)
         self.assertEqual(stored["snapshot"]["batch"], card["snapshot"]["batch"])
 
+    def test_match_comparison_and_comments_to_the_observed_work(self):
+        self.seed()
+        other = row(value="72", start="2026-11-08", end="2026-11-15",
+                    observed="2026-11-16T00:00:00+08:00").replace("demo-book", "other-book")
+        self.import_rows(other, work_id="other-book")
+        rm.add_comments(self.project, [{"chapter_id": 12, "text": "主角很有意思"}])
+        newest = ob.build(self.project, chapter=12, now=self.now)
+        first = ob.build(self.project, chapter=12, work_id="demo-book", now=self.now)
+        self.assertEqual(newest["work_id"], "other-book")
+        self.assertIsNone(newest["previous"])
+        self.assertEqual([group["topic"] for group in newest["comments"]], ["人物"])
+        self.assertEqual({group["topic"] for group in first["comments"]}, {"节奏", "更新"})
+
+    def test_percentage_change_requires_both_denominators(self):
+        self.import_rows(row(value="61"), row(value="66", start="2026-11-08", end="2026-11-15",
+                                            observed="2026-11-16T00:00:00+08:00", denominator="100"))
+        card = ob.build(self.project, chapter=12, now=self.now)
+        self.assertEqual(card["previous"]["value"], 61)
+        self.assertIsNone(card["delta"])
+
+    def test_undoing_all_reader_imports_cannot_activate_other_works(self):
+        first_batch = self.import_rows(row())["batch"]
+        first = ob.build(self.project, chapter=12, now=self.now)
+        ob.adopt(self.project, first["id"], now=self.now)
+        second_batch = self.import_rows(
+            row().replace("demo-book", "other-book"), work_id="other-book")["batch"]
+        second = ob.build(self.project, chapter=12, now=self.now)
+        ob.adopt(self.project, second["id"], now=self.now)
+
+        self.assertEqual(ob.current_work_id(self.project), "other-book")
+        self.assertEqual([card["id"] for card in ob.active_cards(self.project, 13, now=self.now)],
+                         [second["id"]])
+        rm.remove_batch(self.project, second_batch)
+        self.assertEqual(ob.current_work_id(self.project), "demo-book")
+        self.assertEqual([card["id"] for card in ob.active_cards(self.project, 13, now=self.now)],
+                         [first["id"]])
+        rm.remove_batch(self.project, first_batch)
+
+        self.assertEqual(ob.current_work_id(self.project), "")
+        self.assertEqual(ob.active_cards(self.project, 13, work_id="", now=self.now), [])
+        self.assertEqual(ob.reminder_block(self.project, 13, now=self.now), "")
+        self.assertCountEqual(
+            [card["id"] for card in ob.list_cards(self.project, now=self.now)],
+            [first["id"], second["id"]],
+        )
+
     def test_candidate_never_injects(self):
         card = self.seed()
         self.assertEqual(ob.reminder_block(self.project, 13, now=self.now), "")
@@ -90,6 +139,29 @@ class ObservationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ob.adopt(self.project, card["id"], now=self.now)
 
+    def test_configured_duration_starts_at_adoption(self):
+        self.import_rows(row())
+        card = ob.build(self.project, chapter=12, days=2, now=self.now)
+        adopted_at = self.now + dt.timedelta(days=1)
+        adopted = ob.adopt(self.project, card["id"], now=adopted_at)
+        self.assertEqual(adopted["expires_at"], (adopted_at + dt.timedelta(days=2)).isoformat())
+
+    def test_concurrent_incompatible_actions_commit_once(self):
+        card = self.seed()
+        ready = threading.Barrier(2)
+
+        def invoke(action):
+            ready.wait(timeout=5)
+            try:
+                return action(self.project, card["id"], now=self.now)["status"]
+            except ValueError:
+                return "conflict"
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(invoke, (ob.adopt, ob.ignore)))
+        self.assertEqual(results.count("conflict"), 1)
+        self.assertIn(ob.get(self.project, card["id"])["status"], results)
+
     def test_adopted_advice_reaches_prompt_context_only_in_range(self):
         from integration import memory_library as ml
         (self.project / ".webnovel" / "state.json").write_text(
@@ -99,10 +171,11 @@ class ObservationTest(unittest.TestCase):
         self.assertEqual(before.get("reader_advice", ""), "")
         self.assertNotIn("读者反馈", before["text"])
         ob.adopt(self.project, card["id"], chapters=1, now=self.now)
-        after = ml.context(self.project, role="B", chapter=13)
+        with patch.object(ob, "_now", return_value=self.now):
+            after = ml.context(self.project, role="B", chapter=13)
+            outside = ml.context(self.project, role="B", chapter=15)
         self.assertIn("读者反馈提醒", after.get("reader_advice", ""))
         self.assertIn("读者反馈提醒", after["text"])
-        outside = ml.context(self.project, role="B", chapter=15)
         self.assertEqual(outside.get("reader_advice", ""), "")
 
     def test_ignored_card_never_injects(self):

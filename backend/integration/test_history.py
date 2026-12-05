@@ -50,6 +50,20 @@ class HistoryTests(unittest.TestCase):
         self.assertFalse(data["versions"][1]["current"])
         self.assertEqual(data["current_version_id"], data["versions"][0]["version_id"])
 
+    def test_title_only_version_only_marks_its_own_identity_current(self):
+        old = chapter_versions.current_version(self.project, 1)
+        older = quality_gate.save_report(self.project, 1, review(True, 91),
+                                         body_sha256=old["body_digest"], version_id=old["version_id"])
+        chapter_versions.write_chapter(self.project, 1, SECOND, op_id="retitle", title="新标题")
+        view = version_history.history(self.project, 1)
+        current, previous = view["versions"][:2]
+        self.assertEqual((current["current"], previous["current"]), (True, False))
+        self.assertEqual(current["version_uid"], view["current_version_uid"])
+        self.assertEqual(current["sha256"], previous["sha256"])
+        self.assertIsNone(current["quality"])
+        self.assertEqual(previous["quality"]["report_id"], older["report_id"])
+        self.assertEqual(quality_gate.status(self.project, 1)["stale_reason"], "version_changed")
+
     def test_quality_and_review_are_linked_by_hash(self):
         first = version_history.history(self.project, 1)["versions"][1]
         quality_gate.save_report(self.project, 1, review(True, 92), body_sha256=first["body_digest"])

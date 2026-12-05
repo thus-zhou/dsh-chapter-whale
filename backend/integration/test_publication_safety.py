@@ -10,8 +10,9 @@ import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from integration import bridge
+from integration import bridge, publication_state
 from fanqie_auto_publish import publish
 from fanqie_auto_publish.publication_safety import (
     PublicationBlocked, archive_confirmed, atomic_json, body_digest, digest_file,
@@ -59,6 +60,40 @@ class FakePlatform:
 
 
 class PublicationTest(unittest.TestCase):
+    def test_slow_submission_click_never_dispatches_a_second_event(self):
+        adapter = publish.FanqieDOM.__new__(publish.FanqieDOM)
+        adapter.editor = MagicMock()
+        adapter.publish_button = MagicMock()
+        adapter.publish_button.is_visible.side_effect = [True, False]
+        for click_error in (None, PlaywrightTimeoutError("click outcome unknown")):
+            with self.subTest(click_error=click_error):
+                adapter.publish_button.reset_mock()
+                adapter.publish_button.is_visible.side_effect = [True, False]
+                adapter.publish_button.click.side_effect = [None, click_error]
+                with patch.object(adapter, "guard"), \
+                        patch.object(adapter, "_watch_publish_api",
+                                     return_value={"request": False, "rejection": None}), \
+                        patch.object(publish.time, "monotonic", side_effect=[0, 7, 7, 7]), \
+                        patch.object(adapter, "_click_publish_button_synthetically") as synthetic:
+                    adapter.submit()
+                synthetic.assert_not_called()
+                self.assertEqual(adapter.publish_button.click.call_count, 2)
+                self.assertTrue(adapter.publish_button.click.call_args_list[0].kwargs["trial"])
+                self.assertNotIn("trial", adapter.publish_button.click.call_args_list[1].kwargs)
+
+    def test_actionability_timeout_chooses_only_one_synthetic_dispatch(self):
+        adapter = publish.FanqieDOM.__new__(publish.FanqieDOM)
+        adapter.editor = MagicMock()
+        adapter.publish_button = MagicMock()
+        adapter.publish_button.click.side_effect = PlaywrightTimeoutError("covered button")
+        adapter.publish_button.is_visible.return_value = False
+        with patch.object(adapter, "guard"), \
+                patch.object(adapter, "_watch_publish_api", return_value={"rejection": None}), \
+                patch.object(adapter, "_click_publish_button_synthetically") as synthetic:
+            adapter.submit()
+        adapter.publish_button.click.assert_called_once_with(timeout=publish.CLICK_TIMEOUT_MS, trial=True)
+        synthetic.assert_called_once()
+
     def test_guard_allows_only_authorized_typo_advisory_during_settings_race(self):
         dialog = MagicMock()
         dialog.is_visible.return_value = True
@@ -116,6 +151,20 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(read_json_strict(journal_path(self.source))['state'],'blocked_before_submit')
         self.assertTrue(self.source.exists())
 
+    def test_unreadable_next_chapter_does_not_rewrite_the_previous_entry(self):
+        next_source = self.queue / "002 第2章 后续.txt"
+        next_source.write_text("下一章正文。", encoding="utf-8")
+        platform = FakePlatform(mutate=next_source.unlink)
+        result = self.run_batch(platform, files=[self.source, next_source])
+        self.assertEqual(result["exit_code"], 2)
+        self.assertEqual(result["error_stage"], "chapter_parse")
+        self.assertEqual(result["confirmed_count"], 1)
+        self.assertNotIn("reason", result["chapters"][0])
+        previous = read_json_strict(journal_path(self.source))
+        self.assertEqual(previous["state"], "platform_confirmed")
+        self.assertNotIn("reason", previous)
+        self.assertIsNotNone(valid_receipt(self.archive / self.source.name, "测试书", 1, "账号A"))
+
     def test_click_without_confirmation_is_not_success(self):
         platform = FakePlatform(fail="verify")
         result = self.run_batch(platform)
@@ -143,6 +192,34 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(platform.calls,['prepare','verify'])
         self.assertEqual(validate.call_count,2)
         self.assertIsNotNone(valid_receipt(self.archive/self.source.name,'测试书',1,'账号A'))
+
+    def test_reconcile_resumes_archive_after_either_partial_write(self):
+        create_link = os.link
+        for leave_link in (False, True):
+            with self.subTest(leave_link=leave_link):
+                self.source = self.queue / f"001 第1章 初见{int(leave_link)}.txt"
+                self.source.write_text("正文。", encoding="utf-8")
+                archived = self.archive / self.source.name
+
+                def interrupt(source, destination):
+                    if leave_link:
+                        create_link(source, destination)
+                    raise OSError("archive interrupted")
+
+                with patch.object(os, "link", side_effect=interrupt):
+                    first = self.run_batch()
+                self.assertEqual(first["error_stage"], "archive")
+                self.assertTrue(self.source.exists())
+                self.assertEqual(archived.exists(), leave_link)
+                self.assertTrue(journal_path(archived).is_file())
+                platform = FakePlatform()
+                with patch.object(publish, "validate_origin_plan"):
+                    result = publish.reconcile_batch(
+                        platform, [self.source], self.archive, "测试书", "账号A", origin_plan={})
+                self.assertEqual(result["exit_code"], 0, result)
+                self.assertEqual(platform.calls, ["prepare", "verify"])
+                self.assertFalse(self.source.exists())
+                self.assertIsNotNone(valid_receipt(archived, "测试书", 1, "账号A"))
 
     def test_reconcile_cannot_change_identity_or_accept_pending_status(self):
         self.run_batch(FakePlatform(fail='verify'))
@@ -304,11 +381,34 @@ class PublicationTest(unittest.TestCase):
 
     def test_legacy_archive_blocks_duplicate(self):
         self.archive.mkdir(parents=True)
-        (self.archive / self.source.name).write_text("历史正文", encoding="utf-8")
+        (self.archive / self.source.with_suffix(".TXT").name).write_text("历史正文", encoding="utf-8")
         args = argparse.Namespace(book="测试书", queue_book="测试书", count=1, volume=None)
         with patch.object(publish, "CHAPTERS_DIR", str(self.root / "chapters")), patch.object(publish, "UPLOADED_DIR", str(self.root / "uploaded")):
             with self.assertRaisesRegex(PublicationBlocked, "chapter_already_archived"):
                 publish.select_plan(args)
+
+    def test_publisher_scan_uses_uppercase_queue_files_and_ignores_directories(self):
+        uppercase = self.queue / "002 第2章 标题.TXT"
+        uppercase.write_text("第二章正文。", encoding="utf-8")
+        (self.queue / "003 第3章 目录.txt").mkdir()
+        args = argparse.Namespace(book="测试书", queue_book="测试书", count=None, volume=None)
+        with patch.object(publish, "CHAPTERS_DIR", str(self.root / "chapters")), \
+                patch.object(publish, "UPLOADED_DIR", str(self.root / "uploaded")):
+            _, files, _, _ = publish.select_plan(args)
+        self.assertEqual(files, [self.source, uppercase])
+
+    def test_queue_parser_hash_describes_the_bytes_it_parsed(self):
+        before = digest_file(self.source)
+        normalize = publish.normalized_body
+
+        def edit_after_read(text):
+            self.source.write_text("随后保存的新正文。", encoding="utf-8")
+            return normalize(text)
+
+        with patch.object(publish, "normalized_body", side_effect=edit_after_read):
+            parsed = publish.parse_chapter(self.source)
+        self.assertEqual(parsed["file_sha256"], before)
+        self.assertNotIn("随后保存的新正文", parsed["body"])
 
 
 class BridgePublicationTest(unittest.TestCase):
@@ -385,6 +485,20 @@ class BridgePublicationTest(unittest.TestCase):
         self.assertEqual(bridge.validate_queue_origin("测试书",self.project,"账号A")["chapters"][0]["chapter_id"],1)
         publish.validate_origin_plan(plan,[self.queue_file],"测试书","账号A")
 
+    def test_a_pending_review_or_commit_blocks_prepared_publication(self):
+        plan = bridge.validate_queue_origin("测试书", self.project, "账号A")
+        path = self.project / ".webnovel" / "writer_receipts.json"
+        for marker in ("review_pending", "pending_writer_commit"):
+            with self.subTest(marker=marker):
+                self.review()
+                receipts = read_json_strict(path)
+                receipts["1"][marker] = "in progress"
+                atomic_json(path, receipts)
+                with self.assertRaisesRegex(ValueError, "创作约定"):
+                    bridge.validate_queue_origin("测试书", self.project, "账号A")
+                with self.assertRaisesRegex(PublicationBlocked, "origin_review_or_content_mismatch"):
+                    publish.validate_origin_plan(plan, [self.queue_file], "测试书", "账号A")
+
     def test_other_project_is_rejected(self):
         with self.assertRaises(ValueError):
             bridge.validate_queue_origin("测试书", self.root / "other", "账号A")
@@ -426,6 +540,46 @@ class BridgePublicationTest(unittest.TestCase):
         self.assertFalse(report["verified_success"])
         self.assertEqual(report["subprocess_exit_code"], 0)
         self.assertTrue(self.queue_file.exists())
+
+    def _publish_with_unmatched_archive(self, archive_body):
+        def child(command, **kwargs):
+            target = self.fanqie / "uploaded" / "测试书" / self.queue_file.name
+            file_sha = digest_file(self.queue_file)
+            if archive_body is not None:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(archive_body, encoding="utf-8")
+                file_sha = digest_file(target)
+            entry = {
+                "schema": 1, "state": "platform_confirmed", "platform_status": "已发布",
+                "book": "测试书", "account": "账号A", "chapter_id": 1,
+                "book_url": "https://fanqienovel.com/fixture", "verification": "chapter_list_and_body",
+                "verified_at": utc_now(), "file_sha256": file_sha,
+                "archived": True, "archive_path": str(target),
+            }
+            if archive_body is not None:
+                atomic_json(journal_path(target), entry)
+            atomic_json(command[command.index("--report") + 1], {
+                "schema": 1, "exit_code": 0, "book": "测试书", "account": "账号A",
+                "confirmed_count": 1, "chapters": [entry],
+            })
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(bridge.subprocess, "run", side_effect=child):
+            code = bridge.run_publish("测试书", count=1, account="账号A", project=self.project)
+        report = bridge.latest_publish_report("测试书", "账号A")
+        receipt = publication_state.chapter_receipt(self.project, 1)
+        self.assertEqual(code, 2)
+        self.assertFalse(report["verified_success"])
+        self.assertNotIn("published_sha256", receipt)
+        self.assertTrue(receipt.get("publish_pending"))
+        self.assertEqual(report["publication_receipts"], [
+            {"chapter": 1, "recorded": False, "reason": "archive_evidence_mismatch"}])
+
+    def test_child_confirmation_without_archive_keeps_publish_pending(self):
+        self._publish_with_unmatched_archive(None)
+
+    def test_child_archive_of_other_body_keeps_publish_pending(self):
+        self._publish_with_unmatched_archive("另一份正文。")
 
     def test_explicit_interface_and_true_evidence(self):
         root_state = self.fanqie / "state.json"

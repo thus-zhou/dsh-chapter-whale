@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fanqie_auto_publish import publish
-from fanqie_auto_publish.publication_safety import digest_file
+from fanqie_auto_publish.publication_safety import PublicationBlocked, digest_file
 from integration import bridge, browser_target as bt, chapter_editor as ce
 from integration import chapter_versions as cv, publication_state, publishing as pub
 from integration import quality, world_state, writer_runner as writer
@@ -385,7 +385,8 @@ class StageStaleEditTest(unittest.TestCase):
         self.assertEqual(len(result["conflicts"]), 1)
 
     def test_plan_exposes_quality_advisory(self):
-        quality.review(self.project, 1, judgments=[{"scores": _scores(90), "reviewer": "B"}])
+        quality.review(self.project, 1, judgments=[{"scores": _scores(90), "reviewer": "B"}],
+                       reviewed_sha256=_disk_sha(self.project, 1))
         state = bridge.account_state_path("acc")
         state.parent.mkdir(parents=True, exist_ok=True)
         state.write_text('{"cookies": [], "origins": []}', encoding="utf-8")
@@ -393,6 +394,20 @@ class StageStaleEditTest(unittest.TestCase):
         self.assertEqual(plan["chapters"][0]["quality"]["verdict"], "pass")
         self.assertEqual(plan["quality_advisory"]["counts"]["pass"], 1)
         self.assertTrue(plan["quality_advisory"]["advisory_only"])
+
+    def test_plan_refuses_submission_if_quality_cannot_be_read(self):
+        state = bridge.account_state_path("acc")
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text('{"cookies": [], "origins": []}', encoding="utf-8")
+        plan = bridge.validate_queue_origin("测试书", account="acc")
+        with patch.object(quality, "history", side_effect=quality.QualityError("db_unavailable")):
+            with self.assertRaisesRegex(ValueError, "质量审查记录暂不可读"):
+                bridge.validate_queue_origin("测试书", account="acc")
+            with self.assertRaisesRegex(PublicationBlocked, "origin_quality_unavailable"):
+                publish.validate_origin_plan(plan, [self.queue_file], "测试书", "acc")
+            read_only = {**plan, "reconcile_only": True}
+            publish.validate_origin_plan(read_only, [self.queue_file], "测试书", "acc")
+        self.assertTrue(self.queue_file.is_file())
 
 
 class ExportBindingTest(unittest.TestCase):
@@ -457,7 +472,8 @@ class QualitySourceTest(unittest.TestCase):
         atomic_json(publication_state.receipts_path(self.project), receipts)
 
     def test_quality_pass_is_a_review_fact_when_legacy_missing(self):
-        quality.review(self.project, 1, judgments=[{"scores": _scores(90), "reviewer": "B"}])
+        quality.review(self.project, 1, judgments=[{"scores": _scores(90), "reviewer": "B"}],
+                       reviewed_sha256=_disk_sha(self.project, 1))
         self.drop_legacy_review()
         adapter = Adapter()
         pub.register_adapter("fanqie", adapter)
@@ -468,7 +484,8 @@ class QualitySourceTest(unittest.TestCase):
         self.assertEqual(len(adapter.calls), 1)
 
     def test_quality_block_refuses_before_adapter(self):
-        quality.review(self.project, 1, judgments=[{"scores": _scores(10), "reviewer": "B"}])
+        quality.review(self.project, 1, judgments=[{"scores": _scores(10), "reviewer": "B"}],
+                       reviewed_sha256=_disk_sha(self.project, 1))
         adapter = Adapter()
         pub.register_adapter("fanqie", adapter)
         result = pub.submit_chapter(self.project, platform="fanqie", account="acc",
@@ -479,8 +496,21 @@ class QualitySourceTest(unittest.TestCase):
         self.assertEqual(result["quality"]["verdict"], "block")
         self.assertEqual(adapter.calls, [])
 
+    def test_unreadable_quality_refuses_submission_before_adapter(self):
+        adapter = Adapter()
+        pub.register_adapter("fanqie", adapter)
+        with patch.object(quality, "history", side_effect=quality.QualityError("db_unavailable")):
+            result = pub.submit_chapter(self.project, platform="fanqie", account="acc",
+                                        platform_book_id="b-1", chapter=1,
+                                        title="开端", body=TEXT1)
+        self.assertEqual(result["status"], "refused")
+        self.assertIn("质量审查记录暂不可读", result["reason"])
+        self.assertFalse(result["quality"]["available"])
+        self.assertEqual(adapter.calls, [])
+
     def test_stale_quality_pass_does_not_grant_submit(self):
-        quality.review(self.project, 1, judgments=[{"scores": _scores(90), "reviewer": "B"}])
+        quality.review(self.project, 1, judgments=[{"scores": _scores(90), "reviewer": "B"}],
+                       reviewed_sha256=_disk_sha(self.project, 1))
         saved = ce.save_version(self.project, 1, {
             "title": "开端", "content": TEXT1 + "新增一段。\n", "source": "author_edit",
             "op_id": f"edit-{uuid.uuid4().hex[:8]}",

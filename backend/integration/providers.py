@@ -10,6 +10,20 @@ from pathlib import Path
 PROTOCOLS = {'openai_compatible', 'dsh_local', 'dsh_channel','ofm_standalone','free_pool'}
 
 
+def permits_project(provider, project):
+    candidate = Path(project).resolve()
+    for value in provider.get("allowed_projects", []):
+        allowed = Path(value).resolve()
+        if str(candidate) == str(allowed):
+            return True
+        try:
+            if candidate.samefile(allowed):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def migrate(config):
     doc = copy.deepcopy(config)
     if doc.get('provider_schema') == 1:
@@ -189,32 +203,40 @@ def discover(config, identity):
         models=[x['id'] for x in result['models'] if x['channel']==item.get('channel_id')]
         item.update(models=models,last_check={'at':result['checked_at'],'status':'models_read','count':len(models)})
         return {'models':models,'count':len(models)}
+    base = item["base_url"]
+    key = None
     if item.get('protocol')=='dsh_local':
         # The model list must come from the verified dsh process, not from
         # whatever loopback listener happens to answer /health.
-        verify_dsh_gateway(item['base_url'])
-    result = ai_tools.discover(item['base_url'], None, item,registered=True)
+        base = verify_dsh_gateway(base)
+        key = item["api_key"]
+    result = ai_tools.discover(base, key, item,registered=True)
     item.update(models=result['models'], last_check={'at': datetime.now(timezone.utc).isoformat(), 'status': 'models_read', 'count': result['count']})
     return result
 
 
 def verify_dsh_gateway(base_url):
     from urllib.request import build_opener,ProxyHandler
-    from urllib.parse import urlsplit
+    from urllib.parse import urlsplit, urlunsplit
     from . import free_channels
     parts=urlsplit(base_url)
-    if parts.scheme!='http' or parts.hostname not in {'127.0.0.1','localhost','::1'}:raise ValueError('dsh 仅允许本机网关')
+    if (parts.scheme != "http" or parts.hostname not in {"127.0.0.1", "localhost", "::1"}
+            or parts.username or parts.password or parts.query or parts.fragment):
+        raise ValueError("dsh 仅允许本机网关")
     try:
         port=parts.port
     except ValueError:
         port=None
     # Ownership first: a loopback listener that merely answers ``/health`` with
     # the expected service name is not proof that dsh owns the port.
-    if port is None or port not in free_channels.owned_ports():
+    addresses = ("127.0.0.1", "::1") if parts.hostname == "localhost" else (parts.hostname,)
+    host = next((address for address in addresses if port is not None and port in free_channels.owned_ports(address)), None)
+    if host is None:
         raise ValueError('dsh 网关端口不属于已核实的 dsh 监听进程；尚未发送网关密钥，请在插件核对实际端口')
-    endpoint=f'{parts.scheme}://{parts.netloc}/health'
+    authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    endpoint=f'{parts.scheme}://{authority}/health'
     try:
-        with build_opener(ProxyHandler({})).open(endpoint,timeout=3) as response:
+        with build_opener(ProxyHandler({}), free_channels.NoRedirect()).open(endpoint,timeout=3) as response:
             body=response.read(4097)
         if len(body)>4096:raise ValueError('网关身份响应过大')
         data=json.loads(body)
@@ -222,6 +244,7 @@ def verify_dsh_gateway(base_url):
             raise ValueError('不是 Our Free Model 网关')
     except (OSError,ValueError,AttributeError) as exc:
         raise ValueError('未核实 dsh 实际监听地址；尚未发送网关密钥，请在插件核对实际端口') from exc
+    return urlunsplit((parts.scheme, authority, parts.path, "", ""))
 
 
 def import_dsh(config, settings_path=None, projects=None):

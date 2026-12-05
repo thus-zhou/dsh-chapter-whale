@@ -48,7 +48,8 @@ def _post_ok(post, review=None):
 
 def _metadata_complete(receipt):
     """Handoff bodies are settled at 'pending_review'; they never need re-extraction."""
-    return _post_ok((receipt or {}).get("post_save"), (receipt or {}).get("review"))
+    return bool(receipt and not receipt.get("post_save_pending")
+                and _post_ok(receipt.get("post_save"), receipt.get("review")))
 
 
 def _require_model() -> Optional[str]:
@@ -359,6 +360,9 @@ def step(job_id: str, job: Dict[str, Any], cycle: Dict[str, Any], quota: Dict[st
     # 收尾复核：回执必须仍与正文、创作约定、章版本一致（作者可能在中途改了稿）。
     receipts = writer.committed_chapters(project)
     missing = [c for c in targets if c not in receipts]
+    for chapter in targets:
+        if chapter in receipts and chapter in entries:
+            entries[chapter]["post_save"] = copy.deepcopy(receipts[chapter].get("post_save", {}))
     incomplete = [c for c in targets if c in receipts and not _metadata_complete(receipts[c])]
     if incomplete:
         return defer(PostSaveIncomplete({}), incomplete[0])

@@ -1,4 +1,12 @@
-# 码章鲸 0.7.5 验证与发布记录
+# 码章鲸验证与发布记录
+
+## 0.8.0 候选版本
+
+[PR #4](https://github.com/thus-zhou/dsh-chapter-whale/pull/4) 的候选版本为 `0.8.0`，功能和修复见 [更新日志](CHANGELOG.md)。源码清单包含 1189 个文件，buildId 为 `bbcfab7d458688bf61c54f4fae31bcab2b98da1bf82ee19ef996c6aabf88cc84`。
+
+Windows 轻量包安装 `0.8.0` 的后端代码，并复用已发布的 [v0.7.0 固定 Python 与浏览器运行时](https://github.com/thus-zhou/dsh-chapter-whale/releases/tag/v0.7.0)。公开渠道当前提供 `0.7.5`。
+
+## 0.7.5 已发布版本
 
 0.7.5 在 `feat/v0.7.5` 分支完成对 0.7.4 用户反馈 9 大问题的修复、界面四工作区收敛、免费渠道自愈与「最多 2 次自动审查转人工复核」闭环重构。逐项修复和回归证据见 [复测记录](docs/retest-0.7.5.md)，行为变更见 [更新日志](CHANGELOG.md)。
 

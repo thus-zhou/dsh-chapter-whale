@@ -28,19 +28,20 @@ import shutil
 import re
 import sqlite3
 import stat
+import sys
 import time
 import uuid
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 __all__ = [
     "RecoveryInProgress", "TransactionConflict", "BarrierTimeout", "FileInUse",
     "UnsafePath", "tx_root", "pending", "prepare", "apply", "recover",
     "assert_readable", "write_text", "write_bytes", "rename", "delete",
-    "rename_with_retry", "validate_windows_name", "assert_within", "barrier",
+    "rename_with_retry", "rename_no_replace", "validate_windows_name", "assert_within", "barrier",
     "backup", "inspect_backup", "restore_backup", "export_legacy",
     "write_publication_snapshot", "verify_publication_snapshot",
     "PUBLICATION_FIELDS",
@@ -72,7 +73,7 @@ _ACTIVE_STATES = ("prepared", "applying")
 _CONFLICT_CODES = frozenset({
     "staged_missing", "staged_corrupt", "staged_size_mismatch",
     "source_missing", "source_changed", "source_not_file",
-    "target_not_file", "target_changed", "target_exists",
+    "target_not_file", "target_changed", "target_exists", "rename_source_conflict",
     "delete_changed", "delete_appeared",
     "write_verify_failed", "rename_verify_failed",
     "unsafe_path", "tx_record_tampered",
@@ -217,6 +218,74 @@ def rename_with_retry(source, target, attempts: int = 6, base_delay: float = 0.0
     )
 
 
+_RENAME_UNSUPPORTED = {errno.EINVAL, errno.ENOSYS, getattr(errno, "ENOTSUP", errno.ENOSYS),
+                       getattr(errno, "EOPNOTSUPP", errno.ENOSYS)}
+_NO_LINK_ERRNOS = (_RENAME_UNSUPPORTED - {errno.EINVAL}) | {errno.EPERM}
+
+
+def _rename_posix_exclusive(source: Path, target: Path) -> bool:
+    """Use an atomic exclusive rename when the volume cannot create hard links."""
+    if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+        return False
+    source_bytes, target_bytes = os.fsencode(source), os.fsencode(target)
+    if b"\0" in source_bytes or b"\0" in target_bytes:
+        raise ValueError("embedded null byte")
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform == "darwin":
+            move = libc.renamex_np
+            move.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+            rename_excl = 0x00000004  # Darwin sys/stdio.h RENAME_EXCL
+            args = (source_bytes, target_bytes, rename_excl)
+        else:
+            move = libc.renameat2
+            move.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+            at_fdcwd, rename_noreplace = -100, 1
+            args = (at_fdcwd, source_bytes, at_fdcwd, target_bytes, rename_noreplace)
+        move.restype = ctypes.c_int
+    except (AttributeError, ImportError, OSError):
+        return False
+    if move(*args) == 0:
+        return True
+    code = ctypes.get_errno() or errno.EIO
+    if code in _RENAME_UNSUPPORTED:
+        return False
+    raise OSError(code, os.strerror(code), str(source), None, str(target))
+
+
+def rename_no_replace(source: Path, target: Path) -> None:
+    """Move a file without replacing an existing destination."""
+    for attempt in range(6):
+        try:
+            if os.name == "nt":
+                os.rename(source, target)
+                return
+            # POSIX rename replaces its destination. A hard link claims the
+            # destination name before the original name is removed.
+            try:
+                os.link(source, target)
+            except OSError as exc:
+                if exc.errno in _NO_LINK_ERRNOS and _rename_posix_exclusive(source, target):
+                    return
+                raise
+            break
+        except OSError as exc:
+            if not _rename_retryable(exc) or attempt == 5:
+                raise
+            time.sleep(0.05 * (2 ** attempt))
+    try:
+        source.unlink()
+    except OSError:
+        try:
+            if source.samefile(target):
+                target.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _atomic_write_bytes(path, data: bytes) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -244,20 +313,9 @@ def _create_bytes_exclusive(path, data: bytes) -> bool:
             stream.flush()
             os.fsync(stream.fileno())
         try:
-            os.link(temporary, path)
+            rename_no_replace(temporary, path)
         except FileExistsError:
             return False
-        except (AttributeError, NotImplementedError, OSError) as exc:
-            unsupported = {errno.EPERM, errno.EACCES, errno.EXDEV, errno.ENOSYS}
-            for name in ("EOPNOTSUPP", "ENOTSUP"):
-                code = getattr(errno, name, None)
-                if code is not None:
-                    unsupported.add(code)
-            if isinstance(exc, OSError) and getattr(exc, "errno", None) not in unsupported:
-                raise
-            if path.exists():
-                return False
-            rename_with_retry(temporary, path)
         _fsync_dir(path.parent)
         return True
     finally:
@@ -444,6 +502,12 @@ def _staging_dir(project, tx_id: str) -> Path:
     return tx_root(project) / tx_id
 
 
+def _transaction_lock(project: Path, tx_id: str):
+    lock = tx_root(project) / f"tx_{tx_id}.lock"
+    error = TransactionConflict("transaction_busy", tx_id, tx_id=tx_id)
+    return _exclusive_file_lock(lock, 15.0, error)
+
+
 def _normalise_step(project: Path, index: int, step: Mapping[str, Any],
                     virtual: Dict[str, Optional[bytes]]) -> Tuple[Dict[str, Any], Optional[bytes]]:
     """规范化一步并返回 (记录, 需要暂存的写入字节)。
@@ -550,6 +614,12 @@ def prepare(project, steps, tx_id: Optional[str] = None,
     if not steps:
         raise TransactionConflict("invalid_steps", "steps 必须是非空序列")
     canonical = _canonical_tx_id(tx_id) if tx_id is not None else _new_tx_id()
+    with _transaction_lock(project_path, canonical):
+        return _prepare_locked(project_path, steps, canonical, meta)
+
+
+def _prepare_locked(project_path: Path, steps: List, canonical: str,
+                    meta: Optional[Mapping[str, Any]]) -> str:
     normalised: List[Dict[str, Any]] = []
     payloads: Dict[int, bytes] = {}
     virtual: Dict[str, Optional[bytes]] = {}
@@ -685,18 +755,26 @@ def _apply_step(project: Path, record: Mapping[str, Any], step: Mapping[str, Any
     if kind == "rename":
         source = assert_within(project, step["from_path"])
         target = assert_within(project, step["to_path"])
+        target = target.with_name(PurePosixPath(step["to_path"]).name)
         target_sha = _file_sha(target)
+        same_path = source == target
         if expected and target_sha == expected:
-            if source.exists():
-                source_sha = _file_sha(source)
-                if source_sha == expected:
-                    source.unlink(missing_ok=True)
-                else:
+            if not source.exists():
+                return
+            if not same_path:
+                if _file_sha(source) != expected:
                     raise TransactionConflict("rename_source_conflict", str(source), step=index)
-            return  # 幂等：改名已经完成
-        if target.exists() and not target.is_file():
+                if os.name == "nt" or not source.samefile(target):
+                    raise TransactionConflict("target_exists", str(target), step=index)
+                # An interrupted POSIX move already linked this very file.
+                source.unlink()
+                _fsync_dir(source.parent)
+                return
+            if source.name == target.name:
+                return
+        elif target.exists() and not target.is_file():
             raise TransactionConflict("target_not_file", str(target), step=index)
-        if target_sha is not None:
+        elif target_sha is not None:
             raise TransactionConflict("target_exists", str(target), step=index)
         source_sha = _file_sha(source)
         if source_sha is None:
@@ -704,8 +782,13 @@ def _apply_step(project: Path, record: Mapping[str, Any], step: Mapping[str, Any
         if expected and source_sha != expected:
             raise TransactionConflict("source_changed", str(source), step=index)
         target.parent.mkdir(parents=True, exist_ok=True)
-        rename_with_retry(source, target)
+        try:
+            rename_no_replace(source, target)
+        except FileExistsError as exc:
+            raise TransactionConflict("target_exists", str(target), step=index) from exc
         _fsync_dir(target.parent)
+        if source.parent != target.parent:
+            _fsync_dir(source.parent)
         if _file_sha(target) != expected:
             raise TransactionConflict("rename_verify_failed", str(target), step=index)
         return
@@ -750,6 +833,14 @@ def apply(project, tx_id) -> Dict[str, Any]:
     """
     project_path = Path(project)
     canonical = _canonical_tx_id(tx_id)
+    record_path = _tx_path(project_path, canonical)
+    if not record_path.exists():
+        raise TransactionConflict("tx_missing", str(record_path), tx_id=canonical)
+    with _transaction_lock(project_path, canonical):
+        return _apply_locked(project_path, canonical)
+
+
+def _apply_locked(project_path: Path, canonical: str) -> Dict[str, Any]:
     record = _load_record(project_path, canonical)
     state = record.get("state")
     if state == "done":
@@ -935,11 +1026,18 @@ def recover(project) -> List[Dict[str, Any]]:
         except TransactionConflict as exc:
             if exc.code in _CONFLICT_CODES:
                 try:
-                    fresh = _load_record(project_path, tx_id)
-                    fresh = _mark_conflict(project_path, fresh, exc.code, exc.step, str(exc))
-                    base.update({"state": "conflict", "action": "conflict",
-                                 "error": exc.code, "conflict": fresh.get("conflict"),
-                                 "done": list(fresh.get("done") or [])})
+                    canonical = _canonical_tx_id(tx_id)
+                    with _transaction_lock(project_path, canonical):
+                        fresh = _load_record(project_path, canonical)
+                        if fresh.get("state") in _ACTIVE_STATES:
+                            fresh = _mark_conflict(project_path, fresh, exc.code, exc.step, str(exc))
+                        if fresh.get("state") == "conflict":
+                            base.update({"state": "conflict", "action": "conflict",
+                                         "error": exc.code, "conflict": fresh.get("conflict"),
+                                         "done": list(fresh.get("done") or [])})
+                        else:
+                            base.update({"state": fresh.get("state"), "action": "skipped",
+                                         "done": list(fresh.get("done") or [])})
                 except (OSError, TransactionConflict) as save_exc:
                     base.update({"state": "applying", "action": "deferred",
                                  "error": f"{exc.code}:{save_exc}"})
@@ -1125,7 +1223,10 @@ _BODY_CHAPTER = re.compile(r"^(?:第\s*0*(\d+)\s*章|\s*0*(\d+)(?:[：:\-＿_\s]
 
 
 def _body_chapter_number(name: str) -> Optional[int]:
-    match = _BODY_CHAPTER.search(Path(name).stem.strip())
+    path = Path(name)
+    if path.suffix.casefold() != ".md":
+        return None
+    match = _BODY_CHAPTER.search(path.stem.strip())
     if not match:
         return None
     value = match.group(1) or match.group(2)
@@ -1135,18 +1236,13 @@ def _body_chapter_number(name: str) -> Optional[int]:
         return None
 
 
-def _body_sha_map(folder) -> Dict[int, str]:
-    folder = Path(folder)
-    result: Dict[int, str] = {}
-    if not folder.is_dir():
-        return result
-    for path in sorted(folder.glob("*.md")):
-        if _is_link_like(path) or not path.is_file():
-            continue
-        number = _body_chapter_number(path.name)
-        if number is None or number in result:
-            continue
-        result[number] = _file_sha(path) or ""
+def _body_files_by_chapter(folder: Path) -> Dict[int, List[Path]]:
+    result: Dict[int, List[Path]] = {}
+    if folder.is_dir():
+        for path in sorted(folder.iterdir()):
+            number = _body_chapter_number(path.name)
+            if number is not None and not _is_link_like(path) and path.is_file():
+                result.setdefault(number, []).append(path)
     return result
 
 
@@ -1173,32 +1269,33 @@ def _index_current(index_data: Any) -> Dict[int, str]:
 _OBJECT_SHA = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _index_version_objects(index_data: Any) -> List[Tuple[int, str]]:
-    """Every version-object sha referenced by an index (versions + current)."""
-    result: List[Tuple[int, str]] = []
-    seen = set()
+def _version_object_digests(entry: Any) -> List[str]:
+    if not isinstance(entry, dict):
+        return []
+    candidates = [entry.get("current")]
+    versions = entry.get("versions")
+    if isinstance(versions, list):
+        candidates.extend(row.get("sha256") for row in versions if isinstance(row, dict))
+    return list(dict.fromkeys(value for value in candidates
+                              if isinstance(value, str) and _OBJECT_SHA.fullmatch(value)))
+
+
+def _index_version_objects(index_data: Any) -> List[Tuple[int | str, str]]:
+    """Every content object referenced by the current and historical index."""
+    result: List[Tuple[int | str, str]] = []
     if not isinstance(index_data, dict):
         return result
     chapters = index_data.get("chapters")
-    if not isinstance(chapters, dict):
-        return result
-    for key, entry in chapters.items():
-        if not isinstance(entry, dict):
-            continue
-        try:
-            number = int(key)
-        except (TypeError, ValueError):
-            continue
-        candidates = [entry.get("current")]
-        for item in entry.get("versions") or []:
-            if isinstance(item, dict):
-                candidates.append(item.get("sha256"))
-        for value in candidates:
-            sha = str(value or "")
-            if _OBJECT_SHA.match(sha) and (number, sha) not in seen:
-                seen.add((number, sha))
-                result.append((number, sha))
-    return result
+    if isinstance(chapters, dict):
+        for key, entry in chapters.items():
+            try:
+                number = int(key)
+            except (TypeError, ValueError):
+                continue
+            result.extend((number, sha) for sha in _version_object_digests(entry))
+    originals = {"versions": index_data.get("unattributed")}
+    result.extend(("unattributed", sha) for sha in _version_object_digests(originals))
+    return list(dict.fromkeys(result))
 
 
 def _objects_rel_for(index_rel: str) -> str:
@@ -1210,20 +1307,11 @@ def _drop_record(records: List[Dict[str, Any]], rel: str) -> None:
     records[:] = [item for item in records if item.get("path") != rel]
 
 
-def _drop_stale_bodies(dest_body_dir: Path, number: int, keep_name: str,
+def _drop_stale_bodies(paths: List[Path], keep: Path,
                        records: List[Dict[str, Any]]) -> None:
-    """Remove other backup files for the same chapter number.
-
-    A title rename during backup leaves both the old and new filename; the
-    manifest then lists the old body first and ``restore`` rejects the whole
-    backup with ``index_body_mismatch`` (A-P2-04).
-    """
-    if not dest_body_dir.is_dir():
-        return
-    for path in sorted(dest_body_dir.glob("*.md")):
-        if path.name == keep_name:
-            continue
-        if _body_chapter_number(path.name) != int(number):
+    """Remove old copies left by a rename during backup, after checking the source."""
+    for path in paths:
+        if path.name == keep.name:
             continue
         try:
             path.unlink()
@@ -1232,13 +1320,18 @@ def _drop_stale_bodies(dest_body_dir: Path, number: int, keep_name: str,
         _drop_record(records, "正文/" + path.name)
 
 
-@contextmanager
 def _versions_lock(project, timeout: float):
     """Exclusive lock shared with ``chapter_versions`` (same ``.lock`` file)."""
     path = Path(project) / ".webnovel" / "chapter_versions" / ".lock"
+    return _exclusive_file_lock(path, timeout, BarrierTimeout("backup_versions_busy"))
+
+
+@contextmanager
+def _exclusive_file_lock(path: Path, timeout: float, timeout_error: RuntimeError):
     path.parent.mkdir(parents=True, exist_ok=True)
     stream = path.open("a+b")
     deadline = time.monotonic() + max(0.0, float(timeout))
+    acquired = False
     try:
         stream.seek(0, os.SEEK_END)
         if stream.tell() == 0:
@@ -1253,23 +1346,25 @@ def _versions_lock(project, timeout: float):
                 else:
                     import fcntl
                     fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
                 break
             except OSError as exc:
                 if time.monotonic() >= deadline:
-                    raise BarrierTimeout("backup_versions_busy") from exc
+                    raise timeout_error from exc
                 time.sleep(0.05)
         yield
     finally:
-        try:
-            stream.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
+        if acquired:
+            try:
+                stream.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
         stream.close()
 
 
@@ -1281,6 +1376,48 @@ def _recopy_file(source, target, rel: str, records: List[Dict[str, Any]]) -> Non
             entry["size"] = size
             return
     records.append({"path": rel, "kind": "file", "sha256": checksum, "size": size})
+
+
+_WRITER_RECEIPT_PATHS = (".webnovel/writer_receipts.json", "writer_receipts.json")
+
+
+def _receipt_version_problems(index_data: Any, receipt_bytes: bytes) -> List[str]:
+    chapters = index_data.get("chapters") if isinstance(index_data, dict) else None
+    if not isinstance(chapters, dict):
+        return []
+    try:
+        receipts = json.loads(receipt_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError):
+        return []
+    if not isinstance(receipts, dict):
+        return []
+    problems = []
+    for chapter, receipt in receipts.items():
+        entry = chapters.get(chapter)
+        version_id = receipt.get("version_id") if isinstance(receipt, dict) else None
+        if (not isinstance(entry, dict) or not entry.get("current") or not isinstance(version_id, str)
+                or not re.fullmatch(r"ver_[0-9]{4,}_[0-9a-f]{8}", version_id)):
+            continue
+        versions = entry.get("versions")
+        known = {row["version_id"] for row in versions if isinstance(row, dict)
+                 and isinstance(row.get("version_id"), str)} if isinstance(versions, list) else set()
+        active = entry.get("current_version_id")
+        if isinstance(active, str):
+            known.add(active)
+        if known and version_id not in known:
+            problems.append(f"receipt_version_unavailable:{chapter}")
+    return problems
+
+
+def _copy_backup_receipts(project: Path, dest: Path, records: List[Dict[str, Any]]) -> None:
+    source, _ = _first_file(project, _WRITER_RECEIPT_PATHS)
+    rel = _WRITER_RECEIPT_PATHS[0]
+    target = _join(dest, rel)
+    if source is not None:
+        _recopy_file(source, target, rel, records)
+    elif any(row.get("path") == rel for row in records):
+        target.unlink(missing_ok=True)
+        _drop_record(records, rel)
 
 
 def _reconcile_backup_index(project_path: Path, dest: Path, records: List[Dict[str, Any]],
@@ -1297,11 +1434,13 @@ def _reconcile_backup_index(project_path: Path, dest: Path, records: List[Dict[s
             index_rel = candidate
             break
     if index_rel is None:
+        _copy_backup_receipts(project_path, dest, records)
         return {"ok": True, "chapters": 0}
     problems: List[str] = []
     objects_rel = _objects_rel_for(index_rel)
     for attempt in range(4):
         with _versions_lock(project_path, wait_seconds):
+            _copy_backup_receipts(project_path, dest, records)
             source_index = project_path / Path(index_rel)
             if not source_index.is_file():
                 return {"ok": True, "chapters": 0, "attempts": attempt + 1}
@@ -1310,29 +1449,28 @@ def _reconcile_backup_index(project_path: Path, dest: Path, records: List[Dict[s
                 index_data = json.loads((dest / Path(index_rel)).read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
                 return {"ok": False, "problems": ["index_unreadable"]}
+            backed_receipts = _join(dest, _WRITER_RECEIPT_PATHS[0])
+            receipt_problems = (_receipt_version_problems(index_data, backed_receipts.read_bytes())
+                                if backed_receipts.is_file() else [])
             current = _index_current(index_data)
-            project_bodies = _body_sha_map(project_path / "正文")
-            problems = []
+            project_bodies = _body_files_by_chapter(project_path / "正文")
+            dest_body = dest / "正文"
+            backup_bodies = _body_files_by_chapter(dest_body)
+            problems = receipt_problems
             for number, sha in sorted(current.items()):
-                source = project_bodies.get(number)
-                if not source or source != sha:
+                bodies = [(path, _file_sha(path)) for path in project_bodies.get(number, [])]
+                if not any(actual == sha for _, actual in bodies):
                     problems.append(f"index_body_missing:{number}")
-                    continue
-                body_path = None
-                for path in (project_path / "正文").glob("*.md"):
-                    if _body_chapter_number(path.name) == number and not _is_link_like(path):
-                        body_path = path
-                        break
-                if body_path is None:
-                    problems.append(f"index_body_missing:{number}")
-                    continue
-                # Remove a same-chapter file left by a rename during the copy
-                # before/after writing the current body (A-P2-04).
-                _drop_stale_bodies(dest / "正文", number, body_path.name, records)
-                target_body = dest / "正文" / body_path.name
-                if not (target_body.is_file() and _file_sha(target_body) == sha):
-                    rel = "正文/" + body_path.name
-                    _recopy_file(body_path, target_body, rel, records)
+                if len(bodies) > 1:
+                    # Independent files in the source are evidence. Keep every
+                    # copy in the backup and flag the ambiguous chapter.
+                    problems.append(f"index_body_duplicate:{number}")
+                elif bodies and bodies[0][1] == sha:
+                    _drop_stale_bodies(backup_bodies.get(number, []), bodies[0][0], records)
+                for body_path, actual in bodies:
+                    target_body = dest_body / body_path.name
+                    if actual is not None and _file_sha(target_body) != actual:
+                        _recopy_file(body_path, target_body, "正文/" + body_path.name, records)
             # The backup must contain every version object the index points at,
             # not just the current body: restored history otherwise fails with
             # VersionNotFound("object_missing") (A-P2-03).
@@ -1369,40 +1507,33 @@ def _backup_index_problems(reader, manifest: Mapping[str, Any]) -> List[str]:
     except (OSError, ValueError, UnsafePath, FileNotFoundError):
         return ["index_unreadable"]
     current = _index_current(index_data)
-    if not current:
-        return []
-    body_entries: Dict[int, str] = {}
-    for item in manifest.get("files") or []:
-        if not isinstance(item, dict):
-            continue
-        rel = str(item.get("path") or "")
-        if not rel.startswith("正文/"):
-            continue
-        number = _body_chapter_number(Path(rel).name)
-        if number is None or number in body_entries:
-            continue
-        try:
-            body_entries[number] = _sha256(reader.read(rel))
-        except (OSError, UnsafePath, FileNotFoundError):
-            continue
-    problems: List[str] = []
+    body_entries: Dict[int, set] = {}
     duplicates: Dict[int, set] = {}
     for item in manifest.get("files") or []:
         if not isinstance(item, dict):
             continue
         rel = str(item.get("path") or "")
-        if rel.startswith("正文/"):
-            number = _body_chapter_number(Path(rel).name)
-            if number is not None:
-                duplicates.setdefault(number, set()).add(rel)
-    for number, shas in sorted(duplicates.items()):
-        if len(shas) > 1:
+        path = PurePosixPath(rel)
+        if path.parent != PurePosixPath("正文"):
+            continue
+        number = _body_chapter_number(path.name)
+        if number is None:
+            continue
+        duplicates.setdefault(number, set()).add(rel)
+        if number in current:
+            try:
+                body_entries.setdefault(number, set()).add(_sha256(reader.read(rel)))
+            except (OSError, UnsafePath, FileNotFoundError):
+                continue
+    problems: List[str] = []
+    for number, paths in sorted(duplicates.items()):
+        if current and len(paths) > 1:
             problems.append(f"index_body_duplicate:{number}")
     for number, sha in sorted(current.items()):
         actual = body_entries.get(number)
-        if actual is None:
+        if not actual:
             problems.append(f"index_body_missing:{number}")
-        elif actual != sha:
+        elif sha not in actual:
             problems.append(f"index_body_mismatch:{number}")
     # Version objects are part of the backup contract: an index entry whose
     # object is absent makes every historical read fail after restore
@@ -1410,6 +1541,12 @@ def _backup_index_problems(reader, manifest: Mapping[str, Any]) -> List[str]:
     objects_rel = _objects_rel_for(index_rel)
     manifest_paths = {str(item.get("path") or "") for item in manifest.get("files") or []
                       if isinstance(item, dict)}
+    receipt_member = next((name for name in _WRITER_RECEIPT_PATHS if name in manifest_paths), None)
+    if receipt_member is not None:
+        try:
+            problems.extend(_receipt_version_problems(index_data, reader.read(receipt_member)))
+        except (OSError, UnsafePath):
+            pass  # The manifest file checks already reported this read failure.
     for number, sha in _index_version_objects(index_data):
         rel = f"{objects_rel}/{sha}.txt"
         if rel not in manifest_paths:
@@ -1423,6 +1560,18 @@ def _backup_index_problems(reader, manifest: Mapping[str, Any]) -> List[str]:
         if _sha256(data) != sha:
             problems.append(f"index_object_mismatch:{number}:{sha}")
     return problems
+
+
+_WORKBENCH_REL = ".webnovel/workbench.sqlite3"
+
+
+def _backup_workbench_member(entries: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    for item in entries:
+        if item.get("kind") == "sqlite" and item.get("restore") == _WORKBENCH_REL:
+            return item["path"]
+    if any(item.get("path") == _WORKBENCH_REL for item in entries):
+        return _WORKBENCH_REL
+    return None
 
 
 def _annotation_snapshot_refs(sqlite_bytes: bytes) -> set:
@@ -1467,6 +1616,14 @@ def _annotation_snapshot_refs(sqlite_bytes: bytes) -> set:
     return refs
 
 
+def _annotation_snapshot_members(sqlite_bytes: Optional[bytes]) -> Iterator[Tuple[str, str]]:
+    if sqlite_bytes is None:
+        return
+    for digest in sorted(_annotation_snapshot_refs(sqlite_bytes)):
+        if _OBJECT_SHA.fullmatch(digest):
+            yield digest, f".webnovel/snapshots/{digest}.txt"
+
+
 def _revision_candidate_refs(json_bytes: bytes) -> List[str]:
     try:
         value = json.loads(json_bytes.decode("utf-8-sig"))
@@ -1475,6 +1632,28 @@ def _revision_candidate_refs(json_bytes: bytes) -> List[str]:
     if not isinstance(value, dict) or not value.get("candidate_id"):
         return []
     return [str(value["candidate_id"])]
+
+
+def _trash_entries(folder: Path) -> Iterator[Tuple[Path, Dict[str, Any], str]]:
+    for path in sorted(folder.glob("*/manifest.json")) if folder.is_dir() else []:
+        try:
+            entry = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(entry, dict):
+            payload_sha = str(entry.get("payload_sha256") or entry.get("content_sha256") or "")
+            if payload_sha:
+                yield path.parent, entry, payload_sha
+
+
+def _trash_payload_intact(folder: Path, payload_sha: str) -> bool:
+    return any(_file_sha(path) == payload_sha for path in sorted(folder.glob("*.md")))
+
+
+def _trash_history_objects(entry: Mapping[str, Any], payload_sha: str) -> List[Tuple[str, str]]:
+    """The trash payload itself can recreate the current body object."""
+    return [(sha, f".webnovel/chapter_versions/objects/{sha}.txt")
+            for sha in _version_object_digests(entry.get("index_entry")) if sha != payload_sha]
 
 
 def _reconcile_backup_evidence(project_path: Path, dest: Path,
@@ -1491,13 +1670,15 @@ def _reconcile_backup_evidence(project_path: Path, dest: Path,
     snapshots = 0
     previews = 0
     trash = 0
-    workbench = dest / ".webnovel" / "workbench.sqlite3"
-    refs = _annotation_snapshot_refs(workbench.read_bytes()) if workbench.is_file() else set()
-    for digest in sorted(refs):
-        if not _OBJECT_SHA.match(digest):
-            continue
+    workbench_rel = _backup_workbench_member(records)
+    workbench_bytes = None
+    if workbench_rel is not None:
+        try:
+            workbench_bytes = _join(dest, workbench_rel).read_bytes()
+        except OSError:
+            problems.append("annotation_snapshot_unreadable")
+    for digest, rel in _annotation_snapshot_members(workbench_bytes):
         snapshots += 1
-        rel = f".webnovel/snapshots/{digest}.txt"
         target = _join(dest, rel)
         source = project_path / ".webnovel" / "snapshots" / f"{digest}.txt"
         if target.is_file() and _file_sha(target) == digest:
@@ -1531,22 +1712,19 @@ def _reconcile_backup_evidence(project_path: Path, dest: Path,
                 _recopy_file(source, target, rel, records)
             else:
                 problems.append(f"revision_candidate_missing:{candidate_id}")
-    trash_root = dest / ".webnovel" / "trash"
-    for manifest_path in sorted(trash_root.glob("*/manifest.json")) if trash_root.is_dir() else []:
-        try:
-            entry = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(entry, dict):
-            continue
-        payload_sha = str(entry.get("payload_sha256") or entry.get("content_sha256") or "")
-        if not payload_sha:
-            continue
+    for folder, entry, payload_sha in _trash_entries(dest / ".webnovel" / "trash"):
         trash += 1
-        if any(_file_sha(candidate) == payload_sha
-               for candidate in sorted(manifest_path.parent.glob("*.md"))):
-            continue
-        problems.append(f"trash_payload_missing:{manifest_path.parent.name}")
+        entry_id = folder.name
+        if not _trash_payload_intact(folder, payload_sha):
+            problems.append(f"trash_payload_missing:{entry_id}")
+        for sha, rel in _trash_history_objects(entry, payload_sha):
+            target, source = _join(dest, rel), _join(project_path, rel)
+            if _file_sha(target) == sha:
+                continue
+            if not _is_link_like(source) and _file_sha(source) == sha:
+                _recopy_file(source, target, rel, records)
+            else:
+                problems.append(f"trash_object_missing:{entry_id}:{sha}")
     if problems:
         skipped.append({"path": ".webnovel/evidence", "reason": "evidence_inconsistent",
                         "problems": problems[:20]})
@@ -1559,17 +1737,14 @@ def _backup_evidence_problems(reader, manifest: Mapping[str, Any]) -> List[str]:
     problems: List[str] = []
     entries = [item for item in (manifest.get("files") or []) if isinstance(item, dict)]
     manifest_paths = {str(item.get("path") or "") for item in entries}
-    workbench_rel = ".webnovel/workbench.sqlite3"
-    refs: set = set()
-    if workbench_rel in manifest_paths:
+    workbench_rel = _backup_workbench_member(entries)
+    workbench_bytes = None
+    if workbench_rel is not None:
         try:
-            refs = _annotation_snapshot_refs(reader.read(workbench_rel))
+            workbench_bytes = reader.read(workbench_rel)
         except (OSError, UnsafePath, FileNotFoundError):
             problems.append("annotation_snapshot_unreadable")
-    for digest in sorted(refs):
-        if not _OBJECT_SHA.match(digest):
-            continue
-        rel = f".webnovel/snapshots/{digest}.txt"
+    for digest, rel in _annotation_snapshot_members(workbench_bytes):
         if rel not in manifest_paths:
             problems.append(f"annotation_snapshot_missing:{digest}")
             continue
@@ -1612,8 +1787,16 @@ def _backup_evidence_problems(reader, manifest: Mapping[str, Any]) -> List[str]:
                     break
             except (OSError, UnsafePath, FileNotFoundError):
                 continue
+        entry_id = PurePosixPath(folder).name
         if not matched:
-            problems.append(f"trash_payload_missing:{folder.rstrip('/').rsplit('/', 1)[-1]}")
+            problems.append(f"trash_payload_missing:{entry_id}")
+        for sha, member in _trash_history_objects(entry, payload_sha):
+            try:
+                if member in manifest_paths and _sha256(reader.read(member)) == sha:
+                    continue
+            except (OSError, UnsafePath, FileNotFoundError):
+                pass
+            problems.append(f"trash_object_missing:{entry_id}:{sha}")
     return problems
 
 
@@ -1701,7 +1884,6 @@ def backup(project, destination, extra_sqlite=None, wait_seconds: float = 5.0,
                             "reason": "chapter_versions_inconsistent",
                             "problems": consistency.get("problems", [])})
         for names, dest_rel in (
-            ((".webnovel/writer_receipts.json", "writer_receipts.json"), ".webnovel/writer_receipts.json"),
             ((".webnovel/story_plan.json", "story_plan.json"), ".webnovel/story_plan.json"),
             ((".webnovel/story_plan_meta.json", "story_plan_meta.json"), ".webnovel/story_plan_meta.json"),
             ((".webnovel/state.json", "state.json"), ".webnovel/state.json"),
@@ -1716,10 +1898,10 @@ def backup(project, destination, extra_sqlite=None, wait_seconds: float = 5.0,
             target_rel = actual_rel if actual_rel.startswith(".webnovel/") else dest_rel
             _copy_single(source, _join(dest, target_rel), target_rel, records)
 
-        workbench = assert_within(project_path, ".webnovel/workbench.sqlite3")
+        workbench = assert_within(project_path, _WORKBENCH_REL)
         db_sources: List[Tuple[str, Path, Optional[str], str]] = []
         if workbench.is_file():
-            db_sources.append(("workbench", workbench, ".webnovel/workbench.sqlite3", str(workbench)))
+            db_sources.append(("workbench", workbench, _WORKBENCH_REL, str(workbench)))
         for index_no, extra in enumerate(_as_path_list(extra_sqlite)):
             extra_path = extra if extra.is_absolute() else project_path / extra
             extra_path = extra_path.resolve()

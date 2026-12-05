@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from integration import bridge, reader_metrics
+from integration import bridge, lock_manager, reader_metrics
 
 SCHEMA = 1
 STATUSES = ("candidate", "adopted", "ignored", "revoked", "expired")
@@ -60,8 +61,17 @@ def _card(data: Dict[str, Any], card_id: str) -> Dict[str, Any]:
     raise ValueError(f"找不到观察卡：{card_id}")
 
 
+def _transaction(action):
+    @wraps(action)
+    def locked(project, *args, **kwargs):
+        with lock_manager.hold(project, "derived_index", "reader_observations"):
+            return action(project, *args, **kwargs)
+    return locked
+
+
 # --- 生成 -------------------------------------------------------------------
 
+@_transaction
 def build(project: Path, *, chapter: int, metric: str = "chapter_completion_rate",
           chapters: int = DEFAULT_CHAPTERS, days: int = DEFAULT_DAYS,
           work_id: str = "", now: Optional[dt.datetime] = None) -> Dict[str, Any]:
@@ -80,7 +90,9 @@ def build(project: Path, *, chapter: int, metric: str = "chapter_completion_rate
     book = str(work_id or latest.get("work_id") or "")
     previous = None
     for item in reversed(rows[:-1]):
-        if item.get("metric") == metric:
+        if (all(item.get(key) == latest.get(key) for key in ("metric", "work_id", "platform", "unit"))
+                and (item.get("window_start"), item.get("window_end")) !=
+                (latest.get("window_start"), latest.get("window_end"))):
             previous = item
             break
     stage = "new" if _days_since(latest.get("window_end"), now) < 7 else "mature"
@@ -91,13 +103,17 @@ def build(project: Path, *, chapter: int, metric: str = "chapter_completion_rate
         limitations.append("窗口结束不足 7 天：不与累积数周的章直接比较。")
     if previous is None:
         limitations.append("没有上一窗口的对照读数，无法判断趋势。")
-    comments = reader_metrics.cluster_comments(project, chapter)
+    elif latest.get("unit") == "percent" and not previous.get("denominator_known"):
+        limitations.append("上一窗口分母未知：两次比例仅作各自窗口的读数展示。")
+    comments = reader_metrics.cluster_comments(project, chapter, work_id=book)
     sanitized = []
     for group in comments[:3]:
         sanitized.append({"topic": group["topic"], "count": group["count"],
                           "samples": [text[:80] for text in group.get("samples", [])[:1]]})
     delta = None
-    if previous is not None:
+    comparable = previous is not None and (latest.get("unit") != "percent" or (
+        latest.get("denominator_known") and previous.get("denominator_known")))
+    if comparable:
         try:
             delta = round(float(latest["value"]) - float(previous["value"]), 2)
         except (TypeError, ValueError):
@@ -138,6 +154,7 @@ def build(project: Path, *, chapter: int, metric: str = "chapter_completion_rate
         "alternatives": alternatives,
         "limitations": limitations,
         "suggested_range": {"from": chapter + 1, "to": chapter + int(chapters), "chapters": int(chapters)},
+        "suggested_days": int(days),
         "expires_at": (stamp + dt.timedelta(days=int(days))).isoformat(),
         "created_at": stamp.isoformat(),
         "updated_at": stamp.isoformat(),
@@ -161,6 +178,7 @@ def _days_since(window_end: Any, now: Optional[dt.datetime]) -> int:
 
 # --- 生命周期 ----------------------------------------------------------------
 
+@_transaction
 def adopt(project: Path, card_id: str, *, chapters: Optional[int] = None,
           expires_at: Optional[str] = None, actor: str = "author",
           now: Optional[dt.datetime] = None) -> Dict[str, Any]:
@@ -182,7 +200,9 @@ def adopt(project: Path, card_id: str, *, chapters: Optional[int] = None,
         if expires.tzinfo is None:
             expires = expires.replace(tzinfo=dt.timezone.utc)
     else:
-        expires = stamp + dt.timedelta(days=DEFAULT_DAYS)
+        duration = card.get("suggested_days")
+        expires = stamp + dt.timedelta(days=duration if type(duration) is int and
+                                       1 <= duration <= 120 else DEFAULT_DAYS)
     if expires <= stamp:
         raise ValueError("到期时间必须晚于现在")
     card["status"] = "adopted"
@@ -196,6 +216,7 @@ def adopt(project: Path, card_id: str, *, chapters: Optional[int] = None,
     return card
 
 
+@_transaction
 def ignore(project: Path, card_id: str, *, actor: str = "author",
            now: Optional[dt.datetime] = None) -> Dict[str, Any]:
     data = load(project)
@@ -210,6 +231,7 @@ def ignore(project: Path, card_id: str, *, actor: str = "author",
     return card
 
 
+@_transaction
 def revoke(project: Path, card_id: str, *, reason: str = "", actor: str = "author",
            now: Optional[dt.datetime] = None) -> Dict[str, Any]:
     """撤销：移除未来注入，已写正文不动（要用版本工具单独回退）。"""
@@ -227,6 +249,7 @@ def revoke(project: Path, card_id: str, *, reason: str = "", actor: str = "autho
     return card
 
 
+@_transaction
 def expire_due(project: Path, *, now: Optional[dt.datetime] = None) -> Dict[str, Any]:
     """把到期的采纳卡标为 expired；候选卡不动。"""
     stamp = _now(now)
@@ -279,15 +302,11 @@ def list_cards(project: Path, *, status: str = "", chapter: Optional[int] = None
 
 
 def current_work_id(project: Path) -> str:
-    """当前作品标识：取最近一次读数导入的 work_id；没有就返回空串（不过滤）。"""
+    """当前作品标识取自尚未撤销的最近一批读数。"""
     try:
-        data = reader_metrics.load(project)
+        return reader_metrics.current_work_id(project)
     except (OSError, ValueError, TypeError):
         return ""
-    for batch in reversed(data.get("batches") or []):
-        if isinstance(batch, dict) and batch.get("work_id"):
-            return str(batch["work_id"])
-    return ""
 
 
 def _is_expired(card: Dict[str, Any], stamp: dt.datetime) -> bool:
@@ -302,17 +321,20 @@ def _is_expired(card: Dict[str, Any], stamp: dt.datetime) -> bool:
 
 # --- 注入闸门（唯一出口） -----------------------------------------------------
 
-def active_cards(project: Path, chapter: int, *, work_id: str = "",
+def active_cards(project: Path, chapter: int, *, work_id: Optional[str] = None,
                  now: Optional[dt.datetime] = None) -> List[Dict[str, Any]]:
     """生效卡：已采纳、章段覆盖、未到期，且属于当前作品（同章号不同作品不串用）。"""
     stamp = _now(now)
+    book = current_work_id(project) if work_id is None else str(work_id)
     out = []
     for card in load(project)["cards"]:
         if not isinstance(card, dict) or card.get("status") != "adopted":
             continue
-        if work_id and str(card.get("work_id") or "") != str(work_id):
+        if str(card.get("work_id") or "") != book:
             continue
         scope = card.get("range") or {}
+        if not isinstance(scope, dict):
+            continue
         try:
             low, high = int(scope.get("from")), int(scope.get("to"))
         except (TypeError, ValueError):
@@ -325,7 +347,7 @@ def active_cards(project: Path, chapter: int, *, work_id: str = "",
     return out
 
 
-def reminder_block(project: Path, chapter: int, *, work_id: str = "",
+def reminder_block(project: Path, chapter: int, *, work_id: Optional[str] = None,
                    now: Optional[dt.datetime] = None) -> str:
     """审查/修订/上下文唯一允许的注入形式；没有生效卡就返回空串。"""
     cards = active_cards(project, chapter, work_id=work_id, now=now)
@@ -350,7 +372,7 @@ def _reminder_text(card: Dict[str, Any]) -> str:
     metric = card.get("metric_label") or card.get("metric")
     delta = card.get("delta")
     if delta is None:
-        core = f"{metric}读数为 {card['snapshot'].get('value')}{card['snapshot'].get('unit') or ''}，尚无对照窗口"
+        core = f"{metric}读数为 {card['snapshot'].get('value')}{card['snapshot'].get('unit') or ''}，尚无可比较的对照读数"
     else:
         direction = "上升" if delta > 0 else ("下降" if delta < 0 else "持平")
         core = f"{metric}{direction} {abs(delta)}{card['snapshot'].get('unit') or ''}（与上一窗口比）"

@@ -379,7 +379,11 @@ class OwnedPortTests(unittest.TestCase):
         with mock.patch.object(free_channels.subprocess, "run", return_value=completed) as run, \
                 mock.patch.object(free_channels, "_proc_identity", return_value=identity):
             ports = free_channels.owned_ports()
+            ipv4 = free_channels.owned_ports("127.0.0.1")
+            ipv6 = free_channels.owned_ports("::1")
         self.assertEqual(ports, [3000, 3001, 3100, 25600])
+        self.assertEqual(ipv4, [3000, 3100, 25600])
+        self.assertEqual(ipv6, [3001, 25600])
         args = run.call_args.args[0]
         self.assertIn("-F", args)
         self.assertIn("pcn", args)
@@ -398,6 +402,18 @@ class OwnedPortTests(unittest.TestCase):
         self.assertNotIn("-like", script)
         self.assertIn("-in $taskHosts", script)
         self.assertIn("DeepSeek Harness.exe", script)
+        ipv4 = free_channels.windows_owned_ports_script([], "127.0.0.1")
+        ipv6 = free_channels.windows_owned_ports_script([], "::1")
+        self.assertIn("LocalAddress -in @('127.0.0.1')", ipv4)
+        self.assertIn("LocalAddress -in @('::1')", ipv6)
+
+    def test_account_channel_checks_the_address_used_by_the_request(self):
+        def ports(address=None):
+            return [25600] if address == "::1" else []
+        with mock.patch.object(free_channels, "owned_ports", side_effect=ports) as owners:
+            with self.assertRaisesRegex(ValueError, "尚未发送密钥"):
+                free_channels.verify_endpoint("http://127.0.0.1:25600/v1")
+        owners.assert_called_once_with("127.0.0.1")
 
 
 class TokenSaverTests(unittest.TestCase):

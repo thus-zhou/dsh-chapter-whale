@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 from fastapi.testclient import TestClient
 from manager import app as module
+from manager import ai_tools
 from integration import studio, writer_runner as writer, model_roles as roles, bridge, memory_library, scheduler
 
 PASS={"success":True,"review_decision":"pass","needs_revision":False,
@@ -16,6 +17,41 @@ PASS={"success":True,"review_decision":"pass","needs_revision":False,
 
 
 class StudioTests(unittest.TestCase):
+    def test_creative_chat_redacts_decoded_reply_and_proposal(self):
+        credential = 'fixture-中文-"\\end'
+        answer = {"reply": f"参考 {credential}", "proposal": {"style": f"保留留白 {credential}"}}
+        client = Mock(chat=AsyncMock(return_value=json.dumps(answer, ensure_ascii=True)))
+        path = self.project / ".webnovel" / "creative_brief.json"
+        writer.atomic_json(path, {"schema": 1, "revision": 0, "brief": {}, "history": []})
+        with patch.object(ai_tools, "services", return_value=(Mock(return_value=client), studio.brief_service())):
+            result = ai_tools.converse(self.project, "离线作品", "文风怎么写",
+                                       {"model": "stub", "api_key": credential}, 0)
+        self.assertEqual(result["reply"], "参考 [redacted]")
+        self.assertEqual(result["proposal"], {"style": "保留留白 [redacted]"})
+        stored = writer.strict_json(path, {})
+        self.assertEqual(stored["history"][-1]["proposal"], result["proposal"])
+        self.assertNotIn(credential, stored["history"][-1]["content"])
+
+    def test_creative_chat_opens_legacy_brief_without_history(self):
+        client = Mock(chat=AsyncMock(return_value='{"reply":"可以先确定叙事视角。"}'))
+        path = self.project / ".webnovel" / "creative_brief.json"
+        writer.atomic_json(path, {"schema": 1, "revision": 2, "brief": {"genre": "悬疑"}})
+        with patch.object(ai_tools, "services", return_value=(Mock(return_value=client), studio.brief_service())):
+            result = ai_tools.converse(self.project, "离线作品", "先聊视角",
+                                       {"model": "stub", "api_key": "fixture-chat"}, 2)
+        self.assertEqual(result["revision"], 3)
+        self.assertEqual([item["role"] for item in result["history"]], ["user", "assistant"])
+
+    def test_creative_chat_fallback_redacts_escaped_credential(self):
+        credential = 'fixture-中文-"\\end'
+        encoded = json.dumps(credential, ensure_ascii=True)
+        client = Mock(chat=AsyncMock(return_value='{"reply":' + encoded))
+        with patch.object(ai_tools, "services", return_value=(Mock(return_value=client), studio.brief_service())):
+            result = ai_tools.converse(self.project, "离线作品", "先聊视角",
+                                       {"model": "stub", "api_key": credential}, 0)
+        self.assertEqual(result["reply"], '{"reply":"[redacted]"')
+        self.assertEqual(result["proposal"], {})
+
     def test_saved_chapter_polish_keeps_classified_error_and_preserves_source(self):
         from integration.failure_info import PolishIncomplete,details
         source=self.project/'正文/第1章-原稿.md';source.write_text('保存的原稿。',encoding='utf-8')
@@ -414,10 +450,11 @@ class StudioTests(unittest.TestCase):
         identity='a'*32
         path=studio.project_file(self.project,'batches',identity)
         writer.atomic_json(path,{'id':identity,'targets':[1],'word_count':3000,'max_revisions':2,'status':'partial','finished_at':'old'})
-        async def observe(*args):
+        async def observe(*args, generation_op_id):
             current=writer.strict_json(path,{})
             self.assertEqual(current['status'],'running')
             self.assertNotIn('finished_at',current)
+            self.assertEqual(generation_op_id, f"studio-batch-{identity}-1-0")
             raise RuntimeError('fixture failure')
         with patch.object(writer,'_generate_chapter_locked',side_effect=observe):
             with self.assertRaisesRegex(RuntimeError,'fixture failure'):

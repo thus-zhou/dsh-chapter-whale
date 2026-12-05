@@ -8,7 +8,7 @@ import json
 import re
 from pathlib import Path
 
-from . import bridge
+from . import bridge, lock_manager
 
 SCHEMA = 1
 SEVERITIES = ("info", "minor", "major")
@@ -81,7 +81,7 @@ def _load(project):
                 "actions": {key: 0 for key in ACTIONS}, "samples": []}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {"schema": SCHEMA, "checks": 0, "paragraphs": 0, "findings": 0,
                 "actions": {key: 0 for key in ACTIONS}, "samples": []}
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
@@ -92,12 +92,8 @@ def _load(project):
 
 
 def _save(project, data):
-    path = _path(project)
-    path.parent.mkdir(parents=True, exist_ok=True)
     data["schema"] = SCHEMA
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    temp.replace(path)
+    bridge.write_json_atomic(_path(project), data)
 
 
 def paragraphs_of(text):
@@ -145,7 +141,7 @@ def check(text, *, scope="chapter", ignore_terms=(), record=True, project=None):
         if marker:
             summary_hits.append((index, marker, _body_of(row, marker)))
         # 「重复小结」要真有两个内容相近的收束段，不能只要出现两次标记词就报。
-        if len(summary_hits) >= 2:
+        if marker and len(summary_hits) >= 2:
             previous = summary_hits[-2]
             if _similar_paragraph(previous[2], summary_hits[-1][2]):
                 if _ignored(row, ignore_terms):
@@ -163,17 +159,19 @@ def check(text, *, scope="chapter", ignore_terms=(), record=True, project=None):
                     findings.append(_finding("style.explainer_tail", row, paragraph=index,
                                              start=row.index(tail), end=len(row),
                                              suggestion="删掉解释句，让结尾停在动作或画面上"))
-        if any(word in row for word in ("保证过审", "一定能上榜", "必上推荐")):
+        if any(word in row for word in ("保证过审", "一定能上榜", "一定能上推荐", "必上推荐")):
             findings.append(_finding("platform.no_basis_claim", row, paragraph=index,
                                      start=0, end=len(row), suggestion="平台规则只作提醒，不承诺过审"))
-        flat = re.sub(r"\s+", "", row)
+        indices = [index for index, char in enumerate(row) if not char.isspace()]
+        flat = "".join(row[index] for index in indices)
         for match in re.finditer(r"([\u4e00-\u9fff]{2})\1", flat):
             word = match.group(0)
             if word[:2] in STACK_WHITELIST or word[:2] in REDUP_WHITELIST or _ignored(word, ignore_terms):
                 ignored += 1
                 continue
-            findings.append(_finding("style.tautology", word, paragraph=index,
-                                     start=match.start(), end=match.end(),
+            start, end = indices[match.start()], indices[match.end() - 1] + 1
+            findings.append(_finding("style.tautology", row[start:end], paragraph=index,
+                                     start=start, end=end,
                                      suggestion=f"「{word}」重复，删掉一个或换说法"))
     # 同质对白：连续四句长度接近且同以「我/你/他/她」开头
     run = []
@@ -183,28 +181,33 @@ def check(text, *, scope="chapter", ignore_terms=(), record=True, project=None):
             run = []
             continue
         line = match.group(1).strip()
+        if line[:1] not in {"我", "你", "他", "她"}:
+            run = []
+            continue
         if run and (abs(len(line) - len(run[-1][1])) <= 6 and line[:1] == run[-1][1][:1]):
             run.append((index, line))
-        elif not run:
-            run = [(index, line)]
         else:
             run = [(index, line)]
         if len(run) >= 4:
             quote = " / ".join(item[1][:20] for item in run)
-            if not _ignored(quote, ignore_terms):
-                findings.append(_finding("style.homogeneous_dialogue", quote, paragraph=run[0][0],
-                                         start=0, end=len(quote),
+            first_index = run[0][0]
+            if _ignored(quote, ignore_terms):
+                ignored += 1
+            else:
+                findings.append(_finding("style.homogeneous_dialogue", quote, paragraph=first_index,
+                                         start=0, end=len(rows[first_index]),
                                          suggestion="给其中一两句换长度、换开头或改成动作"))
             run = []
     findings = findings[:MAX_FINDINGS]
     if record and project is not None:
-        data = _load(project)
-        data["checks"] = int(data.get("checks") or 0) + 1
-        data["paragraphs"] = int(data.get("paragraphs") or 0) + len(rows)
-        data["findings"] = int(data.get("findings") or 0) + len(findings)
-        data["last_check_at"] = bridge.now_iso()
-        data["last_scope"] = str(scope or "")
-        _save(project, data)
+        with lock_manager.hold(project, "diagnostics", "style_rules"):
+            data = _load(project)
+            data["checks"] = int(data.get("checks") or 0) + 1
+            data["paragraphs"] = int(data.get("paragraphs") or 0) + len(rows)
+            data["findings"] = int(data.get("findings") or 0) + len(findings)
+            data["last_check_at"] = bridge.now_iso()
+            data["last_scope"] = str(scope or "")
+            _save(project, data)
     return {"scope": scope, "paragraphs": len(rows), "findings": findings,
             "counts": {rule_id: sum(1 for row in findings if row["rule_id"] == rule_id) for rule_id in RULES},
             "ignored": ignored, "advisory_only": [row["rule_id"] for row in findings if row["advisory"]]}
@@ -216,13 +219,14 @@ def record_action(project, rule_id, action, *, note="", actor="author"):
         raise ValueError("规则 ID 无效")
     if action not in ACTIONS:
         raise ValueError("动作无效")
-    data = _load(project)
-    data["actions"][action] = int(data["actions"].get(action) or 0) + 1
-    samples = data.setdefault("samples", [])
-    samples.append({"rule_id": rule_id, "action": action, "at": bridge.now_iso(),
-                    "actor": str(actor or ""), "note": str(note or "")[:200]})
-    del samples[:-LEDGER_LIMIT]
-    _save(project, data)
+    with lock_manager.hold(project, "diagnostics", "style_rules"):
+        data = _load(project)
+        data["actions"][action] = int(data["actions"].get(action) or 0) + 1
+        samples = data.setdefault("samples", [])
+        samples.append({"rule_id": rule_id, "action": action, "at": bridge.now_iso(),
+                        "actor": str(actor or ""), "note": str(note or "")[:200]})
+        del samples[:-LEDGER_LIMIT]
+        _save(project, data)
     return {"status": "recorded", "rule_id": rule_id, "action": action}
 
 
@@ -247,9 +251,10 @@ def ignore_terms(project, terms=None, *, limit=20):
             return []
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             return []
-        return [str(row) for row in data.get("terms") or []][:limit]
+        values = data.get("terms") if isinstance(data, dict) else None
+        return [str(row) for row in values][:limit] if isinstance(values, list) else []
     values = []
     for row in terms:
         text = str(row or "").strip()
@@ -259,8 +264,7 @@ def ignore_terms(project, terms=None, *, limit=20):
             values.append(text)
     if len(values) > limit:
         raise ValueError("忽略词过多")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"terms": values}, ensure_ascii=False), encoding="utf-8")
+    bridge.write_json_atomic(path, {"terms": values})
     return values
 
 

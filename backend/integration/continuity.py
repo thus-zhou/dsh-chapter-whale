@@ -106,9 +106,9 @@ def conflicts(project):
                 _, digest = _chapter_body(project, int(actual["chapter"]))
             except (ValueError, OSError):
                 digest = ""
-            if digest and digest != actual.get("sha256"):
+            if not digest or digest != actual.get("sha256"):
                 rows.append({"kind": "source_stale", "severity": "high", "item": item["id"], "title": item["title"],
-                             "message": f"第{actual['chapter']}章正文已变化，伏笔依据失效", "chapter": actual["chapter"]})
+                             "message": f"第{actual['chapter']}章正文已变化或无法读取，伏笔依据失效", "chapter": actual["chapter"]})
         if item.get("source", {}).get("kind") == "chapter":
             state_fresh = memory.freshness(project, item, cache)
             if state_fresh == "stale":
@@ -213,9 +213,8 @@ def impact(project):
         elif old is None:
             missing.append(number)
     removed = [n for n in stored if n not in current]
-    known = changed + [{"chapter": n, "derived": [], "reports": []} for n in missing]
     return {"changed": changed, "added": missing, "removed": removed,
-            "affected": len(known), "unknown": "索引只覆盖已知引用；未记录依赖的历史章节可能仍受影响，无法保证绝对无影响。",
+            "affected": len(changed) + len(missing) + len(removed), "unknown": "索引只覆盖已知引用；未记录依赖的历史章节可能仍受影响，无法保证绝对无影响。",
             "built_at": index.get("built_at", "")}
 
 
@@ -238,7 +237,7 @@ def rebuild(project, chapter=None):
             _, digest = _chapter_body(project, int(actual["chapter"]))
         except (ValueError, OSError):
             digest = ""
-        if digest and digest != actual.get("sha256"):
+        if not digest or digest != actual.get("sha256"):
             marked.append({"id": item["id"], "title": item["title"], "chapter": actual["chapter"]})
     return {"index": counts, "stale": marked, "chapter": chapter or None,
             "previous": bool(before), "needs_review": bool(marked)}

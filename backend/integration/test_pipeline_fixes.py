@@ -249,6 +249,24 @@ class GateRecomputeTest(unittest.TestCase):
             self.assertFalse(status["valid"])
             self.assertEqual(status["stale_reason"], "contract_unbound")
 
+    def test_report_requires_a_current_body_and_a_recorded_digest(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = make_project(root)
+            contract = bridge.creative_contract_hash(root)
+            unbound = quality_gate.save_report(root, 1, review_payload(), body_sha256=None, contract_hash=contract)
+            status = quality_gate.status(root, 1, record=unbound)
+            self.assertFalse(status["valid"])
+            self.assertEqual(status["stale_reason"], "body_unbound")
+            bound = quality_gate.save_report(root, 1, review_payload(), body_sha256=bridge.body_digest(BODY),
+                                             contract_hash=contract)
+            self.assertTrue(quality_gate.status(root, 1, record=bound)["valid"])
+            path.unlink()
+            self.assertEqual(quality_gate.status(root, 1, record=bound)["stale_reason"], "body_missing")
+
+    def test_malformed_local_review_does_not_break_panel(self):
+        self.assertIsNone(quality_gate.judge(["invalid review"])["quality_pass"])
+
     def test_history_recomputes_thresholds_and_contract_for_historical_body(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

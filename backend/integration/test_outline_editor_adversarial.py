@@ -277,7 +277,12 @@ class FileSafetyTest(unittest.TestCase):
             secret = Path(folder) / "secret.md"
             secret.write_text("外部内容\n", encoding="utf-8")
             link = project / "大纲" / "链接.md"
-            link.symlink_to(secret)
+            try:
+                link.symlink_to(secret)
+            except (OSError, NotImplementedError) as error:
+                if isinstance(error, OSError) and getattr(error, 'winerror', None) != 1314:
+                    raise
+                self.skipTest("当前环境不能创建符号链接")
             with self.assertRaises(oe.OutlineError) as caught:
                 oe.read_file(project, "链接.md")
             self.assertEqual(caught.exception.code, "path_escape")
@@ -470,7 +475,12 @@ class MetaAndManualTest(unittest.TestCase):
             outside = Path(folder) / "secret.md"
             outside.write_text("secret\n", encoding="utf-8")
             (project / "设定").mkdir(exist_ok=True)
-            (project / "设定" / "链接.md").symlink_to(outside)
+            try:
+                (project / "设定" / "链接.md").symlink_to(outside)
+            except (OSError, NotImplementedError) as error:
+                if isinstance(error, OSError) and getattr(error, 'winerror', None) != 1314:
+                    raise
+                self.skipTest("当前环境不能创建符号链接")
             with self.assertRaises(oe.OutlineError) as caught:
                 oe.write_lore(project, "链接.md", content="覆盖")
             self.assertEqual(caught.exception.code, "path_escape")

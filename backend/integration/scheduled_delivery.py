@@ -18,18 +18,15 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from . import bridge, draft_delivery, platform_adapters, platform_schedule as ps
+from . import publication_state
 from . import schedule_buffer as sb
 from . import scheduler as s, writer_runner as writer
 
 SCHEDULED_VERIFICATION = "platform_schedule_intent_and_readback_identity"
 _REMOTE_KEYS = ("remote_id", "planned_at", "chapter_id", "book_id", "account", "content_sha256")
-
-
-def _platform_of(job: Mapping[str, Any]) -> str:
-    return str(job.get("platform") or job.get("publisher") or "fanqie").strip().lower()
 
 
 def _inside_runs_root(path: Path) -> bool:
@@ -71,25 +68,36 @@ def _caps(capability: Mapping[str, Any]) -> Mapping[str, Any]:
 def _submit_planned(job_id: str, job: Mapping[str, Any], capability: Mapping[str, Any],
                     store: Dict[str, Any]) -> Dict[str, Any]:
     """按计划提交单章；返回写入统计。绝不因为异常而重复写同一章。"""
+    with sb.store_lock(job_id):
+        latest = sb.load_store(job_id)
+        if latest["revision"] != store["revision"]:
+            raise sb.ScheduleStoreConflict("排期台账已被更新，请重新计算排期")
+        return _submit_planned_locked(job_id, job, capability, latest)
+
+
+def _submit_planned_locked(job_id: str, job: Mapping[str, Any], capability: Mapping[str, Any],
+                           store: Dict[str, Any]) -> Dict[str, Any]:
     caps = _caps(capability)
-    platform = _platform_of(job)
+    target = sb.schedule_target(job)
+    platform, account, book = target
     limit = caps.get("max_scheduled")
     lead = caps.get("lead_time_minutes")
     lead_minutes = lead if isinstance(lead, int) and not isinstance(lead, bool) else 0
-    now = datetime.now(timezone.utc)
-    intents = [item for item in store.get("intents", [])
+    current_intents = sb.target_items(store.get("intents"), target)
+    intents = [item for item in current_intents
                if isinstance(item, dict) and item.get("state") == "planned"]
     intents.sort(key=lambda item: (str(item.get("planned_at")), int(item.get("chapter_id") or 0)))
-    in_flight = sum(1 for item in store.get("intents", [])
-                    if isinstance(item, Mapping) and item.get("state") in sb.PLATFORM_STATES)
+    in_flight = sum(1 for item in current_intents if item.get("state") in sb.PLATFORM_STATES)
     remaining = None
     if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
         remaining = max(0, limit - in_flight)
-    done_chapters = {str(item.get("chapter_id")) for item in store.get("intents", [])
-                     if isinstance(item, Mapping)
-                     and item.get("state") in ("submitted", "scheduled_verified", "published")}
+    done_chapters = {str(item.get("chapter_id")) for item in current_intents
+                     if item.get("state") in ("submitted", "scheduled_verified", "published")}
     stats: Dict[str, Any] = {"submitted": 0, "stale": 0, "expired": 0, "unknown": 0,
                              "rejected": 0, "too_soon": 0, "duplicate": 0, "blocked": ""}
+    if store.get("replenish_stopped"):
+        stats["blocked"] = "已关闭补货，未提交排期"
+        return stats
     project = Path(str(job["project"]))
     try:
         receipts = writer.reviewed_chapters(project)
@@ -99,15 +107,14 @@ def _submit_planned(job_id: str, job: Mapping[str, Any], capability: Mapping[str
         return stats
     published = set(done_chapters)
     try:
-        published |= {str(c) for c in s._published_ids(str(job.get("book") or ""),
-                                                       str(job.get("account") or "") or None)}
+        published |= {str(c) for c in s._published_ids(book, account or None)}
     except Exception:  # noqa: BLE001 - 归档不可读时不扩大排除集
         pass
     blocking = sorted((set(existing) - set(receipts)) - {int(c) for c in published if str(c).isdigit()})
     first_blocking = blocking[0] if blocking else 0
     # 有待对账的章时，本轮一条都不写：先把“可能已收”的那条弄清，否则就会重复预约（T06）。
-    if any(isinstance(item, Mapping) and item.get("state") == "needs_review"
-           for item in store.get("intents", [])):
+    if any(item.get("state") == "needs_review" or sb.publication_body_pending(item)
+           for item in current_intents):
         stats["blocked"] = "存在待对账意图：先只读对账，再继续排期"
         return stats
     for intent in intents:
@@ -123,7 +130,9 @@ def _submit_planned(job_id: str, job: Mapping[str, Any], capability: Mapping[str
             intent["state"] = "needs_review"
             intent["last_error"] = "计划时刻不可解析"
             stats["unknown"] += 1
-            continue
+            stats["blocked"] = "计划时刻不可解析：已停止本轮写入"
+            break
+        now = datetime.now(timezone.utc)
         if moment <= now:
             intent["state"] = "expired"
             intent["last_error"] = "计划时刻已过：不自动补写，请对账后人工处理"
@@ -143,72 +152,89 @@ def _submit_planned(job_id: str, job: Mapping[str, Any], capability: Mapping[str
             stats["stale"] += 1
             continue
         path = str(receipt.get("destination") or "")
+        if platform_adapters.get_adapter(platform) is None:
+            stats["blocked"] = f"没有 {platform or '该平台'} 的排期适配器"
+            break
+        quality = publication_state.quality_advisory(project, chapter, content_sha256=receipt["sha256"])
+        if quality.get("available") is False:
+            stats["blocked"] = f"第{chapter}章质量审查记录暂不可读，恢复后再提交"
+            break
+        if quality.get("gate") == "block":
+            stats["blocked"] = f"第{chapter}章质量审查未通过，请修订并重新审查当前稿"
+            break
+        original_intent = dict(intent)
+        intent.update(state="needs_review", attempts=int(intent.get("attempts") or 0) + 1,
+                      last_error="排期提交尚未确认，需只读对账")
+        sb.save_store(job_id, store)
         try:
-            result = platform_adapters.submit_scheduled(platform, job, intent, path)
+            result = platform_adapters.submit_scheduled(platform, job, original_intent, path)
         except platform_adapters.AdapterUnavailable as exc:
             # 没有适配器是“还没这个能力”，不是“提交失败”，不计尝试次数。
+            intent.clear()
+            intent.update(original_intent)
             stats["blocked"] = str(exc)[:200]
             break
         except platform_adapters.AdapterRejected as exc:
-            intent["attempts"] = int(intent.get("attempts") or 0) + 1
             intent["state"] = "failed"
             intent["last_error"] = f"平台明确拒绝：{str(exc)[:200]}"
             stats["rejected"] += 1
+            sb.save_store(job_id, store)
             continue
-        except platform_adapters.AdapterResultUnknown as exc:
-            intent["attempts"] = int(intent.get("attempts") or 0) + 1
-            intent["state"] = "needs_review"
-            intent["last_error"] = f"提交结果未知，需只读对账：{str(exc)[:200]}"
-            stats["unknown"] += 1
-            # 结果未知时立刻停止本轮后续写入，先把这一章弄清。
-            stats["blocked"] = "提交结果未知：已停止本轮写入，先只读对账"
-            # 先把“可能已收”写进台账再退出：否则崩溃重跑会再提交一次（T06）。
-            sb.save_store(job_id, store)
-            break
         except Exception as exc:  # noqa: BLE001 - 未分类异常一律按未知处理
-            intent["attempts"] = int(intent.get("attempts") or 0) + 1
-            intent["state"] = "needs_review"
             intent["last_error"] = f"提交结果未知，需只读对账：{str(exc)[:200]}"
             stats["unknown"] += 1
             stats["blocked"] = "提交结果未知：已停止本轮写入，先只读对账"
-            sb.save_store(job_id, store)
             break
-        intent["attempts"] = int(intent.get("attempts") or 0) + 1
         intent["state"] = "submitted"
         intent["submitted_at"] = bridge.now_iso()
         intent["remote"] = {key: result.get(key) for key in _REMOTE_KEYS}
         intent["last_error"] = ""
         done_chapters.add(str(chapter))
         stats["submitted"] += 1
-        # 每写一章就落一次台账：写入成功与落盘之间崩溃时，下一轮能看到“已提交”。
+        # 成功回执取代提交前的待对账标记。
         sb.save_store(job_id, store)
     sb.save_store(job_id, store)
     return stats
 
 
 def _remote_state_from(store: Mapping[str, Any], planned: Mapping[str, Any],
-                       stats: Mapping[str, Any]) -> str:
-    intents = [item for item in store.get("intents") or [] if isinstance(item, Mapping)]
+                       stats: Mapping[str, Any], *, target: Tuple[str, str, str],
+                       target_versions=None) -> str:
+    intents = sb.target_items(store.get("intents"), target)
+    if target_versions is not None:
+        intents = [item for item in intents if str(item.get("chapter_id")) in target_versions
+                   and target_versions[str(item.get("chapter_id"))] in ("", item.get("version_sha256"))]
+        # Job-wide counts can include a refill of earlier chapters.
+        planned, stats = {}, {}
     states = {str(item.get("state")) for item in intents}
+    unverified_publication = any(sb.publication_body_pending(item) for item in intents)
+    if stats.get("unknown") or "needs_review" in states or unverified_publication:
+        return "needs_review"
     if "scheduled_verified" in states:
         return "scheduled_verified"
-    if stats.get("unknown") or "needs_review" in states:
-        return "needs_review"
     if stats.get("submitted") or "submitted" in states or "planned" in states:
         return "scheduled_pending"
     if planned.get("planned_count"):
         return "scheduled_pending"
+    published = {str(item.get("chapter_id")) for item in intents if sb.published_body_verified(item)}
+    if published and (target_versions is None or published >= target_versions.keys()):
+        return "published"
     return "local_draft"
 
 
 def step(job_id: str, job: Dict[str, Any], cycle: Dict[str, Any], quota: Dict[str, Any],
          record: Dict[str, Any], force: bool) -> Dict[str, Any]:
     settings = sb.normalize_settings(job.get("schedule_buffer"))
-    platform = _platform_of(job)
-    account, book = str(job.get("account") or ""), str(job.get("book") or "")
+    target = sb.schedule_target(job)
+    platform, account, book = target
     capability = ps.capability_for(platform, account, book)
     auto_ok, auto_reason = ps.can_auto_schedule(capability)
-    store = sb.load_store(job_id)
+    store_error = ""
+    try:
+        store = sb.load_store(job_id)
+    except sb.ScheduleStoreConflict as exc:
+        store = {}
+        store_error = str(exc)
 
     # 先把本机写到“已审定未变”；这步不碰平台。
     # 注意：不得在调用前改写 cycle，否则空新批次会被误判为旧批次残留而丢失 run_date/slot。
@@ -226,12 +252,26 @@ def step(job_id: str, job: Dict[str, Any], cycle: Dict[str, Any], quota: Dict[st
                              "not_attempted")
     if base.get("status") not in {"success", "needs_revision", "blocked", "already_ran"}:
         return base
+    target_versions = {str(chapter): "" for chapter in cycle.get("target_ids", []) if type(chapter) is int}
+    for entry in cycle.get("draft_chapters") or []:
+        if isinstance(entry, dict) and str(entry.get("chapter_id")) in target_versions:
+            target_versions[str(entry["chapter_id"])] = entry.get("sha256") or ""
+
+    def finish_schedule(info, remote_state):
+        cycle["remote_state"] = remote_state
+        cycle["schedule_status"] = info["status"]
+        base["cycle"] = cycle
+        s._update_run(job_id, {"cycle": cycle})
+        return _patch_record(base, info, remote_state)
+
+    if store_error:
+        return finish_schedule({"status": "schedule_conflict", "reason": store_error, "auto_allowed": False},
+                               "not_attempted")
 
     project = Path(str(job["project"]))
     published: set = set()
     try:
-        published = {int(c) for c in s._published_ids(str(job.get("book") or ""),
-                                                     str(job.get("account") or "") or None)}
+        published = {int(c) for c in s._published_ids(book, account or None)}
     except Exception:  # noqa: BLE001 - 归档不可读时按“没有已发布章”处理
         published = set()
     approved = sb.approved_candidates(project, published=published)
@@ -250,27 +290,31 @@ def step(job_id: str, job: Dict[str, Any], cycle: Dict[str, Any], quota: Dict[st
         "replenish_stopped": bool(store.get("replenish_stopped")),
         "plan_status": planned.get("status"),
     }
-    if store.get("replenish_stopped"):
-        info["status"] = "stopped"
-        info["reason"] = "已关闭补货：不新增排期，远端已有预约不动"
-        remote = "scheduled_pending" if (store.get("intents") or []) else "local_draft"
-        cycle["remote_state"] = remote
-        cycle["schedule_status"] = info["status"]
-        s._update_run(job_id, {"cycle": cycle})
-        return _patch_record(base, info, remote)
+    if store.get("replenish_stopped") or not settings["enabled"]:
+        stopped = bool(store.get("replenish_stopped"))
+        info["status"] = "stopped" if stopped else "disabled"
+        info["reason"] = "已关闭补货：不新增排期，远端已有预约不动" if stopped else "排期缓冲未开启"
+        info["auto_allowed"] = False
+        remote = _remote_state_from(store, {}, {}, target=target, target_versions=target_versions)
+        return finish_schedule(info, remote)
     if not auto_ok:
         # 关键分支：平台排期与草稿分不清时，只交本地存稿候选。
         info["status"] = "capability_unknown"
-        cycle["remote_state"] = "capability_unknown"
-        cycle["schedule_status"] = info["status"]
-        s._update_run(job_id, {"cycle": cycle})
-        return _patch_record(base, info, "capability_unknown")
+        return finish_schedule(info, "capability_unknown")
 
-    applied = sb.apply_plan(job_id, job, planned, store=store)
-    store = sb.load_store(job_id)
-    submitted = _submit_planned(job_id, job, capability, store)
-    store = sb.load_store(job_id)
-    remote_state = _remote_state_from(store, planned, submitted)
+    try:
+        applied = sb.apply_plan(job_id, job, planned, store=store)
+        submitted = _submit_planned(job_id, job, capability, store)
+        store = sb.load_store(job_id)
+    except sb.ScheduleStoreConflict as exc:
+        try:
+            latest = sb.load_store(job_id)
+            remote = _remote_state_from(latest, {}, {}, target=target, target_versions=target_versions)
+        except sb.ScheduleStoreConflict:
+            remote = "not_attempted"
+        info.update(status="schedule_conflict", reason=str(exc), auto_allowed=False)
+        return finish_schedule(info, remote)
+    remote_state = _remote_state_from(store, planned, submitted, target=target, target_versions=target_versions)
     info.update({"status": "submitted" if submitted["submitted"] else "planned",
                  "intents_added": applied["added"], "replaced": applied["replaced"],
                  "cancelled": applied["cancelled"], "intents_total": applied["total"],
@@ -283,17 +327,11 @@ def step(job_id: str, job: Dict[str, Any], cycle: Dict[str, Any], quota: Dict[st
         info["reason"] = submitted["blocked"]
     if applied["blocked"]:
         info["apply_blocked"] = applied["blocked"][:5]
-    # 让 job summary 与运行记录看到同一份事实：本地成功 ≠ 已发布。
-    cycle["remote_state"] = remote_state
-    cycle["schedule_status"] = info["status"]
-    base["cycle"] = cycle
-    s._update_run(job_id, {"cycle": cycle})
-    return _patch_record(base, info, remote_state)
+    return finish_schedule(info, remote_state)
 
 
 def state_for_job(job_id: str, job: Mapping[str, Any]) -> Dict[str, Any]:
-    platform = _platform_of(job)
-    account, book = str(job.get("account") or ""), str(job.get("book") or "")
+    platform, account, book = sb.schedule_target(job)
     capability = ps.capability_for(platform, account, book)
     auto_ok, reason = ps.can_auto_schedule(capability)
     summary = sb.coverage_summary(job_id, job)

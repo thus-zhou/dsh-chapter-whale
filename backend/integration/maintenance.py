@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from integration import chapter_versions as versions
-from integration import lock_manager
+from integration import lock_manager, transaction_journal
 from integration import workbench_db as wb
 
 # 审计 C3-06：snapshots / revision_previews 不再整目录永久保护。
@@ -28,7 +28,8 @@ from integration import workbench_db as wb
 _PREVIEW_DIRS = ("previews", "preview-cache", "history")
 _EVIDENCE_DIRS = ("snapshots", "revision_previews")
 _KEEP_NAMES = {"manifest.json", "index.json", "receipts.json", "writer_receipts.json"}
-_RETENTION_KEEP = {"quality_reviews": 20, "drafts_history": 20, "context_manifests": 5}
+_QUALITY_HISTORY_KEEP = 20
+_RETENTION_KEEP = {"drafts_history": 20, "context_manifests": 5}
 _SECRET_KEYS = {"api_key", "apikey", "token", "secret", "password", "authorization",
                 "content", "body", "outline", "master_outline", "card_md", "text"}
 
@@ -55,14 +56,16 @@ def _referenced_snapshot_ids(project) -> Tuple[Set[str], bool]:
     if not wb.db_path(project).exists():
         return ids, False
     try:
-        with wb.connect(project) as db:
+        with wb.connect(project, readonly=True) as db:
             for row in db.execute("SELECT anchor_json FROM annotations "
                                   "WHERE anchor_json IS NOT NULL AND anchor_json!=''"):
                 try:
                     anchor = json.loads(row[0] or "{}")
                 except ValueError:
                     return ids, True
-                digest = anchor.get("base_snapshot_id") if isinstance(anchor, dict) else None
+                if not isinstance(anchor, dict):
+                    return ids, True
+                digest = anchor.get("base_snapshot_id")
                 if digest:
                     ids.add(str(digest))
             for row in db.execute("SELECT base_snapshot_id FROM preview_index "
@@ -73,7 +76,7 @@ def _referenced_snapshot_ids(project) -> Tuple[Set[str], bool]:
     return ids, False
 
 
-def _protected_paths(project) -> Tuple[Set[str], bool]:
+def _protected_paths(project) -> Tuple[Set[str], bool, bool]:
     protected: Set[str] = set()
     mapping = versions.chapter_map(project)
     for path in mapping.values():
@@ -89,37 +92,33 @@ def _protected_paths(project) -> Tuple[Set[str], bool]:
     for digest in referenced:
         protected.add(str((meta_dir / "snapshots" / f"{digest}.txt").resolve()))
     if not wb.db_path(project).exists():
-        return protected, unknown_refs
+        return protected, unknown_refs, False
     try:
-        wb.initialize(project)
-        with wb.connect(project) as db:
+        with wb.connect(project, readonly=True) as db:
             for row in db.execute("SELECT path, ref_count, protected FROM artifact_refs"):
                 if row[0] and (int(row[1] or 0) > 0 or int(row[2] or 0)):
                     protected.add(str((Path(project) / row[0]).resolve()))
-    except sqlite3.Error:
-        pass
-    return protected, unknown_refs
+    except (sqlite3.Error, OSError, TypeError, ValueError):
+        return protected, unknown_refs, True
+    return protected, unknown_refs, False
 
 
 def _candidate_files(project) -> List[Path]:
     root = Path(project) / ".webnovel"
-    project_root = Path(project).resolve()
     result = []
     for name in _PREVIEW_DIRS + _EVIDENCE_DIRS:
         folder = root / name
-        if folder.is_symlink() or not folder.is_dir():
-            continue
         try:
-            if project_root not in folder.resolve().parents and folder.resolve() != project_root:
-                continue
-        except OSError:
+            transaction_journal.assert_within(project, folder.absolute())
+        except (OSError, transaction_journal.UnsafePath):
+            continue
+        if not folder.is_dir():
             continue
         for path in folder.rglob("*"):
             if path.is_file() and path.name not in _KEEP_NAMES and not path.is_symlink():
                 try:
-                    if project_root not in path.resolve().parents:
-                        continue
-                except OSError:
+                    transaction_journal.assert_within(project, path.absolute())
+                except (OSError, transaction_journal.UnsafePath):
                     continue
                 result.append(path)
     return sorted(result)
@@ -134,6 +133,38 @@ def _revision_preview_open(path: Path) -> bool:
     if not isinstance(data, dict):
         return True
     return str(data.get("state") or "pending") == "pending"
+
+
+def _prune_quality_reviews(db: sqlite3.Connection) -> int:
+    from integration.quality import MAX_AUTO_REVIEWS
+
+    # Local diagnostics cannot expire binding evidence or reset the auto-review quota.
+    db.execute(
+        """WITH recent AS (
+            SELECT id, ROW_NUMBER() OVER (PARTITION BY chapter_id ORDER BY id DESC) AS position
+            FROM quality_reviews
+        ), evidence AS (
+            SELECT id, ROW_NUMBER() OVER (
+                PARTITION BY chapter_id, version_id, evidence_sha256 ORDER BY id DESC
+            ) AS position
+            FROM quality_reviews
+            WHERE TRIM(reviewer) NOT IN ('', 'A-local')
+                AND (evidence_sha256 IS NULL OR evidence_sha256 != '')
+        ), auto_reviews AS (
+            SELECT id, ROW_NUMBER() OVER (
+                PARTITION BY chapter_id, version_id ORDER BY id DESC
+            ) AS position
+            FROM quality_reviews WHERE reviewer NOT IN ('author', 'A-local')
+        )
+        DELETE FROM quality_reviews
+        WHERE id NOT IN (
+            SELECT id FROM recent WHERE position <= ?
+            UNION ALL SELECT id FROM evidence WHERE position = 1
+            UNION ALL SELECT id FROM auto_reviews WHERE position <= ?
+        )""",
+        (_QUALITY_HISTORY_KEEP, MAX_AUTO_REVIEWS),
+    )
+    return int(db.execute("SELECT changes()").fetchone()[0])
 
 
 def _apply_db_retention(project, now: float) -> Dict[str, int]:
@@ -151,6 +182,7 @@ def _apply_db_retention(project, now: float) -> Dict[str, int]:
             cur = db.execute("DELETE FROM idempotency_keys WHERE datetime(expires_at) < datetime(?)",
                              (now_stamp,))
             removed["idempotency_keys"] = int(cur.rowcount or 0)
+            removed["quality_reviews"] = _prune_quality_reviews(db)
             for table, keep in _RETENTION_KEEP.items():
                 cur = db.execute(
                     f"DELETE FROM {table} WHERE id NOT IN (SELECT id FROM "
@@ -167,18 +199,20 @@ def collect_garbage(project, *, dry_run: bool = True, min_age_seconds: int = 7 *
     # 审计 C3-05：锁文件现在位于管理器数据目录/系统临时目录，dry-run 不会
     # 在只读书的项目目录里 mkdir/open 失败，也不留下永久 L8 文件。
     with lock_manager.hold(project, "diagnostics", "diagnostics", timeout=10.0):
-        protected, protect_evidence = _protected_paths(project)
+        protected, protect_evidence, protect_artifacts = _protected_paths(project)
+        root = Path(project) / ".webnovel"
         cutoff = time.time() - max(0, int(min_age_seconds))
         removed, kept, freed = [], [], 0
         for path in _candidate_files(project):
             resolved = str(path.resolve())
-            if resolved in protected:
+            kind = path.relative_to(root).parts[0]
+            if protect_artifacts or resolved in protected:
                 kept.append(resolved)
                 continue
-            if protect_evidence and path.parent.name in _EVIDENCE_DIRS:
+            if protect_evidence and kind in _EVIDENCE_DIRS:
                 kept.append(resolved)
                 continue
-            if path.parent.name == "revision_previews" and _revision_preview_open(path):
+            if kind == "revision_previews" and _revision_preview_open(path):
                 kept.append(resolved)
                 continue
             try:
@@ -196,7 +230,7 @@ def collect_garbage(project, *, dry_run: bool = True, min_age_seconds: int = 7 *
                 except OSError:
                     removed.pop()
                     freed -= stat.st_size
-        retention = {} if dry_run else _apply_db_retention(project, time.time())
+        retention = {} if dry_run or protect_artifacts else _apply_db_retention(project, time.time())
         return {"status": "dry_run" if dry_run else "collected", "dry_run": bool(dry_run),
                 "removed": removed, "kept": len(kept), "bytes": freed,
                 "count": len(removed), "db_retention": retention}
@@ -430,6 +464,8 @@ def schema_report(project) -> Dict[str, Any]:
         return base
     key = str(path.resolve())
     try:
+        info = path.stat()
+        file_state = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         with wb.connect(project, readonly=True) as db:
             stamp = int(db.execute("PRAGMA schema_version").fetchone()[0])
             try:
@@ -437,12 +473,12 @@ def schema_report(project) -> Dict[str, Any]:
                 meta_version = str(meta_row[0]) if meta_row else None
             except sqlite3.Error:
                 meta_version = None
-            cache_key = (stamp, meta_version)
+            cache_key = (file_state, stamp, meta_version)
             cached = _SCHEMA_CACHE.get(key)
             if cached is not None and cached[0] == cache_key:
                 return {**base, **dict(cached[1])}
             report = _inspect_schema(db)
-    except sqlite3.Error as exc:
+    except (OSError, sqlite3.Error) as exc:
         return {**base, "error": str(exc)}
     _SCHEMA_CACHE[key] = (cache_key, report)
     return {**base, **report}
@@ -665,13 +701,13 @@ def export_bundle(project, destination, *, allowed_dir=None) -> Dict[str, Any]:
         allowed = Path(allowed_dir).expanduser().resolve(strict=False)
         if resolved != allowed and allowed not in resolved.parents:
             raise MaintenanceError("destination_outside_allowed")
-    if resolved.exists():
+    if destination.is_symlink() or resolved.exists():
         raise MaintenanceError("destination_exists")
     with lock_manager.hold(project, "diagnostics", "diagnostics", timeout=10.0):
-        return _export_bundle_locked(project, destination, resolved)
+        return _export_bundle_locked(project, resolved)
 
 
-def _export_bundle_locked(project, destination: Path, resolved: Path) -> Dict[str, Any]:
+def _export_bundle_locked(project, destination: Path) -> Dict[str, Any]:
     destination.parent.mkdir(parents=True, exist_ok=True)
     report = {"health": health(project), "ledger": resource_ledger(project),
               "schema_version": wb.SCHEMA_VERSION, "generated_at": _now()}
@@ -691,13 +727,20 @@ def _export_bundle_locked(project, destination: Path, resolved: Path) -> Dict[st
             bundle.writestr("diagnostics.json", json.dumps(_strip(report), ensure_ascii=False, indent=2))
             bundle.writestr("chapters.index.json", json.dumps(manifest, ensure_ascii=False, indent=2))
             bundle.writestr("README.txt", "诊断包默认不含正文、大纲与密钥；仅哈希与计数。\n")
-        os.replace(temporary, destination)
+        size = os.stat(temporary).st_size
+        try:
+            if os.name == "nt":
+                os.rename(temporary, destination)
+            else:
+                os.link(temporary, destination)
+        except FileExistsError:
+            raise MaintenanceError("destination_exists") from None
     finally:
         try:
             os.unlink(temporary)
         except FileNotFoundError:
             pass
-    return {"status": "exported", "path": str(destination), "bytes": destination.stat().st_size,
+    return {"status": "exported", "path": str(destination), "bytes": size,
             "contains_content": False}
 
 

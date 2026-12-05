@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import threading
 import time
 import uuid
@@ -16,8 +17,25 @@ class PublicationBlocked(RuntimeError):
     """A stable reason code, deliberately excluding page/exception contents."""
 
 
+def _ensure_backend_importable():
+    # The publisher can also run directly with a standard Python interpreter.
+    backend = str(Path(__file__).resolve().parents[1])
+    if backend not in sys.path:
+        sys.path.insert(0, backend)
+
+
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def chapter_text_paths(directory, *, recursive=False):
+    """Include case variants and links so callers can reject unsafe files."""
+    folder = Path(directory)
+    if not folder.is_dir():
+        return []
+    entries = folder.rglob("*") if recursive else folder.iterdir()
+    return [path for path in entries
+            if path.suffix.lower() == ".txt" and (path.is_symlink() or path.is_file())]
 
 
 def read_json_strict(path):
@@ -127,20 +145,14 @@ def _contract_values(project, chapter=None):
         values["__learned_guide__"] = learning["guide"].strip()
     style_path = Path(project) / ".webnovel" / "style_profile.json"
     if style_path.exists():
-        import sys
-        root = str(Path(__file__).resolve().parents[1])
-        if root not in sys.path:
-            sys.path.insert(0, root)
+        _ensure_backend_importable()
         from integration import style_profile
         style = style_profile.digest(project=project)
         if style:
             values["__style_profile__"] = style
     memory_path = Path(project) / ".webnovel" / "shared_memory.json"
     if memory_path.exists() or memory_path.is_symlink():
-        import sys
-        root = str(Path(__file__).resolve().parents[1])
-        if root not in sys.path:
-            sys.path.insert(0, root)
+        _ensure_backend_importable()
         from integration import memory_library
         decisions = memory_library.contract(project)
         if chapter is not None:
@@ -170,9 +182,7 @@ def _scoped_decisions(project, chapter, decisions):
     rows = []
     disk_sha = None
     try:
-        import sys
-        if str(Path(__file__).resolve().parents[1]) not in sys.path:
-            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        _ensure_backend_importable()
         from integration import chapter_versions, workbench_db
         if workbench_db.db_path(project).exists():
             disk_path = chapter_versions.chapter_path(project, chapter)
@@ -224,7 +234,8 @@ def qualification_contract_matches(project, chapter, receipt, current_hash=None)
     can inherit the earlier qualification; another edit invalidates the scope.
     """
     current_hash=creative_contract_hash(project) if current_hash is None else current_hash
-    if not isinstance(receipt,dict):return False
+    if not isinstance(receipt, dict) or receipt.get('review_pending') or receipt.get('pending_writer_commit'):
+        return False
     if receipt.get('creative_contract_hash','')==current_hash:return True
     if type(chapter) is not int or chapter <= 0:
         return False
@@ -264,9 +275,7 @@ def body_digest(text):
 def _quality_pass_ok(review,body_sha256=None,project=None,chapter=None):
     """质量通过分支再交由唯一门禁复查；旧的无分项回执保持兼容。"""
     try:
-        import sys
-        root=str(Path(__file__).resolve().parents[1])
-        if root not in sys.path:sys.path.insert(0,root)
+        _ensure_backend_importable()
         from integration import quality_gate
         return quality_gate.pass_ok(review,body_sha256,project,chapter)
     except Exception:
@@ -287,10 +296,7 @@ def _author_confirmed_ok(review, body_sha256, project, chapter):
     if project is None or chapter is None:
         return False
     try:
-        import sys
-        root = str(Path(__file__).resolve().parents[1])
-        if root not in sys.path:
-            sys.path.insert(0, root)
+        _ensure_backend_importable()
         from integration import chapter_versions
         disk_path = chapter_versions.chapter_path(project, chapter)
         disk_sha = chapter_versions.file_sha256(disk_path)
@@ -315,6 +321,7 @@ def review_eligible(review,body_sha256,project=None,chapter=None):
     if review.get('review_decision')=='author_confirmed':
         return _author_confirmed_ok(review, body_sha256, project, chapter)
     if review.get('review_decision')=='waived_by_author_rule':
+        _ensure_backend_importable()
         from integration.editorial_release import valid
         auth=review.get('author_rule_authorization',{})
         if not isinstance(auth,dict):return False
@@ -327,9 +334,7 @@ def review_eligible(review,body_sha256,project=None,chapter=None):
             and review.get('body_sha256') == body_sha256
         )
     if review.get("review_decision")!="waived_by_E":return False
-    import sys
-    root=str(Path(__file__).resolve().parents[1])
-    if root not in sys.path:sys.path.insert(0,root)
+    _ensure_backend_importable()
     from integration import model_roles
     config=model_roles.load_config();authorization=review.get("executor_authorization",{})
     return (model_roles.enabled(config) and config.get("review_policy")=="e_decides" and isinstance(authorization,dict)
@@ -384,12 +389,29 @@ def archive_confirmed(source, destination, receipt):
     if valid_receipt(source, receipt["book"], receipt["chapter_id"], receipt["account"]) != receipt:
         raise PublicationBlocked("archive_receipt_missing")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists() or journal_path(destination).exists():
+    evidence = journal_path(destination)
+    if (source.is_symlink() or source.resolve() == destination.resolve()
+            or destination.is_symlink() or evidence.is_symlink()):
         raise PublicationBlocked("archive_collision")
-    # Receipt first, then non-overwriting link/unlink on this same-volume queue.
-    # A crash at any step leaves evidence; it never permits a new submit.
-    atomic_json(journal_path(destination), receipt)
-    os.link(source, destination)
+    if evidence.exists():
+        previous = read_json_strict(evidence)
+        # Reconciliation may supply a newer verification time for the same attempt.
+        identity = ("attempt_id", "book", "book_url", "account", "chapter_id",
+                    "title", "file_sha256", "body_sha256")
+        if (not isinstance(previous, dict) or not receipt.get("attempt_id")
+                or previous.get("state") != "platform_confirmed"
+                or any(previous.get(k) != receipt.get(k) for k in identity)):
+            raise PublicationBlocked("archive_collision")
+    else:
+        if destination.exists():
+            raise PublicationBlocked("archive_collision")
+        # Write the receipt before the non-overwriting same-volume link.
+        atomic_json(evidence, receipt)
+    if not destination.exists():
+        os.link(source, destination)
+    if (destination.is_symlink() or not source.samefile(destination)
+            or valid_receipt(destination, receipt["book"], receipt["chapter_id"], receipt["account"]) is None):
+        raise PublicationBlocked("archive_collision")
     if digest_file(source) != receipt["file_sha256"]:
         raise PublicationBlocked("queue_changed")
     source.unlink()
@@ -405,6 +427,8 @@ def validate_origin_plan(plan, files, book, account):
     project = Path(raw_project).resolve()
     receipts = read_json_strict(project / ".webnovel" / "writer_receipts.json")
     contract_hash = creative_contract_hash(project)
+    _ensure_backend_importable()
+    from integration import publication_state
     entries = plan.get("chapters", [])
     if not isinstance(receipts, dict) or len(entries) != len(files):
         raise PublicationBlocked("origin_plan_chapters_mismatch")
@@ -421,3 +445,8 @@ def validate_origin_plan(plan, files, book, account):
             receipt.get("sha256") != digest_file(source) or not qualification_contract_matches(project,entry.get('chapter_id'),receipt,contract_hash) or
             not review_eligible(review,body_digest(source.read_text(encoding="utf-8-sig")),project,entry.get('chapter_id'))):
             raise PublicationBlocked("origin_review_or_content_mismatch")
+        if not plan.get("reconcile_only"):
+            quality = publication_state.quality_advisory(
+                project, entry["chapter_id"], content_sha256=entry["source_sha256"])
+            if quality.get("available") is False:
+                raise PublicationBlocked("origin_quality_unavailable")

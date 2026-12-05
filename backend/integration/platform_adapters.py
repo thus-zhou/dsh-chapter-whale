@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Mapping, Optional, Protocol, runtime_checkable
 
+from . import platform_schedule as ps
+
 
 class AdapterUnavailable(RuntimeError):
     """没有该平台的适配器/能力：本次不写，下轮可再评估。"""
@@ -86,9 +88,22 @@ def submit_scheduled(platform: str, job: Mapping[str, Any], intent: Mapping[str,
         raise AdapterResultUnknown(f"适配器调用异常，结果未知：{str(exc)[:160]}") from exc
     if not isinstance(result, Mapping):
         raise AdapterResultUnknown("适配器返回不是对象，无法判定是否写入")
+    fields = {"platform": _norm, "account": lambda value: str(value).strip(),
+              "book_id": lambda value: str(value).strip(), "chapter_id": ps._norm_chapter}
+    for field, normalize in fields.items():
+        value = result.get(field)
+        expected = platform if field == "platform" else intent.get(field)
+        if value not in (None, "") and normalize(value) != normalize(expected):
+            raise AdapterResultUnknown(f"平台回执的 {field} 与排期意图不一致")
     flag = result.get("scheduled")
     if flag is False:
         raise AdapterRejected(str(result.get("reason") or "平台拒绝排期")[:200])
     if flag is not True:
         raise AdapterResultUnknown("适配器未明确返回 scheduled=True/False，结果未知")
+    moment = result.get("planned_at")
+    if moment not in (None, "") and not ps.same_instant(moment, intent.get("planned_at")):
+        raise AdapterResultUnknown("平台回执的排期时刻与排期意图不一致")
+    digest = result.get("content_sha256")
+    if digest not in (None, "") and str(digest).lower() != str(intent.get("version_sha256") or "").lower():
+        raise AdapterResultUnknown("平台回执的正文身份与排期意图不一致")
     return dict(result)

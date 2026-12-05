@@ -178,7 +178,7 @@ def public(project, chapter, *, count=2, word_count=3500):
     stored = load(project, chapter)
     current = plan(project, chapter, count=count, word_count=word_count)
     return {"schema_version": SCHEMA, "chapter": int(chapter),
-            "mode": "scenes", "estimate": {"requests": count, "review_requests": 1},
+            "mode": "scenes", "estimate": {"requests": len(current["cards"]), "review_requests": 1},
             "stored": stored, "current": current,
             "stale": bool(stored and stored.get("plan_hash") != current["plan_hash"]),
             "note": "场景模式不保证文笔更好；安静过渡场景不强制冲突、反转或钩子。"}

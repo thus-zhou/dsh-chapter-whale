@@ -21,7 +21,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from fanqie_auto_publish.publication_safety import body_digest
 
-from . import bridge, chapter_versions, publication_state
+from . import bridge, chapter_versions, lock_manager, publication_state, transaction_journal
 
 SCHEMA = 1
 STATE_DIR = "publish"
@@ -81,7 +81,8 @@ def workspace(project) -> Path:
     return Path(project) / ".webnovel" / STATE_DIR
 
 
-def _read(path: Path, default: Any, *, strict: bool = False) -> Any:
+def _read(project, path: Path, default: Any, *, strict: bool = False) -> Any:
+    path = _ensure_within(project, path)
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -91,9 +92,12 @@ def _read(path: Path, default: Any, *, strict: bool = False) -> Any:
 
 
 def _read_ledger_strict(path: Path) -> Dict[str, Any]:
-    if not path.exists():
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
-    data = _read(path, None, strict=True)
+    except (OSError, ValueError) as error:
+        raise PublishError(f"台账无法读取：{path.name}（{error.__class__.__name__}）") from error
     if not isinstance(data, dict):
         raise PublishError(f"意图台账格式损坏（根节点非对象）：{path.name}")
     return data
@@ -118,7 +122,8 @@ def _claim_intent(path: Path, data: Dict[str, Any]) -> bool:
     return True
 
 
-def _write(path: Path, data: Any) -> None:
+def _write(project, path: Path, data: Any) -> None:
+    path = _ensure_within(project, path)
     writer_atomic = getattr(bridge, "write_json_atomic", None)
     if writer_atomic is not None:
         writer_atomic(path, data)
@@ -133,19 +138,13 @@ def _now() -> str:
 
 
 def _ensure_within(project, path: Path) -> Path:
-    """写盘前的最后一道边界：目标必须落在项目目录内，且父目录不是符号链接。
-
-    `namespace()` 用占位名兜底，仍可能因为项目内某个中间目录被替换成链接而写到
-    项目外；这里在真正写文件前解析一次，越界就拒绝而不是静默跟随。
-    """
-    root = Path(project).resolve()
-    target = Path(path)
-    probe = target if target.exists() else target.parent
-    if not probe.exists():
-        probe = probe.parent
-    resolved = probe.resolve()
-    if resolved != root and root not in resolved.parents:
-        raise PublishError(f"目标路径越界：{target} 不在作品目录内")
+    """只在作品内的普通文件中读取和保存发布状态。"""
+    try:
+        target = transaction_journal.assert_within(project, Path(path).absolute())
+    except transaction_journal.UnsafePath as error:
+        raise PublishError(f"目标路径越界或含有链接：{path}") from error
+    if target.exists() and not target.is_file():
+        raise PublishError(f"发布文件必须是普通文件：{target.name}")
     return target
 
 
@@ -181,7 +180,7 @@ def require_platform(platform: str) -> Dict[str, Any]:
 # --- target_platform 与命名空间 -------------------------------------------
 
 def load_targets(project) -> Dict[str, Any]:
-    return _read(workspace(project) / TARGETS_NAME, {"schema": SCHEMA, "target": {}})
+    return _read(project, workspace(project) / TARGETS_NAME, {"schema": SCHEMA, "target": {}})
 
 
 def set_target_platform(project, platform: str, *, account: str = "",
@@ -194,7 +193,7 @@ def set_target_platform(project, platform: str, *, account: str = "",
               "book": str(book or "").strip(), "updated_at": _now()}
     data["schema"] = SCHEMA
     data["target"] = target
-    _write(workspace(project) / TARGETS_NAME, data)
+    _write(project, workspace(project) / TARGETS_NAME, data)
     return target
 
 
@@ -248,7 +247,7 @@ def migrate_legacy(project, *, platform: str = DEFAULT_PLATFORM, account: str = 
                 "reason": "旧队列只属于番茄：其它平台没有可迁移的旧记录，不做迁移",
                 "copied": 0, "skipped": 0}
     ledger_path = dest_root / MIGRATION_NAME
-    ledger = _read(ledger_path, {"schema": SCHEMA, "entries": []})
+    ledger = _read(project, ledger_path, {"schema": SCHEMA, "entries": []})
     if not isinstance(ledger, dict):
         ledger = {"schema": SCHEMA, "entries": []}
     entries = ledger.get("entries") if isinstance(ledger.get("entries"), list) else []
@@ -291,7 +290,7 @@ def migrate_legacy(project, *, platform: str = DEFAULT_PLATFORM, account: str = 
                     entry["verified"] = True
                     entry["recovered_at"] = _now()
                     ledger["updated_at"] = _now()
-                    _write(ledger_path, ledger)
+                    _write(project, ledger_path, ledger)
                     seen.add(key)
                     copied.append(entry)
                     continue
@@ -304,7 +303,7 @@ def migrate_legacy(project, *, platform: str = DEFAULT_PLATFORM, account: str = 
                                 "source": str(path), "at": _now()}
                     ledger.setdefault("conflicts", []).append(conflict)
                     ledger["updated_at"] = _now()
-                    _write(ledger_path, ledger)
+                    _write(project, ledger_path, ledger)
                     return {"schema": SCHEMA, "status": "needs_review",
                             "reason": f"目标已存在且内容不同：{target.name}（不覆盖，先核对）",
                             "copied": len(copied), "skipped": skipped,
@@ -316,12 +315,12 @@ def migrate_legacy(project, *, platform: str = DEFAULT_PLATFORM, account: str = 
                      "source": str(path), "dest": str(target), "at": _now()}
             ledger.setdefault("entries", []).append(entry)
             ledger["updated_at"] = _now()
-            _write(ledger_path, ledger)
+            _write(project, ledger_path, ledger)
             target.write_text(text, encoding="utf-8", newline="\n")
             entry["state"] = "copied"
             entry["verified"] = sha256_text(target.read_text(encoding="utf-8")) == digest
             ledger["updated_at"] = _now()
-            _write(ledger_path, ledger)
+            _write(project, ledger_path, ledger)
             seen.add((kind, int(chapter), digest))
             copied.append(entry)
     ledger["schema"] = SCHEMA
@@ -329,7 +328,7 @@ def migrate_legacy(project, *, platform: str = DEFAULT_PLATFORM, account: str = 
     ledger["account"] = account
     ledger["platform_book_id"] = platform_book_id
     ledger["updated_at"] = _now()
-    _write(ledger_path, ledger)
+    _write(project, ledger_path, ledger)
     return {"schema": SCHEMA, "status": "migrated" if copied else "already_migrated",
             "copied": len(copied), "skipped": skipped,
             "namespace": str(dest_root), "entries": copied}
@@ -344,7 +343,10 @@ def format_chapter(chapter: int, title: str, body: str, *, platform: str) -> Dic
     if number < 1:
         raise PublishError("章号必须从 1 开始")
     clean_title = str(title or "").strip() or f"第{number}章"
-    if not CHAPTER_PREFIX_RE.match(clean_title):
+    prefix = CHAPTER_PREFIX_RE.match(clean_title)
+    if prefix and int(prefix.group(1)) != number:
+        raise PublishError("标题中的章号与导出章节不符")
+    if not prefix:
         clean_title = f"第{number}章 {clean_title}"
     paragraphs = [line.strip() for line in str(body or "").splitlines()]
     kept = [line for line in paragraphs if line]
@@ -399,24 +401,59 @@ def export_chapter(project, *, platform: str, chapter: int, title: str, body: st
     folder = namespace(project, platform, account=account,
                        platform_book_id=platform_book_id) / EXPORT_DIR
     path = _ensure_within(project, folder / f"第{int(chapter):04d}章.txt")
-    folder.mkdir(parents=True, exist_ok=True)
-    path.write_text(built["text"], encoding="utf-8", newline="\n")
-    manifest_path = folder / "manifest.json"
-    manifest = _read(manifest_path, {"schema": SCHEMA, "platform": platform, "items": []})
-    if not isinstance(manifest, dict) or not isinstance(manifest.get("items", []), list):
-        manifest = {"schema": SCHEMA, "platform": platform, "items": [],
-                    "corrupt": True}
-    items = [item for item in manifest.get("items", [])
-             if isinstance(item, dict) and int(item.get("chapter") or 0) != int(chapter)]
-    previous = next((item for item in manifest.get("items", [])
-                     if isinstance(item, dict) and int(item.get("chapter") or 0) == int(chapter)),
-                    None)
+    manifest_path = _ensure_within(project, folder / "manifest.json")
+    try:
+        lock_key = "export:" + os.path.normcase(str(manifest_path))
+        with lock_manager.hold(project, "publication", lock_key):
+            return _save_export(project, path, manifest_path, built, binding)
+    except lock_manager.LockError as error:
+        raise PublishError("导出清单正在使用或无法加锁，请稍后重试") from error
+
+
+def _load_export_manifest(project, path: Path, platform: str) -> dict:
+    initial = {"schema": SCHEMA, "platform": platform, "items": []}
+    try:
+        raw = _ensure_within(project, path).read_bytes()
+    except FileNotFoundError:
+        return initial
+    except OSError as error:
+        raise PublishError(f"导出清单无法读取：{path.name}") from error
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        manifest = None
+    if isinstance(manifest, dict) and isinstance(manifest.get("items", []), list):
+        return manifest
+    digest = hashlib.sha256(raw).hexdigest()
+    recovery_path = _ensure_within(project, path.with_name(f"manifest.corrupt-{digest}.json"))
+    transaction_journal._atomic_write_bytes(recovery_path, raw)
+    return dict(initial, corrupt=True)
+
+
+def _save_export(project, path: Path, manifest_path: Path,
+                 built: Dict[str, Any], binding: Dict[str, Any]) -> Dict[str, Any]:
+    chapter = built["chapter"]
+    platform = built["platform"]
+    manifest = _load_export_manifest(project, manifest_path, platform)
+    items = []
+    previous = None
+    for item in manifest.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        try:
+            item_chapter = int(item.get("chapter") or 0)
+        except (TypeError, ValueError):
+            raise PublishError("导出清单的章号无效，无法安全更新") from None
+        if item_chapter == chapter:
+            previous = item
+        else:
+            items.append(item)
     versions = list(previous.get("versions") or []) if previous else []
     if previous and previous.get("sha256") != built["sha256"]:
         versions.append({key: previous.get(key) for key in
                          ("sha256", "bytes", "chars", "title", "at")})
         versions = versions[-10:]
-    items.append({"chapter": int(chapter), "sha256": built["sha256"],
+    items.append({"chapter": chapter, "sha256": built["sha256"],
                   "bytes": built["bytes"], "paragraphs": built["paragraphs"],
                   "chars": built["chars"], "title": built["title"],
                   "file": path.name, "at": _now(), "versions": versions,
@@ -426,7 +463,8 @@ def export_chapter(project, *, platform: str, chapter: int, title: str, body: st
                   "review_reason": binding["review_reason"]})
     manifest.update({"schema": SCHEMA, "platform": platform, "items": sorted(
         items, key=lambda item: int(item.get("chapter") or 0))})
-    _write(manifest_path, manifest)
+    transaction_journal._atomic_write_bytes(_ensure_within(project, path), built["text"].encode("utf-8"))
+    _write(project, manifest_path, manifest)
     return {key: built[key] for key in ("platform", "chapter", "title", "bytes",
                                         "sha256", "paragraphs", "chars")} | {
         "status": "exported", "path": str(path), "uploaded": False,
@@ -440,8 +478,8 @@ def export_chapter(project, *, platform: str, chapter: int, title: str, body: st
 def exports(project, *, platform: str, account: str = "", platform_book_id: str = "") -> Dict[str, Any]:
     folder = namespace(project, platform, account=account,
                        platform_book_id=platform_book_id) / EXPORT_DIR
-    manifest = _read(folder / "manifest.json", {"schema": SCHEMA, "items": []})
-    if not isinstance(manifest, dict):
+    manifest = _read(project, folder / "manifest.json", {"schema": SCHEMA, "items": []})
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("items", []), list):
         manifest = {"schema": SCHEMA, "items": [], "corrupt": True}
     items = [item for item in manifest.get("items", []) if isinstance(item, dict)]
     return {"platform": platform, "items": items, "folder": str(folder),
@@ -451,7 +489,7 @@ def exports(project, *, platform: str, account: str = "", platform_book_id: str 
 # --- 第二层：只读登记（人工上传结果与远端核验分开） ------------------------
 
 def load_bindings(project) -> Dict[str, Any]:
-    return _read(workspace(project) / BINDINGS_NAME, {"schema": SCHEMA, "items": []})
+    return _read(project, workspace(project) / BINDINGS_NAME, {"schema": SCHEMA, "items": []})
 
 
 def bind_book(project, *, platform: str, account: str, platform_book_id: str,
@@ -490,7 +528,7 @@ def bind_book(project, *, platform: str, account: str, platform_book_id: str,
               "note": note, "observed_chapters": chapters, "at": _now()}
     items.append(record)
     data.update({"schema": SCHEMA, "items": items})
-    _write(workspace(project) / BINDINGS_NAME, data)
+    _write(project, workspace(project) / BINDINGS_NAME, data)
     return record
 
 
@@ -505,7 +543,7 @@ def binding(project, *, platform: str, account: str, platform_book_id: str) -> D
 # --- 授权：只认服务端记录，不认请求体里的文本 ------------------------------
 
 def load_authorizations(project) -> Dict[str, Any]:
-    return _read(workspace(project) / AUTHORIZATIONS_NAME,
+    return _read(project, workspace(project) / AUTHORIZATIONS_NAME,
                  {"schema": SCHEMA, "items": []})
 
 
@@ -536,7 +574,7 @@ def authorize(project, *, platform: str, account: str, platform_book_id: str,
             kept.append(item)
     data["items"] = kept + [record]
     data["schema"] = SCHEMA
-    _write(workspace(project) / AUTHORIZATIONS_NAME, data)
+    _write(project, workspace(project) / AUTHORIZATIONS_NAME, data)
     return record
 
 
@@ -596,14 +634,18 @@ def clear_adapters() -> None:
 def _ledger_path(project, platform: str, account: str, book_id: str, chapter: int,
                  body_sha: str) -> Path:
     key = sha256_text("|".join([platform, account, book_id, str(int(chapter)), body_sha]))[:24]
-    return namespace(project, platform, account=account,
-                     platform_book_id=book_id) / LEDGER_DIR / f"{key}.json"
+    folder = namespace(project, platform, account=account, platform_book_id=book_id)
+    return _ensure_within(project, folder / LEDGER_DIR / f"{key}.json")
+
+
+def _intent_lock(project, path: Path):
+    return lock_manager.hold(project, "publication", f"submit:{path.stem}", timeout=0)
 
 
 def ledger_entry(project, *, platform: str, account: str, platform_book_id: str,
                  chapter: int, body_sha256: str) -> Dict[str, Any]:
     path = _ledger_path(project, platform, account, platform_book_id, chapter, body_sha256)
-    return _read(path, {})
+    return _read(project, path, {})
 
 
 def _submission_content(project, chapter: int, *, title: str, body: str) -> Dict[str, Any]:
@@ -688,6 +730,10 @@ def submit_chapter(project, *, platform: str, account: str, platform_book_id: st
     quality = publication_state.quality_advisory(
         project, chapter, content_sha256=content["content_sha256"],
         version_id=str(content.get("version_id") or ""))
+    if quality.get("available") is False:
+        return {"platform": platform, "chapter": int(chapter), "status": "refused",
+                "writes": 0, "version_id": content.get("version_id"), "quality": quality,
+                "reason": "质量审查记录暂不可读，恢复后再提交"}
     if quality.get("gate") == "block":
         return {"platform": platform, "chapter": int(chapter), "status": "refused",
                 "writes": 0, "version_id": content.get("version_id"),
@@ -702,9 +748,22 @@ def submit_chapter(project, *, platform: str, account: str, platform_book_id: st
                 "reason": f"世界观事实门禁未通过（{world_check.get('reason')}）："
                           "请先处理冲突或未确认的高危设定再提交"}
     built = format_chapter(chapter, content["title"], content["text"], platform=platform)
-    path = _ledger_path(project, platform, account, platform_book_id, count := int(chapter),
-                        built["sha256"])
-    entry = _read_ledger_strict(path)
+    path = _ledger_path(project, platform, account, platform_book_id, int(chapter), built["sha256"])
+    try:
+        with _intent_lock(project, path):
+            return _submit_locked(project, adapter, path, built, content, platform=platform,
+                                  account=account, platform_book_id=platform_book_id)
+    except lock_manager.LockError as error:
+        if error.code != "lock_busy":
+            raise PublishError("发布意图锁不可用") from error
+        return {"platform": platform, "chapter": int(chapter), "status": "duplicate",
+                "writes": 0, "reason": "该章该版本正在提交或对账", "ledger": str(path)}
+
+
+def _submit_locked(project, adapter, path: Path, built: dict, content: dict, *,
+                   platform: str, account: str, platform_book_id: str) -> Dict[str, Any]:
+    count = built["chapter"]
+    entry = _read_ledger_strict(_ensure_within(project, path))
     state = str(entry.get("state") or "")
     if state in ("intent", "accepted"):
         return {"platform": platform, "chapter": count, "status": "duplicate",
@@ -723,12 +782,9 @@ def submit_chapter(project, *, platform: str, account: str, platform_book_id: st
               "version_id": content.get("version_id"),
               "state": "intent", "attempts": int(entry.get("attempts") or 0) + 1,
               "created_at": entry.get("created_at") or _now(), "updated_at": _now()}
-    if entry and state == "abandoned":
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as error:
-            raise PublishError(f"旧意图台账不可清理：{error}") from error
-    if not _claim_intent(path, intent):
+    if state == "abandoned":
+        _write(project, path, intent)
+    elif not _claim_intent(path, intent):
         return {"platform": platform, "chapter": count, "status": "duplicate",
                 "writes": 0, "reason": "并发提交已占位该章该版本意图台账：请先对账",
                 "ledger": str(path)}
@@ -742,7 +798,7 @@ def submit_chapter(project, *, platform: str, account: str, platform_book_id: st
     if not pending.get("recorded"):
         intent.update({"state": "abandoned", "updated_at": _now(),
                        "reason": f"发布回执不可写：{pending.get('reason')}"})
-        _write(path, intent)
+        _write(project, path, intent)
         return {"platform": platform, "chapter": count, "status": "refused",
                 "writes_attempted": 0, "writes_confirmed": 0,
                 "publication_state": pending, "ledger": str(path),
@@ -755,7 +811,7 @@ def submit_chapter(project, *, platform: str, account: str, platform_book_id: st
     except Exception as error:  # 结果未知：只对账，不重试
         intent.update({"state": "unknown", "updated_at": _now(),
                        "reason": f"提交结果未知：{error}"})
-        _write(path, intent)
+        _write(project, path, intent)
         return {"platform": platform, "chapter": count, "status": "unknown",
                 "writes_attempted": 1, "writes_confirmed": 0,
                 "publication_state": pending,
@@ -763,7 +819,7 @@ def submit_chapter(project, *, platform: str, account: str, platform_book_id: st
     if not isinstance(result, dict) or result.get("accepted") is not True:
         intent.update({"state": "unknown", "updated_at": _now(),
                        "reason": "适配器未确认接收"})
-        _write(path, intent)
+        _write(project, path, intent)
         return {"platform": platform, "chapter": count, "status": "unknown",
                 "writes_attempted": 1, "writes_confirmed": 0,
                 "publication_state": pending,
@@ -776,7 +832,7 @@ def submit_chapter(project, *, platform: str, account: str, platform_book_id: st
                        "remote_id": str(result.get("remote_id") or ""),
                        "echoed_sha256": echoed, "body_matches": False,
                        "reason": "平台回执的正文摘要与提交的正文不一致：只对账，不重试"})
-        _write(path, intent)
+        _write(project, path, intent)
         return {"platform": platform, "chapter": count, "status": "mismatch",
                 "writes_attempted": 1, "writes_confirmed": 0,
                 "body_matches": False, "remote_id": intent["remote_id"],
@@ -785,7 +841,7 @@ def submit_chapter(project, *, platform: str, account: str, platform_book_id: st
     intent.update({"state": "accepted", "updated_at": _now(),
                    "remote_id": str(result.get("remote_id") or ""),
                    "echoed_sha256": echoed, "body_matches": True})
-    _write(path, intent)
+    _write(project, path, intent)
     recorded = publication_state.record_published(
         project, count, content_sha256=content["content_sha256"],
         platform=platform, account=account, platform_book_id=platform_book_id,
@@ -814,7 +870,18 @@ def reconcile(project, *, platform: str, account: str, platform_book_id: str,
     if not str(evidence or "").strip():
         raise PublishError("对账必须给出证据（平台页面/回执编号/截图路径）")
     path = _ledger_path(project, platform, account, platform_book_id, chapter, body_sha256)
-    entry = _read(path, {})
+    try:
+        with _intent_lock(project, path):
+            return _reconcile_locked(project, path, chapter, resolution, note, evidence,
+                                     platform=platform, account=account, platform_book_id=platform_book_id)
+    except lock_manager.LockError as error:
+        raise PublishError("该章该版本正在提交或对账" if error.code == "lock_busy"
+                           else "发布意图锁不可用") from error
+
+
+def _reconcile_locked(project, path: Path, chapter: int, resolution: str, note: str, evidence: str, *,
+                      platform: str, account: str, platform_book_id: str) -> Dict[str, Any]:
+    entry = _read(project, path, {})
     if not entry:
         raise PublishError("没有这条提交记录：先核对平台侧再对账")
     current = str(entry.get("state") or "")
@@ -826,7 +893,7 @@ def reconcile(project, *, platform: str, account: str, platform_book_id: str,
                   "evidence": str(evidence).strip(),
                   "writes_confirmed": 1 if resolution == "accepted" else 0,
                   "updated_at": _now()})
-    _write(path, entry)
+    _write(project, path, entry)
     result = {"platform": platform, "chapter": int(chapter), "state": entry["state"],
               "resolution": resolution, "ledger": str(path)}
     if resolution == "accepted":
@@ -871,7 +938,7 @@ def status(project) -> Dict[str, Any]:
     corrupt = 0
     for path in paths:
         try:
-            data = _read(path, None, strict=True)
+            data = _read(project, path, None, strict=True)
         except PublishError:
             corrupt += 1
             continue

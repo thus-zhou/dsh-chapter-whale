@@ -1,8 +1,10 @@
 """C01.4 统一失效入口：五个入口共用一条日志，旧证据进待复核，索引重建但不删正文。"""
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from integration import chapter_versions, invalidation, memory_library, revision_plan, version_history
 
@@ -65,6 +67,31 @@ class InvalidationTests(unittest.TestCase):
         self.assertEqual(first["status"], "invalidated")
         self.assertEqual(again["status"], "reused")
         self.assertEqual(len(invalidation.read_log(self.project)["entries"]), 1)
+
+    def test_edit_during_an_index_rebuild_triggers_a_second_pass(self):
+        source = chapter_versions.chapter_path(self.project, 1)
+        before = source.read_text(encoding='utf-8')
+        started = threading.Event()
+        release = threading.Event()
+        observed = []
+
+        def rebuild(_project):
+            observed.append(source.read_text(encoding='utf-8'))
+            if len(observed) == 1:
+                started.set()
+                release.wait(5)
+            return True
+
+        with patch.object(invalidation, '_rebuild', side_effect=rebuild):
+            try:
+                invalidation.invalidate(self.project, chapters=1, reason='chapter_edited', async_rebuild=True)
+                self.assertTrue(started.wait(5))
+                source.write_text('修改后的新正文', encoding='utf-8')
+                invalidation.invalidate(self.project, chapters=1, reason='chapter_edited', async_rebuild=True)
+            finally:
+                release.set()
+                self.assertTrue(invalidation.wait_rebuild(self.project, timeout=5))
+        self.assertEqual(observed, [before, '修改后的新正文'])
 
     def test_unknown_reason_and_bad_chapter_are_refused(self):
         with self.assertRaises(ValueError):

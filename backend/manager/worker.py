@@ -2,9 +2,11 @@
 from __future__ import annotations
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -91,28 +93,45 @@ def execute_queued_task(project: Path, task: dict) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("队列任务 payload 必须是对象")
     action = str(payload.get("action") or payload.get("command") or "").strip().lower()
-    chapter_raw = payload.get("chapter") if payload.get("chapter") is not None else task.get("chapter_id")
+    chapter_raw = payload.get("chapter")
+    chapter_bound = task.get("chapter_id")
+    if chapter_raw is not None and chapter_bound is not None and int(chapter_raw) != int(chapter_bound):
+        raise ValueError("队列任务的两个章号不一致")
+    if chapter_raw is None:
+        chapter_raw = chapter_bound
+    max_revisions = payload.get("max_revisions")
+    revisions = int(max_revisions) if max_revisions is not None else 1
     if action in {"noop", "echo"}:
         return {"status": "ok", "action": action, "task_id": task.get("task_id")}
     if action == "generate":
+        selected = chapter_raw if chapter_raw is not None else task.get("resolved_chapter_id")
+        options = {"chapter_id": int(selected) if selected is not None else None}
+        if task.get("task_id"):
+            options["generation_op_id"] = "writer-task-" + hashlib.sha256(
+                task["task_id"].encode()).hexdigest()[:32]
+        if selected is None and task.get("lease_owner"):
+            options["pick_chapter"] = lambda chapter: concurrent_engine.pin_generation_chapter(
+                project, task["task_id"], task["lease_owner"], chapter)
         result = writer_runner.generate_chapter(
-            project, int(payload.get("word_count") or 3500), int(payload.get("max_revisions") or 1))
+            project, int(payload.get("word_count") or 3500), revisions, **options)
         result.pop("review", None)
         return result
     if action == "review":
         if chapter_raw is None:
             raise ValueError("review 任务缺少 chapter 参数")
-        return writer_runner.review_existing_chapter(project, int(chapter_raw))
+        return writer_runner.review_existing_chapter(project, int(chapter_raw), task_id=str(task.get("task_id") or ""))
     if action == "polish":
         if chapter_raw is None:
             raise ValueError("polish 任务缺少 chapter 参数")
-        return studio.polish_existing(project, int(chapter_raw), preview=bool(payload.get("preview", False)))
+        return studio.polish_existing(project, int(chapter_raw), preview=bool(payload.get("preview", False)),
+                                      task_id=str(task.get("task_id") or ""))
     if action == "plan":
         return studio.plan(project, int(payload.get("count") or 1))
     if action == "batch":
         return studio.batch(
             project, int(payload.get("count") or 1), int(payload.get("word_count") or 3500),
-            int(payload.get("max_revisions") or 1), payload.get("batch_id"), int(payload.get("scenes") or 0))
+            revisions, payload.get("batch_id") or hashlib.sha256(task["task_id"].encode()).hexdigest()[:32],
+            int(payload.get("scenes") or 0))
     if action == "memory-rebuild":
         return memory_library.rebuild(project)
     if action == "learn":
@@ -133,20 +152,63 @@ def process_one_task(project: Path, owner: str, *, max_slots: int = 4,
     if task is None:
         return {"status": "idle", "claimed": False, "task_id": None}
     task_id = str(task["task_id"])
-    runner = executor or execute_queued_task
+    stop_heartbeat = threading.Event()
+    lease_errors = []
+
+    def heartbeat():
+        while not stop_heartbeat.wait(concurrent_engine.LEASE_SECONDS / 3):
+            try:
+                concurrent_engine.renew(project, task_id, owner)
+            except Exception as exc:
+                lease_errors.append(exc)
+                return
+
+    def checkpoint(*, prepare_only=False):
+        if lease_errors:
+            raise lease_errors[0]
+        concurrent_engine.begin_commit(
+            project, task_id, owner, pause_path=pause_path, prepare_only=prepare_only)
+
+    def committed():
+        concurrent_engine.end_commit(project, task_id, owner)
+
+    renewer = threading.Thread(target=heartbeat, name="task-lease-renewal", daemon=True)
+    renewer.start()
+    retryable = True
     try:
-        concurrent_engine.renew(project, task_id, owner)
-        outcome = runner(project, task)
-        concurrent_engine.begin_commit(project, task_id, owner)
-        concurrent_engine.complete(project, task_id, owner=owner)
+        with concurrent_engine.commit_scope(checkpoint, committed):
+            if executor is None:
+                outcome = execute_queued_task(project, task)
+            else:
+                checkpoint()
+                outcome = executor(project, task)
+        if not isinstance(outcome, dict) or outcome.get("status") not in {
+            "ok", "generated", "recovered", "needs_human_review", "reviewed",
+            "authorized", "polished", "planned", "preview", "learned", "memory_synced",
+        }:
+            status = outcome.get("status") if isinstance(outcome, dict) else None
+            retryable = status != "review_failed"
+            raise RuntimeError(f"队列任务未成功完成：{status or 'unknown'}")
+        post_save = outcome.get("post_save")
+        if isinstance(post_save, dict) and post_save.get("status") == "receipt_update_failed":
+            raise RuntimeError("正文已保存，保存后的处理结果仍待写回回执")
+        concurrent_engine.complete(project, task_id, owner=owner, pause_path=pause_path)
         return {"status": "completed", "claimed": True, "task_id": task_id, "result": outcome}
     except Exception as exc:
         err = str(exc) or type(exc).__name__
         try:
-            concurrent_engine.fail(project, task_id, owner=owner, error=err, max_attempts=attempts)
+            if (isinstance(exc, concurrent_engine.SchedulerError)
+                    and exc.code in {"task_paused", "hold_pending"}
+                    and concurrent_engine.defer_before_commit(project, task_id, owner, exc.code)):
+                return {"status": "deferred", "claimed": True, "task_id": task_id, "reason": exc.code}
+            concurrent_engine.fail(project, task_id, owner=owner, error=err,
+                                   max_attempts=attempts, retryable=retryable)
         except Exception:
             pass
         return {"status": "failed", "claimed": True, "task_id": task_id, "error": err}
+    finally:
+        stop_heartbeat.set()
+        renewer.join()
 
 
 def run_task_worker(project: Path, *, owner: str | None = None, max_slots: int = 4,

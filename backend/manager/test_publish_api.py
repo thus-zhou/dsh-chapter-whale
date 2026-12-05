@@ -106,6 +106,15 @@ class PublishApiTests(unittest.TestCase):
         self.assertTrue(rows["fanqie"]["publishable"])
         self.assertFalse(rows["qimao"]["publishable"])
 
+    def test_reads_report_an_invalid_publish_state_as_a_conflict(self):
+        with patch.object(pub, "load_targets", side_effect=pub.PublishError("发布目录无效")):
+            for suffix in ("platforms", "status"):
+                with self.subTest(suffix=suffix):
+                    response = self.client.get(f"/api/projects/{self.identity}/publish/{suffix}",
+                                               headers=self.headers)
+                    self.assertEqual(response.status_code, 409, response.text)
+                    self.assertEqual(response.json()["code"], "invalid_publish_state")
+
     def test_unknown_platform_is_rejected(self):
         response = self.client.put(
             f"/api/projects/{self.identity}/publish/target",

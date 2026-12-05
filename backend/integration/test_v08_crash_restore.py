@@ -13,6 +13,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from fanqie_auto_publish.publication_safety import PublicationBlocked
 from integration import chapter_editor
@@ -494,6 +495,65 @@ class RestoreExactnessTest(CrashCase):
 
 
 class OrphanObjectTest(CrashCase):
+    def test_prune_preserves_objects_referenced_by_deleted_chapter_history(self):
+        legacy = self.project / "正文" / "第1章-旧稿.md"
+        legacy.write_bytes(b"shared content")
+        adopted, = cv.adopt_legacy(self.project, 1)
+        first = cv.write_chapter(self.project, 2, "shared content", title="开端", op_id="first", allow_new=True)
+        latest = cv.write_chapter(self.project, 2, "new body", title="开端", op_id="latest")
+        deleted = chapter_editor.delete_chapter(self.project, 2, expected_version_id=latest["version_id"],
+                                                expected_content_sha256=latest["content_sha256"], op_id="delete")
+
+        self.assertEqual(cv.prune_adopted(self.project, chapter=1)["removed"], 1)
+        self.assertEqual(cv.read_object(self.project, adopted["sha256"]), b"shared content")
+        chapter_editor.restore_trash(self.project, deleted["trash_entry"], op_id="restore")
+        self.assertEqual(cv.read_version(self.project, 2, first["version_id"])["text"], "shared content")
+
+    def test_prune_preserves_objects_needed_by_unfinished_raw_commits(self):
+        legacy = self.project / "正文" / "第1章-旧稿.md"
+        legacy.write_bytes(b"shared content")
+        adopted, = cv.adopt_legacy(self.project, 1)
+        cv.write_chapter(self.project, 2, "previous body", title="开端", op_id="first", allow_new=True)
+        with patch.object(cv, "_write_chapter_bytes", side_effect=OSError("fixture interrupted")):
+            with self.assertRaisesRegex(OSError, "fixture interrupted"):
+                cv.commit_raw_bytes(self.project, 2, b"shared content", op_id="unfinished")
+
+        self.assertEqual(cv.prune_adopted(self.project, chapter=1)["removed"], 1)
+        self.assertEqual(cv.read_object(self.project, adopted["sha256"]), b"shared content")
+        result, = cv.recover_pending(self.project, op_id="unfinished")
+        self.assertEqual(result["state"], "committed")
+        self.assertEqual(cv.read_version(self.project, 2)["text"], "shared content")
+
+    def test_prune_keeps_conflicting_raw_bytes_for_explicit_replay(self):
+        legacy = self.project / "正文" / "第1章-旧稿.md"
+        legacy.write_bytes(b"shared content")
+        cv.adopt_legacy(self.project, 1)
+        cv.write_chapter(self.project, 2, "previous body", title="开端", op_id="first", allow_new=True)
+        with patch.object(cv, "_write_chapter_bytes", side_effect=OSError("fixture interrupted")):
+            with self.assertRaisesRegex(OSError, "fixture interrupted"):
+                cv.commit_raw_bytes(self.project, 2, b"shared content", op_id="unfinished")
+        cv.write_chapter(self.project, 2, "new author body", title="开端", op_id="author")
+        outcome, = cv.recover_pending(self.project, op_id="unfinished")
+        self.assertEqual(outcome["state"], "conflict")
+
+        self.assertEqual(cv.prune_adopted(self.project, chapter=1)["removed"], 1)
+        cv.resolve_conflict(self.project, "unfinished", "replay")
+        self.assertEqual(cv.read_version(self.project, 2)["text"], "shared content")
+
+    def test_prune_keeps_a_current_version_that_survives_compatibility_rollback(self):
+        disk = self.project / "正文" / "第1章-开端.md"
+        disk.write_bytes(b"legacy")
+        cv.adopt_legacy(self.project, 1)
+        first = cv.write_chapter(self.project, 1, "first real body", title="开端", op_id="first")
+        cv.write_chapter(self.project, 1, "later real body", title="开端", op_id="later")
+        disk.write_bytes(b"first real body")
+        activated = cv.snapshot(self.project, 1)
+        self.assertEqual(activated["version_id"], first["version_id"])
+
+        self.assertEqual(cv.prune_adopted(self.project, chapter=1)["removed"], 1)
+        self.assertEqual(cv.current_version(self.project, 1)["version_id"], first["version_id"])
+        self.assertEqual(cv.read_version(self.project, 1)["text"], "first real body")
+
     def test_referenced_object_is_never_pruned(self):
         content = "同一份正文被两章引用\n"
         (self.project / "正文" / "第1章-一.md").write_bytes(text_bytes(content))

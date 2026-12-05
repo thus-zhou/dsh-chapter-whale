@@ -126,6 +126,9 @@ class EvidenceUsageTests(unittest.TestCase):
         uses = index["3"][fact["id"]]["uses"]
         self.assertEqual(len(uses), 1)
         self.assertEqual(uses[0]["state"], "located")
+        eu.record_use(self.project, chapter=7, fact_id=fact["id"], state="confirmed", actor="author")
+        eu.record_use(self.project, chapter=7, fact_id=fact["id"], state="located", quote=QUOTE)
+        self.assertEqual(eu.reverse_index(self.project)["3"][fact["id"]]["uses"], [{"chapter": 7, "state": "confirmed"}])
 
     def test_reverse_index_ignores_facts_without_source(self):
         doc = memory_library.read(self.project)
@@ -185,6 +188,16 @@ class EvidenceUsageTests(unittest.TestCase):
         self.assertIsNone(report["precision"])
         self.assertIsNone(report["recall"])
         self.assertEqual(report["samples"], 0)
+
+    def test_precision_counts_annotated_false_positives(self):
+        relevant = self.fact(chapter=3, title="所需证据")
+        distractor = self.fact(chapter=4, title="干扰证据")
+        eu.record_use(self.project, chapter=7, fact_id=relevant["id"], state="located", quote=QUOTE)
+        eu.record_use(self.project, chapter=10, fact_id=distractor["id"], state="located", quote=QUOTE)
+        eu.record_use(self.project, chapter=16, fact_id=distractor["id"], state="located", quote=QUOTE)
+        result = eu.metrics(self.project, self.fixture())
+        self.assertEqual(result["precision"], 0.5)
+        self.assertEqual(result["false_positive"], ["4->10"])
 
     def test_context_includes_entity_block_and_supply_trace(self):
         from integration import entity_state

@@ -35,7 +35,7 @@ def _plan_chapters(project):
 def _chapters(project):
     from . import writer_runner
 
-    return sorted(chapter for _, chapter in writer_runner._chapter_files(Path(project)))
+    return sorted(writer_runner.existing_chapter_ids(Path(project)))
 
 
 def _samples(project):
@@ -53,7 +53,8 @@ def _report(project, chapter):
     if not chapter:
         return {}, {}
     try:
-        return quality_gate.public_report(Path(project), chapter) or {}, quality_gate.status(Path(project), chapter) or {}
+        report = quality_gate.public_report(Path(project), chapter) or {}
+        return report, report.get("status") or {}
     except (OSError, ValueError):
         return {}, {}
 

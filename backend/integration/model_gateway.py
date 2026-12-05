@@ -21,11 +21,9 @@ import asyncio
 import copy
 import hashlib
 import json
-import os
 import re
 import threading
 import time
-from decimal import Decimal
 from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -102,7 +100,7 @@ def _options_for(config: Mapping[str, Any], role: str) -> List[Dict[str, Any]]:
 
 
 def _db_path() -> Optional[Path]:
-    value = os.getenv("NOVEL_HELPER_COST_DB")
+    value = costs.ledger_path()
     if value:
         return Path(value)
     return None
@@ -180,23 +178,13 @@ class ModelGateway:
                 pass
 
     def _guard_reserve_cost(self, binding: Mapping[str, Any], messages: Sequence[Mapping[str, Any]],
-                            max_tokens: int, guard: Mapping[str, Any]):
-        """Conservative per-call cost for a count-only guard row.
-
-        A count-only reservation stores ``0`` today, so ``budget_cap_cny`` can
-        never be reached (B3-09).  Use the provider's own price when known and
-        fall back to the ledger's ``unknown_reserve_cny`` otherwise.
-        """
-        if not isinstance(guard, Mapping) or guard.get("budget_cap_cny") is None:
-            return None
+                            max_tokens: int):
+        """Use the same quote as the underlying provider client."""
         providers = (self.config or {}).get("providers") or {}
-        provider = providers.get(binding.get("provider_id")) or {}
-        model_id = binding.get("model_id")
-        if str(provider.get("protocol") or "") == "free_pool":
-            return Decimal(0)
-        if model_id in (provider.get("free_models") or []):
-            return Decimal(0)
-        price = (provider.get("pricing") or {}).get(model_id)
+        provider_id = binding.get("provider_id")
+        provider = providers.get(provider_id) or {}
+        price = costs.provider_price(provider, binding.get("model_id"), self.db_path,
+                                     provider_id=provider_id)
         return costs._reserve_cost(price, costs.estimate(messages), max_tokens)
 
     # -------------------------------------------------------------- invoke
@@ -232,30 +220,34 @@ class ModelGateway:
             raise GatewayError("messages_required")
         service_config = self._config_for_binding(role, binding) if override_binding else self.config
         service = self._service_factory(role, service_config)
+        outgoing = list(messages)
+        policy = costs.budget_limits(self.config)
         token = None
         # ``AIService`` already reserves a budget row for every network attempt.
         # Reserve here only when a directive-level guard must be enforced before
         # dispatch; doing it for ordinary calls double-counts one logical call.
         if self.db_path is not None and directive_guard is not None:
             token = costs.reserve_request(
-                self.db_path, self.project, chapter, stage, tokens=0, cost_cny=None,
-                operation=op_id, config=self.config,
+                self.db_path, self.project, chapter, stage,
+                tokens=costs.estimate(outgoing) + int(max_tokens or 0),
+                cost_cny=self._guard_reserve_cost(binding, outgoing, int(max_tokens or 0)),
+                operation=op_id, limits=policy,
                 directive_id=directive_id, guard=directive_guard, agent_role=agent_role,
-                count_only=True, guard_tokens=int(max_tokens or 0),
-                reserve_cost=self._guard_reserve_cost(binding, messages, int(max_tokens or 0),
-                                                      directive_guard))
+                count_only=True, guard_tokens=int(max_tokens or 0))
         started = time.perf_counter()
         dispatched = False
         if token:
             dispatched = costs.mark_dispatched(self.db_path, token)
         try:
             with costs.scope(stage=stage, project=self.project, chapter=chapter, role=role,
-                             directive=directive_id, budget_owner=token,
+                             operation=op_id, directive=directive_id, directive_guard=directive_guard,
+                             agent_role=agent_role, budget_owner=token, resource_limits=policy,
                              db=str(self.db_path) if self.db_path is not None else None):
-                reply = await service.chat(list(messages), max_tokens=max_tokens,
+                reply = await service.chat(outgoing, max_tokens=max_tokens,
                                            temperature=temperature, **kwargs)
-        except BaseException:
-            self._settle(token, state="unknown_charge" if dispatched else "released")
+        except BaseException as error:
+            self._settle(token, state="unknown_charge" if dispatched and not isinstance(error, costs.BudgetExceeded)
+                         else "released")
             elapsed = (time.perf_counter() - started) * 1000
             self.diagnostics.append(redacted_diagnostics(role, str(getattr(service, "model", "")),
                                                          elapsed_ms=elapsed, tokens=None,

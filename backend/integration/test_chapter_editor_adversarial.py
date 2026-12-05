@@ -21,6 +21,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fanqie_auto_publish import publication_safety as safety
 from integration import chapter_editor as ce
@@ -177,25 +178,23 @@ class RenameTest(unittest.TestCase):
             original = "原始正文\n第二行\n"
             seed(project, 1, original)
             state = ce.chapter_state(project, 1)
-            real_link = cv.os.link
+            primitive = "rename" if os.name == "nt" else "link"
+            real_move = getattr(os, primitive)
             failures = {"count": 0}
 
-            def flaky_link(source, target):
+            def flaky_move(source, target):
                 if "重命名后" in str(target) and failures["count"] < 3:
                     failures["count"] += 1
                     error = PermissionError(13, "sharing violation")
                     error.winerror = 32
                     raise error
-                return real_link(source, target)
+                return real_move(source, target)
 
-            cv.os.link = flaky_link
-            try:
+            with patch.object(os, primitive, side_effect=flaky_move):
                 result = save(project, 1, state["content"], title="重命名后",
                               op_id="rename-retry",
                               expected_version_id=state["version_id"],
                               expected_content_sha256=state["sha256"])
-            finally:
-                cv.os.link = real_link
             self.assertEqual(failures["count"], 3)
             self.assertTrue(result.get("renamed"))
             path = cv.chapter_path(project, 1)
@@ -251,19 +250,19 @@ class LockAndRaceTest(unittest.TestCase):
             def holder():
                 with safety.file_lock(lock_path):
                     ready.set()
-                    release.wait(5)
+                    release.wait(30)
 
             thread = threading.Thread(target=holder)
             thread.start()
-            self.assertTrue(ready.wait(5))
             try:
+                self.assertTrue(ready.wait(30))
                 with self.assertRaises(Exception) as caught:  # noqa: BLE001
                     save(project, 1, "抢锁稿\n", op_id="busy-1",
                          expected_version_id=state["version_id"],
                          expected_content_sha256=state["sha256"])
             finally:
                 release.set()
-                thread.join(5)
+                thread.join(30)
             self.assertIsInstance(caught.exception, ce.ChapterError,
                                   f"leaked {type(caught.exception).__name__}")
             self.assertEqual(caught.exception.status, 409)

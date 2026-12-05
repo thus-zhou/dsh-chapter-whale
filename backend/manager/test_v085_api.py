@@ -253,7 +253,8 @@ class V085ApiTests(unittest.TestCase):
     def test_role_e_failure_card_is_consumed_after_author_approval(self):
         directive = self.client.post(
             f"/api/projects/{self.identity}/chief/directives",
-            json={"title": "改令", "instruction": "写三章"}, headers=self.headers).json()
+            json={"title": "改令", "instruction": "写三章", "budget_cap_cny": 0, "max_calls": 1},
+            headers=self.headers).json()
         db = self.root / "agent_room.sqlite3"
         task = agent_room.create_task(db, directive_id=directive["id"], session_id="author",
                                       project_id=self.identity, role="writer",
@@ -266,7 +267,10 @@ class V085ApiTests(unittest.TestCase):
         self.assertEqual(started.status_code, 200, started.text)
         amendment_id = started.json()["amendment"]["amendment_id"]
 
-        def broken(_gateway, **_kwargs):
+        def broken(_gateway, **kwargs):
+            self.assertEqual(kwargs["directive_id"], directive["id"])
+            self.assertEqual(kwargs["directive_guard"]["max_calls"], 1)
+            self.assertEqual(float(kwargs["directive_guard"]["budget_cap_cny"]), 0)
             def evaluator(_context):
                 raise RuntimeError("model down")
             return evaluator
@@ -528,6 +532,49 @@ class V085ApiTests(unittest.TestCase):
         query_zero = self._stream_ids(None, 230, query=0)
         self.assertEqual(query_zero[0], 1)
         self.assertEqual(query_zero[-1], 230)
+
+    def test_sse_replay_reads_while_another_writer_holds_the_database(self):
+        db = self.root / "agent_room.sqlite3"
+        event = agent_room.append_event(db, session_id="author", project_id=self.identity,
+                                        channel="task_signal", kind="task_update", summary="committed")
+        with agent_room.write_tx(db), patch.object(agent_room, "initialize",
+                                                   side_effect=AssertionError("SSE attempted a schema write")):
+            self.assertEqual(self._stream_ids(None, 1), [event["seq"]])
+
+    def test_sse_reads_durable_events_in_order_even_when_notifications_arrive_reversed(self):
+        async def collect():
+            endpoint = next(route.endpoint for route in self.app.routes
+                            if getattr(route, "path", "") == "/api/projects/{identity}/room/stream")
+            db = self.root / "agent_room.sqlite3"
+
+            class Connected:
+                headers: dict = {}
+
+                async def is_disconnected(self):
+                    return False
+
+            def subscribe(**scope):
+                first, second = [
+                    agent_room.append_event(db, session_id="author", project_id=self.identity,
+                                            channel="task_signal", kind="task_update", summary=str(n))
+                    for n in range(2)
+                ]
+                queue = asyncio.Queue()
+                queue.put_nowait(second)
+                queue.put_nowait(first)
+                return "test-subscription", queue
+
+            response = await endpoint(self.identity, Connected(), "0")
+            stream = response.body_iterator
+            with patch.object(agent_room.broadcaster, "subscribe", side_effect=subscribe):
+                try:
+                    self.assertTrue((await anext(stream)).startswith("retry:"))
+                    return [int((await asyncio.wait_for(anext(stream), 3)).splitlines()[0][4:])
+                            for _ in range(2)]
+                finally:
+                    await stream.aclose()
+
+        self.assertEqual(asyncio.run(collect()), [1, 2])
 
     def test_sse_overflow_marker_exposes_oldest_available_seq(self):
         db_path = self.root / "agent_room.sqlite3"

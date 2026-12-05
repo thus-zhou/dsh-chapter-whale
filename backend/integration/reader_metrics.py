@@ -14,15 +14,17 @@
 
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import hashlib
+import io
 import re
 import uuid
 from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-from integration import bridge, writer_runner
+from integration import bridge, transaction_journal, writer_runner
 
 SCHEMA = 1
 CALIBER_VERSION = "2026-11-16"
@@ -174,28 +176,41 @@ def parse_csv(text: str) -> Dict[str, Any]:
         raise ValueError(f"CSV 超过 {MAX_BYTES // 1024 // 1024} MB 上限")
     if raw.startswith(b"\xef\xbb\xbf"):
         text = text.lstrip("\ufeff")
-    lines = [line for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if line.strip()]
-    if not lines:
-        raise ValueError("CSV 为空")
-    header = [cell.strip().lower() for cell in lines[0].split(",")]
-    missing = [name for name in REQUIRED_COLUMNS if name not in header]
-    if missing:
-        raise ValueError("CSV 缺少列：" + "、".join(missing))
-    if len(lines) - 1 > MAX_ROWS:
-        raise ValueError(f"CSV 超过 {MAX_ROWS} 行上限")
+    reader = csv.reader(io.StringIO(text, newline=""), strict=True)
+    header = []
     rows: List[Dict[str, str]] = []
-    for index, line in enumerate(lines[1:], start=2):
-        cells = line.split(",")
-        if len(cells) < len(header):
-            cells = cells + [""] * (len(header) - len(cells))
-        row = {name: cells[header.index(name)].strip() for name in header}
-        row["_line"] = str(index)
-        rows.append(row)
+    line = 1
+    try:
+        for cells in reader:
+            row_line, line = line, reader.line_num + 1
+            if not cells or (len(cells) == 1 and not cells[0].strip()):
+                continue
+            if not header:
+                header = [cell.strip().lower() for cell in cells]
+                missing = [name for name in REQUIRED_COLUMNS if name not in header]
+                if missing:
+                    raise ValueError("CSV 缺少列：" + "、".join(missing))
+                named_columns = [name for name in header if name]
+                if len(named_columns) != len(set(named_columns)):
+                    raise ValueError("CSV 含有重复列名")
+                continue
+            if len(rows) == MAX_ROWS:
+                raise ValueError(f"CSV 超过 {MAX_ROWS} 行上限")
+            if len(cells) > len(header):
+                raise ValueError(f"CSV 第 {row_line} 行超出表头列数")
+            cells += [""] * (len(header) - len(cells))
+            row = {name: cell.strip() for name, cell in zip(header, cells)}
+            row["_line"] = str(row_line)
+            rows.append(row)
+    except csv.Error as error:
+        raise ValueError(f"CSV 第 {line} 行格式无效：{error}") from error
+    if not header:
+        raise ValueError("CSV 为空")
     return {"header": header, "rows": rows}
 
 
 def _number(value: str, *, field: str, unit: str) -> Optional[float]:
-    text = str(value or "").strip()
+    text = "" if value is None else str(value).strip()
     if text == "":
         return None
     try:
@@ -242,12 +257,12 @@ def _instant(value: str) -> str:
         return ""
     try:
         parsed = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        raise ValueError(f"observed_at 不是 ISO 时刻：{value}")
-    if parsed.tzinfo is None:
-        # 字典口径是 Asia/Shanghai；无偏移的时刻按该时区解释，不再静默当 UTC。
-        parsed = parsed.replace(tzinfo=_zone())
-    return parsed.astimezone(dt.timezone.utc).replace(microsecond=0).isoformat()
+        if parsed.tzinfo is None:
+            # 字典口径是 Asia/Shanghai；无偏移的时刻按该时区解释，不再静默当 UTC。
+            parsed = parsed.replace(tzinfo=_zone())
+        return parsed.astimezone(dt.timezone.utc).replace(microsecond=0).isoformat()
+    except (ValueError, OverflowError):
+        raise ValueError(f"observed_at 不是 ISO 时刻：{value}") from None
 
 
 def key_of(row: Dict[str, Any]) -> str:
@@ -282,6 +297,8 @@ def normalize_row(row: Dict[str, Any], *, platform_default: str = "fanqie") -> D
         if not chapter_raw.isdigit():
             raise ValueError(f"chapter_id 必须是章号：{chapter_raw}")
         chapter_id = str(int(chapter_raw))
+        if chapter_id == "0":
+            raise ValueError("章级指标的 chapter_id 必须大于 0")
     else:
         if chapter_raw not in ("", "0") and not chapter_raw.isdigit():
             raise ValueError(f"{meta['label']} 是作品级指标，chapter_id 必须为空或 0，收到 {chapter_raw}")
@@ -360,11 +377,11 @@ def _plan_path(project: Path, token: str) -> Path:
     text = str(token or "")
     if not _TOKEN_RE.fullmatch(text):
         raise ValueError("预览已过期或 token 无效：请重新预览")
-    folder = preview_dir(project).resolve()
-    candidate = (folder / f"{text}.json").resolve()
-    if candidate.parent != folder:
-        raise ValueError("预览路径越界：请重新预览")
-    return candidate
+    candidate = (preview_dir(project) / f"{text}.json").absolute()
+    try:
+        return transaction_journal.assert_within(project, candidate)
+    except transaction_journal.UnsafePath:
+        raise ValueError("预览路径越界：请重新预览") from None
 
 
 def load_plan(project: Path, token: str, *, now: Optional[dt.datetime] = None) -> Dict[str, Any]:
@@ -402,24 +419,40 @@ def preview(project: Path, rows: Sequence[Dict[str, Any]], *, platform_default: 
     revisions: List[Dict[str, Any]] = []
     rejected: List[Dict[str, Any]] = []
     mismatched: List[str] = []
+    seen: Dict[str, Dict[str, Any]] = {}
     for index, raw in enumerate(rows, start=1):
+        if not isinstance(raw, dict):
+            rejected.append({"line": str(index), "reason": "读数行必须是对象"})
+            continue
+        line = str(raw.get("_line") or index)
         try:
             item = normalize_row(raw, platform_default=platform_default)
         except ValueError as exc:
-            rejected.append({"line": str(raw.get("_line") or index), "reason": str(exc)})
+            rejected.append({"line": line, "reason": str(exc)})
             continue
         if work_id and item["work_id"] != str(work_id):
             mismatched.append(item["work_id"])
-            rejected.append({"line": str(raw.get("_line") or index),
+            rejected.append({"line": line,
                              "reason": f"作品不匹配：本批目标是 {work_id}，行内是 {item['work_id']}"})
             continue
+        key = item["key"]
+        item["source_line"] = int(line) if line.isdecimal() and len(line) <= 8 else index
+        same_batch = seen.get(key)
+        if same_batch is not None:
+            if _same_value(same_batch, item):
+                duplicates.append({"line": line, "key": key, "metric": item["metric"],
+                                   "chapter_id": item["chapter_id"]})
+            else:
+                rejected.append({"line": line, "reason": "同一批次中同一读数存在不同值或观测时刻"})
+            continue
+        seen[key] = item
         item["stage"] = _stage(item, today)
         previous = existing.get(item["key"])
         if previous is None:
             valid.append(item)
             continue
         if _same_value(previous, item):
-            duplicates.append({"line": str(raw.get("_line") or index), "key": item["key"],
+            duplicates.append({"line": line, "key": key,
                                "metric": item["metric"], "chapter_id": item["chapter_id"]})
         else:
             item["previous"] = {key: previous.get(key) for key in
@@ -428,10 +461,7 @@ def preview(project: Path, rows: Sequence[Dict[str, Any]], *, platform_default: 
             revisions.append(item)
     accepted = len(valid) + len(revisions)
     digest = _store_digest(data)
-    token = hashlib.sha256(
-        (digest + "\u0001" + "\u0001".join(
-            str(item["key"]) + ":" + repr(item["value"]) + ":" + repr(item.get("denominator"))
-            for item in valid + revisions)).encode("utf-8")).hexdigest()[:16]
+    token = uuid.uuid4().hex[:16]
     plan = {
         "schema": SCHEMA,
         "token": token,
@@ -451,9 +481,16 @@ def preview(project: Path, rows: Sequence[Dict[str, Any]], *, platform_default: 
     target.parent.mkdir(parents=True, exist_ok=True)
     bridge.write_json_atomic(target, plan)
     # 只清理最旧的计划，保留最近 30 个（不能把当前之外的都删掉）。
-    existing_plans = sorted(preview_dir(project).glob("*.json"),
-                            key=lambda path: path.stat().st_mtime)
-    for stale in existing_plans[:-30]:
+    existing_plans = []
+    for path in target.parent.glob("*.json"):
+        if path == target:
+            continue
+        try:
+            existing_plans.append((path.stat().st_mtime, path))
+        except FileNotFoundError:
+            continue
+    existing_plans.sort()
+    for _, stale in existing_plans[:-29]:
         try:
             stale.unlink()
         except OSError:
@@ -492,7 +529,7 @@ def _snapshot(item: Dict[str, Any]) -> Dict[str, Any]:
     """修订历史存完整读数快照：回退时整条替换，避免值/分母错配。"""
     keys = ("metric", "platform", "work_id", "chapter_id", "window_start", "window_end",
             "observed_at", "value", "unit", "denominator", "denominator_known", "source",
-            "caliber_version", "observed_timezone", "granularity", "stage", "batch", "revision")
+            "source_line", "caliber_version", "observed_timezone", "granularity", "stage", "batch", "revision")
     return {key: item.get(key) for key in keys if key in item}
 
 
@@ -618,6 +655,7 @@ def trace(project: Path, key: str) -> Dict[str, Any]:
 def series(project: Path, *, metric: str, work_id: str = "", limit: int = 60) -> Dict[str, Any]:
     """给图表用：按章序返回点，附带阶段与限制，不在本函数里下结论。"""
     meta = metric_meta(metric)
+    today = _today()
     points = []
     for item in rows_for(project, metric=metric, work_id=work_id)[-limit:]:
         points.append({
@@ -628,7 +666,7 @@ def series(project: Path, *, metric: str, work_id: str = "", limit: int = 60) ->
             "observed_at": item.get("observed_at"),
             "denominator": item.get("denominator"),
             "denominator_known": bool(item.get("denominator_known")),
-            "stage": _stage(item, dt.date.today()),
+            "stage": _stage(item, today),
             "source": item.get("source"),
             "batch": item.get("batch"),
             "key": item.get("key"),
@@ -666,14 +704,34 @@ def sanitize_comment(text: str, *, limit: int = MAX_COMMENT) -> Dict[str, Any]:
     return {"text": cleaned, "truncated": truncated, "flagged": flagged, "hash": digest}
 
 
+def _last_work_id(data):
+    for batch in reversed(data.get("batches") or []):
+        if isinstance(batch, dict) and batch.get("work_id"):
+            return str(batch["work_id"])
+    return ""
+
+
+def current_work_id(project: Path) -> str:
+    return _last_work_id(load(project))
+
+
+def _legacy_comment_work(data):
+    works = {str(item["work_id"]) for key in ("rows", "batches") for item in data[key]
+             if isinstance(item, dict) and item.get("work_id")}
+    return next(iter(works)) if len(works) == 1 else ""
+
+
 @_transaction
 def add_comments(project: Path, rows: Iterable[Dict[str, Any]], *, batch: str = "",
-                 chapter_id: Any = None) -> Dict[str, Any]:
+                 chapter_id: Any = None, work_id: str = "") -> Dict[str, Any]:
     """导入评论：按脱敏前原文哈希在同章内去重，不覆盖已有；未指定批次时自动生成。"""
     items = list(rows or [])
     data = load(project)
     batch_id = str(batch or "").strip() or f"comments-{_now()[:19].replace(':', '').replace('-', '')}"
-    known = {(str(item.get("chapter_id")), item.get("hash")) for item in data["comments"] if isinstance(item, dict)}
+    book = str(work_id or _last_work_id(data))
+    legacy_book = _legacy_comment_work(data)
+    known = {(str(item.get("work_id") or legacy_book), str(item.get("chapter_id")), item.get("hash"))
+             for item in data["comments"] if isinstance(item, dict)}
     added = 0
     flagged = 0
     for row in items:
@@ -684,10 +742,12 @@ def add_comments(project: Path, rows: Iterable[Dict[str, Any]], *, batch: str = 
         if chapter in (None, ""):
             chapter = chapter_id
         chapter = str(chapter if chapter not in (None, "") else "0")
-        if (chapter, result["hash"]) in known:
+        identity = (book, chapter, result["hash"])
+        if identity in known:
             continue
-        known.add((chapter, result["hash"]))
-        data["comments"].append({"chapter_id": chapter, "text": result["text"], "hash": result["hash"],
+        known.add(identity)
+        data["comments"].append({"work_id": book, "chapter_id": chapter,
+                                 "text": result["text"], "hash": result["hash"],
                                  "truncated": result["truncated"], "flagged": result["flagged"],
                                  "batch": batch_id, "at": _now()})
         added += 1
@@ -698,9 +758,12 @@ def add_comments(project: Path, rows: Iterable[Dict[str, Any]], *, batch: str = 
     return {"added": added, "flagged": flagged, "batch": batch_id, "skipped": len(items) - added}
 
 
-def comments_for(project: Path, chapter_id: Any) -> List[Dict[str, Any]]:
-    return [item for item in load(project)["comments"]
-            if isinstance(item, dict) and str(item.get("chapter_id")) == str(chapter_id)]
+def comments_for(project: Path, chapter_id: Any, *, work_id: str = "") -> List[Dict[str, Any]]:
+    data = load(project)
+    legacy_book = _legacy_comment_work(data) if work_id else ""
+    return [item for item in data["comments"]
+            if isinstance(item, dict) and str(item.get("chapter_id")) == str(chapter_id)
+            and (not work_id or str(item.get("work_id") or legacy_book) == work_id)]
 
 
 TOPICS = {
@@ -711,9 +774,10 @@ TOPICS = {
 }
 
 
-def cluster_comments(project: Path, chapter_id: Any, *, limit: int = 5) -> List[Dict[str, Any]]:
+def cluster_comments(project: Path, chapter_id: Any, *, limit: int = 5,
+                     work_id: str = "") -> List[Dict[str, Any]]:
     """按关键词聚主题，给代表性短摘要；被标记的评论不进样本，也不推断情绪强度。"""
-    items = [item for item in comments_for(project, chapter_id) if not item.get("flagged")]
+    items = [item for item in comments_for(project, chapter_id, work_id=work_id) if not item.get("flagged")]
     buckets: Dict[str, List[str]] = {}
     for item in items:
         text = str(item.get("text") or "")
@@ -743,11 +807,13 @@ def remove_batch(project: Path, batch: str) -> Dict[str, Any]:
     for item in data["rows"]:
         if not isinstance(item, dict):
             continue
+        original_history = item.get("history") or []
+        history = [entry for entry in original_history
+                   if isinstance(entry, dict) and entry.get("batch") != identifier]
         if item.get("batch") != identifier:
-            kept.append(item)
+            kept.append(dict(item, history=history) if history != original_history else item)
             continue
         removed += 1
-        history = list(item.get("history") or [])
         if history:
             previous = history.pop()
             merged = dict(previous)

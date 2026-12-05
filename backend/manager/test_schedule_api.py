@@ -11,7 +11,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from manager import app as module
-from integration import bridge, platform_schedule, schedule_buffer, scheduler, writer_runner
+from integration import bridge, platform_adapters, platform_schedule, schedule_buffer, scheduler, writer_runner
 
 
 def fake_pair():
@@ -145,6 +145,18 @@ class ScheduleApiTests(unittest.TestCase):
         self.assertFalse(limited["auto_allowed"])
         self.assertIn("未证实", limited["reason"])
 
+    def test_zero_daily_capacity_keeps_automatic_scheduling_disabled(self):
+        blocked = self.record_capability(max_chapters_per_day=0)
+        self.assertFalse(blocked["auto_allowed"])
+        self.assertEqual(blocked["reason"], "平台每日排期上限为 0（无容量）")
+        view = self.client.get(f"/api/jobs/{self.identity}/schedule", headers=self.headers).json()
+        self.assertEqual(view["capability"]["max_chapters_per_day"], 0)
+
+    def test_boolean_schedule_limit_is_not_accepted_as_capacity(self):
+        response = self.client.post(f'/api/jobs/{self.identity}/schedule/capability',
+                                    json={**CAPABILITY, 'max_scheduled': True}, headers=self.headers)
+        self.assertEqual(response.status_code, 422, response.text)
+
     # --- 能力不足只保设置 -------------------------------------------------
     def test_apply_without_capability_saves_settings_but_creates_no_intent(self):
         response = self.apply()
@@ -256,6 +268,29 @@ class ScheduleApiTests(unittest.TestCase):
         again = self.client.get(f"/api/jobs/{self.identity}/schedule/review", headers=self.headers)
         self.assertEqual(again.json()["items"], [])
 
+    def test_review_and_resolution_only_affect_current_account(self):
+        base = f"/api/jobs/{self.identity}/schedule"
+        self.record_capability()
+        self.assertEqual(self.apply().status_code, 200)
+        old = schedule_buffer.load_store(self.identity)["intents"][0]
+        schedule_buffer.mark_failed(self.identity, old["key"], "旧账号待核对")
+        self.write_scheduler(account="new-account")
+        self.record_capability()
+        self.assertEqual(self.apply().status_code, 200)
+        current = next(item for item in schedule_buffer.load_store(self.identity)["intents"]
+                       if item["account"] == "new-account" and item["chapter_id"] == old["chapter_id"])
+        schedule_buffer.mark_failed(self.identity, current["key"], "当前账号待核对")
+
+        review = self.client.get(f"{base}/review", headers=self.headers)
+        self.assertEqual([item["last_error"] for item in review.json()["items"]], ["当前账号待核对"])
+        resolved = self.client.post(f"{base}/resolve",
+                                    json={"chapter_id": int(old["chapter_id"]), "resolution": "cancelled"},
+                                    headers=self.headers)
+        self.assertEqual(resolved.json()["changed"], 1)
+        items = {item["key"]: item for item in schedule_buffer.load_store(self.identity)["intents"]}
+        self.assertEqual(items[old["key"]]["state"], "needs_review")
+        self.assertEqual(items[current["key"]]["state"], "cancelled")
+
     def test_reconcile_accepts_manual_rows_without_adapter(self):
         """没有适配器时，作者粘贴的只读清单也能对账。"""
         self.record_capability()
@@ -281,6 +316,67 @@ class ScheduleApiTests(unittest.TestCase):
         self.assertEqual(stale.status_code, 409, stale.text)
         self.assertEqual(stale.json()["code"], "stale_buffer")
         self.assertEqual(stale.json()["revision"], revision)
+
+    def test_empty_manual_reconcile_uses_the_supplied_completeness(self):
+        self.record_capability()
+        self.assertEqual(self.apply().status_code, 200)
+        first = schedule_buffer.load_store(self.identity)["intents"][0]
+        schedule_buffer.mark_submitted(self.identity, first["key"], {})
+        endpoint = f"/api/jobs/{self.identity}/schedule/reconcile"
+
+        with patch.object(platform_adapters, "get_adapter", return_value=None) as find_adapter:
+            for complete, state in ((False, "submitted"), (True, "needs_review")):
+                with self.subTest(complete=complete):
+                    response = self.client.post(endpoint, json={"rows": [], "complete": complete},
+                                                headers=self.headers)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(response.json()["snapshot"]["entries"], 0)
+                    self.assertIs(response.json()["snapshot"]["complete"], complete)
+                    [current] = [item for item in schedule_buffer.load_store(self.identity)["intents"]
+                                 if item["key"] == first["key"]]
+                    self.assertEqual(current["state"], state)
+            find_adapter.assert_not_called()
+
+    def test_old_form_cannot_change_a_new_schedule_target(self):
+        expected = ["fanqie", "acc", "潮汐钟"]
+        self.write_scheduler(account="new-account")
+        base = f"/api/jobs/{self.identity}/schedule"
+        for action, body in (
+            ("capability", CAPABILITY),
+            ("apply", {"schedule_buffer": self.settings()}),
+            ("reconcile", {"rows": [], "complete": True}),
+            ("resolve", {"chapter_id": 1, "resolution": "planned"}),
+        ):
+            with self.subTest(action=action):
+                response = self.client.post(f"{base}/{action}",
+                                            json={**body, "expected_target": expected}, headers=self.headers)
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertIn("排期目标已变更", response.text)
+        self.assertEqual(self.job()["schedule_buffer"], {})
+        view = self.client.get(base, headers=self.headers).json()
+        self.assertEqual(view["target"], ["fanqie", "new-account", "潮汐钟"])
+        self.assertIsNone(view["capability"]["max_scheduled"])
+        self.assertFalse(schedule_buffer.store_path(self.identity).exists())
+
+    def test_apply_rechecks_target_under_the_scheduler_lock(self):
+        original_update = scheduler.update_job
+
+        def change_target_first(job_id, fields, **kwargs):
+            self.write_scheduler(account="new-account")
+            return original_update(job_id, fields, **kwargs)
+
+        for context in ({}, {"expected_target": ["fanqie", "acc", "潮汐钟"]}):
+            with self.subTest(context=context):
+                self.write_scheduler()
+                with patch.object(scheduler, "update_job", side_effect=change_target_first):
+                    response = self.client.post(
+                        f"/api/jobs/{self.identity}/schedule/apply",
+                        json={"schedule_buffer": self.settings(), **context},
+                        headers=self.headers,
+                    )
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertIn("排期目标已变更", response.text)
+                self.assertEqual(self.job()["schedule_buffer"], {})
 
     def test_reconcile_without_adapter_or_rows_is_a_conflict(self):
         response = self.client.post(f"/api/jobs/{self.identity}/schedule/reconcile",

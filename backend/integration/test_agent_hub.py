@@ -160,6 +160,20 @@ class AmendmentTest(unittest.TestCase):
         self.assertEqual(room.get_task(self.db, self.task["id"])["status"], "held")
         self.assertEqual(room.get_directive(self.db, self.directive["id"])["directive_revision"], 3)
 
+    def test_disjoint_amendment_releases_all_unsuperseded_holds(self):
+        other = room.create_task(self.db, directive_id=self.directive["id"], session_id="s",
+                                 project_id="p", role="writer", title="写第3章",
+                                 tool_name="write_chapter", status="running")
+        hub.start_amendment(self.db, directive_id=self.directive["id"],
+                            amendment_text="改一", task_ids=[self.task["id"]])
+        latest = hub.start_amendment(self.db, directive_id=self.directive["id"],
+                                     amendment_text="改二", task_ids=[other["id"]])
+        self.assertCountEqual(latest["held_task_ids"], [self.task["id"], other["id"]])
+        hub.evaluate_amendment(self.db, amendment_id=latest["amendment_id"],
+                               directive_id=self.directive["id"])
+        for task in (self.task, other):
+            self.assertEqual(room.get_task(self.db, task["id"])["status"], "pending")
+
     def test_evaluator_failure_creates_fallback_card(self):
         started = hub.start_amendment(self.db, directive_id=self.directive["id"],
                                       amendment_text="改一", task_ids=[self.task["id"]])

@@ -11,7 +11,7 @@ from __future__ import annotations
 import threading
 import time
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Tuple
 
 from . import bridge, writer_runner as writer
 
@@ -188,25 +188,37 @@ def _invalidate_once(project, *, chapters, reason, source="", actor="author", op
 
 
 _REBUILD_LOCK = threading.Lock()
-_REBUILD_PENDING: Dict[str, threading.Event] = {}
+_REBUILD_PENDING: Dict[str, Tuple[threading.Event, bool]] = {}
 
 
 def _schedule_rebuild(project) -> bool:
     """Coalesce concurrent rebuild requests per project; return False if failed to start."""
     key = str(Path(project).resolve())
     with _REBUILD_LOCK:
-        if key in _REBUILD_PENDING:
+        existing = _REBUILD_PENDING.get(key)
+        if existing:
+            _REBUILD_PENDING[key] = (existing[0], True)
             return True
         event = threading.Event()
-        _REBUILD_PENDING[key] = event
+        _REBUILD_PENDING[key] = (event, False)
 
     def work():
         try:
-            _rebuild(project)
+            while True:
+                _rebuild(project)
+                with _REBUILD_LOCK:
+                    _, changed_during_rebuild = _REBUILD_PENDING[key]
+                    if changed_during_rebuild:
+                        _REBUILD_PENDING[key] = (event, False)
+                    else:
+                        _REBUILD_PENDING.pop(key)
+                        return
         finally:
             with _REBUILD_LOCK:
-                _REBUILD_PENDING.pop(key, None)
-            event.set()
+                pending = _REBUILD_PENDING.get(key)
+                if pending and pending[0] is event:
+                    _REBUILD_PENDING.pop(key)
+                event.set()
 
     try:
         threading.Thread(target=work, name="invalidation-rebuild", daemon=True).start()
@@ -214,6 +226,7 @@ def _schedule_rebuild(project) -> bool:
     except RuntimeError:
         with _REBUILD_LOCK:
             _REBUILD_PENDING.pop(key, None)
+            event.set()
         return False
 
 
@@ -221,10 +234,10 @@ def wait_rebuild(project, timeout: float = 10.0) -> bool:
     """Test/verification helper: wait for the coalesced background rebuild."""
     key = str(Path(project).resolve())
     with _REBUILD_LOCK:
-        event = _REBUILD_PENDING.get(key)
-    if event is None:
+        pending = _REBUILD_PENDING.get(key)
+    if pending is None:
         return True
-    return bool(event.wait(timeout))
+    return bool(pending[0].wait(timeout))
 
 
 def _rebuild(project):

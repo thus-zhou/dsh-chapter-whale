@@ -345,42 +345,41 @@ def quality_advisory(project, chapter: int, *, content_sha256: str = "",
     """只读 v0.9 ``quality_reviews``：返回绑定当前版本的最新质量结论（E-01G）。
 
     v0.9 质量层只写 ``quality_reviews``，旧回执只写 ``writer_receipts.review``；
-    这里把前者按“当前版本/当前正文”对齐后交给发布门禁。查询本身是 advisory：
-    数据库不可读时只返回 ``available=False``，绝不阻断旧发布路径；是否 block
-    由调用方决定（``gate`` 只在结论与当前版本一致时为 ``block``）。
+    这里把前者按“当前版本/当前正文”对齐后交给发布门禁。数据库不可读时返回
+    ``available=False`` 供提交入口暂停写入。``gate`` 仍反映绑定到当前版本的结论。
     """
     try:
         number = int(chapter)
     except (TypeError, ValueError):
         return {"available": False, "reason": "chapter_invalid", "gate": "unknown"}
     try:
-        meta = chapter_versions.current_version(project, number) or {}
-        current_id = str(version_id or meta.get("version_id") or "")
+        from . import quality  # local import: keep publication_state importable early
+        source = chapter_versions.chapter_path(project, number)
+        raw = source.read_bytes() if source is not None else None
+        disk_sha256 = chapter_versions.raw_sha256(raw) if raw is not None else ""
+        content_sha256 = content_sha256 or disk_sha256
+        meta_id = quality._tracked_version(project, number, disk_sha256)
+        current_id = str(version_id or meta_id)
+        legacy_key = (quality._review_key(meta_id, quality._decode_chapter(raw))
+                      if raw is not None and disk_sha256 == content_sha256 else "")
         keys = [value for value in (
             current_id,
             ("sha256:" + str(content_sha256).lower()) if content_sha256 else "",
+            legacy_key,
         ) if value]
-        from . import quality  # local import: keep publication_state importable early
         rows = quality.history(project, number)
-        # P2-B01: A-local zero-AI heuristics are advisory only and must never
-        # satisfy or override the B-track publication quality gate.
-        b_rows = [
-            row for row in rows
-            if isinstance(row, dict)
-            and str(row.get("reviewer") or "").strip() not in ("", "A-local")
-        ]
-        match = None
-        for row in b_rows:
-            stored = str(row.get("version_id") or "")
-            if stored and stored in keys:
-                match = row
-                break
+        match, has_evidence = quality.effective_review(rows, keys, content_sha256, legacy_key)
         if match is None:
             return {"available": True, "verdict": None, "total": None,
                     "version_id": None, "current_version_id": current_id,
-                    "stale": bool(b_rows), "gate": "unknown",
-                    "reason": "quality_stale" if b_rows else "quality_unreviewed"}
+                    "stale": has_evidence, "gate": "unknown",
+                    "reason": "quality_stale" if has_evidence else "quality_unreviewed"}
         verdict = str(match.get("verdict") or "")
+        if verdict == "veto_cleared":
+            return {"available": True, "verdict": verdict, "total": None,
+                    "version_id": match["version_id"], "current_version_id": current_id,
+                    "stale": False, "gate": "unknown", "reason": "quality_veto_cleared",
+                    "reviewer": match.get("reviewer"), "reviewed_at": match.get("created_at")}
         return {"available": True, "verdict": verdict or None,
                 "total": match.get("total"), "version_id": match.get("version_id"),
                 "current_version_id": current_id, "stale": False,
@@ -388,7 +387,7 @@ def quality_advisory(project, chapter: int, *, content_sha256: str = "",
                         ("pass" if verdict == "pass" else "review"),
                 "reviewer": match.get("reviewer"),
                 "reviewed_at": match.get("created_at")}
-    except Exception as exc:  # noqa: BLE001 - advisory must never break publishing
+    except Exception as exc:  # noqa: BLE001 - preserve a structured result for all callers
         return {"available": False, "reason": type(exc).__name__,
                 "verdict": None, "gate": "unknown"}
 
@@ -467,6 +466,8 @@ def review_binding(project, chapter: int, *, content_sha256: str, text: str) -> 
         entry = chapter_receipt(project, chapter, strict=True)
     except ValueError as exc:
         return {"ok": False, "reason": str(exc) or "receipts_corrupt"}
+    if entry.get("review_pending") or entry.get("pending_writer_commit"):
+        return {"ok": False, "reason": "review_receipt_pending"}
     review = entry.get("review")
     if not isinstance(review, dict):
         quality = quality_advisory(project, chapter, content_sha256=content_sha256)

@@ -1,9 +1,11 @@
 """自由直写闭环：草稿、正式版本、定稿、回收站、拆合与导入。"""
 import json
+import sqlite3
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 from integration import chapter_editor as ce
 from integration import chapter_versions as cv
@@ -30,7 +32,168 @@ def seed(project, chapter=1, content="第一段。\n\n第二段。\n", title="�
     return created
 
 
+class ChapterRecoveryRegressions(unittest.TestCase):
+    def test_replaying_an_older_same_body_save_never_renames_the_current_version(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            body = "合成正文。\n"
+            seed(project, content=body)
+            requests = []
+            for op_id, title in (("first-title", "第一次改名"), ("last-title", "第二次改名")):
+                current = cv.current_version(project, 1)
+                request = {"title": title, "content": body, "op_id": op_id,
+                           "expected_version_id": current["version_id"], "expected_content_sha256": current["sha256"]}
+                requests.append(request)
+                ce.save_version(project, 1, request)
+            current = cv.current_version(project, 1)
+            self.assertEqual(cv.reconcile_title(project, 1, op_id="first-title")["status"], "stale")
+            ce.save_version(project, 1, requests[0])
+            self.assertEqual(cv.chapter_path(project, 1).name, "第1章-第二次改名.md")
+            self.assertEqual(cv.current_version(project, 1)["version_id"], current["version_id"])
+
+    def test_old_pending_publication_without_a_stage_marker_blocks_deletion(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            created = seed(project)
+            path = project / ".webnovel" / "writer_receipts.json"
+            path.write_text(json.dumps({"1": {"publish_pending": {"content_sha256": created["sha256"]}}}),
+                            encoding="utf-8")
+            original = path.read_bytes()
+            self.assertEqual(ce.chapter_state(project, 1)["publication"]["status"], "staged")
+            with self.assertRaises(ce.ChapterError) as error:
+                ce.delete_chapter(project, 1, op_id="blocked-legacy-pending", expected_version_id=created["version_id"],
+                                  expected_content_sha256=created["sha256"])
+            self.assertEqual(error.exception.code, "chapter_published_readonly")
+            self.assertTrue(cv.chapter_path(project, 1).is_file())
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_unreadable_task_queue_does_not_approve_deletion(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            created = seed(project)
+            connect = wb.connect
+
+            def unavailable_queue(*args, **kwargs):
+                if kwargs.get("readonly"):
+                    raise sqlite3.OperationalError("fixture database read failed")
+                return connect(*args, **kwargs)
+
+            with patch.object(wb, "connect", side_effect=unavailable_queue):
+                with self.assertRaises(ce.ChapterError) as error:
+                    ce.delete_chapter(project, 1, expected_version_id=created["version_id"],
+                                      expected_content_sha256=created["sha256"])
+            self.assertEqual(error.exception.code, "chapter_tasks_unavailable")
+            self.assertTrue(cv.chapter_path(project, 1).is_file())
+
+    def test_trash_restore_keeps_title_versions_even_after_an_interrupted_index_write(self):
+        for interrupt in (None, "_write_chapter_bytes", "_save_index"):
+            with self.subTest(interrupt=interrupt), tempfile.TemporaryDirectory() as folder:
+                project = make_project(folder)
+                body = "合成正文。\n"
+                seed(project, content=body, title="原来的标题")
+                old = cv.current_version(project, 1)
+                ce.save_version(project, 1, {"title": "后来的标题", "content": body, "op_id": "rename",
+                                             "expected_version_id": old["version_id"],
+                                             "expected_content_sha256": old["sha256"]})
+                current = cv.current_version(project, 1)
+                deleted = ce.delete_chapter(project, 1, op_id="archive", expected_version_id=current["version_id"],
+                                            expected_content_sha256=current["sha256"])
+                if interrupt:
+                    with patch.object(cv, interrupt, side_effect=RuntimeError("fixture commit interruption")):
+                        with self.assertRaisesRegex(RuntimeError, "fixture commit interruption"):
+                            ce.restore_trash(project, deleted["trash_entry"], op_id="restore")
+                restored = ce.restore_trash(project, deleted["trash_entry"], op_id="restore")
+                self.assertEqual(restored["status"], "restored")
+                self.assertEqual(cv.chapter_map(project).keys(), {1})
+                history = cv.list_versions(project, 1)
+                self.assertEqual([version["seq"] for version in history], [1, 2, 3])
+                self.assertEqual([version["version_id"] for version in history[:2]],
+                                 [old["version_id"], current["version_id"]])
+                self.assertEqual([version["title"] for version in history],
+                                 ["原来的标题", "后来的标题", "后来的标题"])
+                self.assertEqual(cv.current_version(project, 1)["version_id"], history[-1]["version_id"])
+
+    def test_trash_restore_retry_cannot_reclaim_a_new_same_body_version(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            body = "合成正文。\n"
+            original = seed(project, content=body)
+            deleted = ce.delete_chapter(project, 1, op_id="delete", expected_version_id=original["version_id"],
+                                        expected_content_sha256=original["sha256"])
+            with patch.object(ce, "_finish_trash_restore", side_effect=RuntimeError("fixture stopped after commit")):
+                with self.assertRaisesRegex(RuntimeError, "fixture stopped after commit"):
+                    ce.restore_trash(project, deleted["trash_entry"], op_id="restore")
+            restored = cv.current_version(project, 1)
+            ce.save_version(project, 1, {"title": "作者保存的新标题", "content": body, "op_id": "author-retitle",
+                                         "expected_version_id": restored["version_id"],
+                                         "expected_content_sha256": restored["sha256"]})
+            current = cv.current_version(project, 1)
+            with self.assertRaises(ce.ChapterError) as error:
+                ce.restore_trash(project, deleted["trash_entry"], op_id="restore")
+            self.assertEqual(error.exception.code, "trash_restore_concurrent_modification")
+            self.assertEqual(cv.chapter_path(project, 1).name, "第1章-作者保存的新标题.md")
+            self.assertEqual(cv.current_version(project, 1)["version_id"], current["version_id"])
+            self.assertEqual(cv.chapter_map(project).keys(), {1})
+
+    def test_duplicate_uppercase_markdown_keeps_the_indexed_chapter_readable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            seed(project, content="正文\n")
+            path = cv.chapter_path(project, 1)
+            upper_path = path.with_suffix(".MD")
+            path.rename(upper_path)
+            (path.parent / "第1章-另外一份.MD").write_text("其他文本\n", encoding="utf-8")
+            state = ce.chapter_state(project, 1)
+            self.assertEqual(state["content"], "正文\n")
+            self.assertEqual(len(state["duplicate_chapter_files"]), 2)
+            self.assertEqual(Path(state["duplicate_chapter_files_used"]).stem, upper_path.stem)
+
+    def test_corrupt_nested_receipt_is_readable_and_does_not_approve_deletion(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            seed(project)
+            current = cv.current_version(project, 1)
+            path = project / ".webnovel" / "writer_receipts.json"
+            path.write_text(json.dumps({"1": {"publish": "broken", "review": ["broken"]}}), encoding="utf-8")
+            original = path.read_bytes()
+            snapshot = ce.chapter_state(project, 1)
+            self.assertEqual(snapshot["publication"]["status"], "unknown_receipts_corrupt")
+            self.assertFalse(snapshot["review_state"]["publish_eligible"])
+            with self.assertRaises(ce.ChapterError) as error:
+                ce.delete_chapter(project, 1, op_id="blocked-delete", expected_version_id=current["version_id"],
+                                  expected_content_sha256=current["sha256"])
+            self.assertEqual(error.exception.code, "receipts_corrupt")
+            self.assertTrue(cv.chapter_path(project, 1).is_file())
+            self.assertEqual(path.read_bytes(), original)
+
+
 class DraftTest(unittest.TestCase):
+    def test_author_confirmation_drops_artifacts_only_when_body_changes(self):
+        from integration import publication_state, writer_runner
+
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            seed(project)
+            old = ce.chapter_state(project, 1)
+            old_fields = {"post_save_pending": True, "post_save": {"rag_indexed": True},
+                          "candidates": {"memory_library": {"added": 4}}, "op_id": "old-writer-op"}
+            writer_runner._require_receipt_update(
+                project, 1, lambda entry: entry.update(sha256=old["sha256"], **old_fields))
+            ce.author_confirm(project, 1, {"expected_version_id": old["version_id"],
+                                          "expected_content_sha256": old["sha256"]})
+            same = publication_state.chapter_receipt(project, 1)
+            self.assertEqual({name: same[name] for name in old_fields}, old_fields)
+
+            save(project, 1, "作者改过的正文。", expected_version_id=old["version_id"],
+                 expected_content_sha256=old["sha256"], op_id="updated-body-edit")
+            new = ce.chapter_state(project, 1)
+            ce.author_confirm(project, 1, {"expected_version_id": new["version_id"],
+                                          "expected_content_sha256": new["sha256"]})
+            current = publication_state.chapter_receipt(project, 1)
+            self.assertEqual(current["sha256"], new["sha256"])
+            self.assertEqual(current["review"]["review_decision"], "author_confirmed")
+            self.assertFalse(current.keys() & old_fields.keys())
+
     def test_draft_serialization_and_aba(self):
         with tempfile.TemporaryDirectory() as folder:
             project = make_project(folder)

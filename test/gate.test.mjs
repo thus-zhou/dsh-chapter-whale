@@ -9,6 +9,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -447,6 +448,81 @@ function closeServer(server) {
     server.close(() => resolve());
   });
 }
+
+test('仅在同一条已核验的管理器连接发送作者令牌', async (t) => {
+  const credential = 'isolated-test-author-credential';
+  const previous = process.env.CHAPTER_WHALE_AUTHOR_TOKEN;
+  process.env.CHAPTER_WHALE_AUTHOR_TOKEN = credential;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CHAPTER_WHALE_AUTHOR_TOKEN;
+    else process.env.CHAPTER_WHALE_AUTHOR_TOKEN = previous;
+  });
+  let prove = false;
+  let closeAfterProof = false;
+  const received = [];
+  const upstream = createServer((req, res) => {
+    const path = new URL(req.url, 'http://localhost');
+    received.push({ path: path.pathname, token: req.headers['x-novel-author-token'], socket: req.socket });
+    req.resume();
+    res.setHeader('content-type', 'application/json');
+    if (path.pathname === '/api/health') {
+      const startup = 'isolated-manager-fixture';
+      const nonce = path.searchParams.get('author_probe');
+      if (closeAfterProof) res.setHeader('connection', 'close');
+      res.end(JSON.stringify({
+        service: 'novel-helper-manager', startup_id: startup, root: fixture, port: upstream.address().port,
+        author_proof: prove ? createHmac('sha256', credential)
+          .update(`chapter-whale-author-probe-v1\n${startup}\n${nonce}`).digest('hex') : undefined,
+      }));
+    } else {
+      res.end(JSON.stringify({ saved: true }));
+    }
+  });
+  const port = await listen(upstream);
+  t.after(() => closeServer(upstream));
+  const proxy = createServer(createHandler(resolveConfig({ rootDir: fixture, port }), TOKEN));
+  const proxyPort = await listen(proxy);
+  t.after(() => closeServer(proxy));
+  const request = (path) => fetch(`http://127.0.0.1:${proxyPort}/novel-helper${path}`, {
+    method: 'POST', headers: { 'x-novel-helper-token': TOKEN, 'content-type': 'application/json' }, body: '{}',
+  });
+  const approval = '/api/projects/book/approvals/card/resolve';
+
+  assert.equal((await request('/api/projects')).status, 200);
+  assert.deepEqual(received.map((row) => [row.path, row.token]), [['/api/projects', undefined]]);
+  received.length = 0;
+  assert.equal((await request(approval)).status, 502);
+  assert.deepEqual(received.map((row) => [row.path, row.token]), [['/api/health', undefined]]);
+
+  received.length = 0;
+  prove = true;
+  closeAfterProof = true;
+  assert.equal((await request(approval)).status, 502);
+  assert.deepEqual(received.map((row) => [row.path, row.token]), [['/api/health', undefined]]);
+
+  received.length = 0;
+  closeAfterProof = false;
+  const approved = await request(approval);
+  assert.equal(approved.status, 200, await approved.clone().text());
+  assert.deepEqual(await approved.json(), { saved: true });
+  assert.deepEqual(received.map((row) => [row.path, row.token]), [
+    ['/api/health', undefined], [approval, credential],
+  ]);
+  assert.equal(received[0].socket, received[1].socket);
+
+  const ordinary = '/api/projects/book/chapters/1/author-confirm';
+  received.length = 0;
+  assert.equal((await request(ordinary)).status, 200);
+  assert.deepEqual(received.map((row) => [row.path, row.token]), [[ordinary, undefined]]);
+
+  const clearVeto = ordinary + '/clear-quality-veto';
+  received.length = 0;
+  assert.equal((await request(clearVeto)).status, 200);
+  assert.deepEqual(received.map((row) => [row.path, row.token]), [
+    ['/api/health', undefined], [clearVeto, credential],
+  ]);
+  assert.equal(received[0].socket, received[1].socket);
+});
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

@@ -123,6 +123,48 @@ class V08ApiTests(unittest.TestCase):
         self.assertEqual(revoked.status_code, 200)
         self.assertFalse(self.state()["review_state"]["author_confirmed"])
 
+    def test_quality_veto_requires_the_author_channel_and_current_version(self):
+        from integration import publication_state, quality
+
+        self.create()
+        state = self.state()
+        quality.review(self.project, 1, judgments=[{"scores": dict.fromkeys(quality.DIMENSIONS, 10)}],
+                       expected_content_sha256=state["sha256"])
+        base = f"/api/projects/{self.identity}/chapters/1/author-confirm"
+        body = {"expected_version_id": state["version_id"], "expected_content_sha256": state["sha256"]}
+        with patch.dict("os.environ", {"CHAPTER_WHALE_AUTHOR_TOKEN": "test-author-channel"}):
+            ordinary = self.client.post(base, json={**body, "clear_quality_veto": True}, headers=self.headers)
+            self.assertEqual(ordinary.status_code, 403)
+            untrusted = self.client.post(base + "/clear-quality-veto", json=body, headers=self.headers)
+            self.assertEqual(untrusted.status_code, 403)
+            self.assertEqual(publication_state.quality_advisory(self.project, 1)["gate"], "block")
+            author = {**self.headers, "X-Novel-Author-Token": "test-author-channel"}
+            stale = self.client.post(base + "/clear-quality-veto",
+                                     json={**body, "expected_version_id": "ver_stale"}, headers=author)
+            self.assertEqual(stale.status_code, 409)
+            cleared = self.client.post(base + "/clear-quality-veto", json=body, headers=author)
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertTrue(cleared.json()["quality_veto_cleared"])
+        self.assertEqual(publication_state.quality_advisory(self.project, 1)["gate"], "unknown")
+
+    def test_import_requires_a_boolean_to_write_chapters(self):
+        from integration import chapter_versions
+
+        target = f"/api/projects/{self.identity}/import-chapters"
+        content = {"text": "第1章 开端\n第一段隔离测试正文。\n"}
+        for malformed in (None, 0, "false"):
+            with self.subTest(preview=malformed):
+                refused = self.client.post(target, json={**content, "preview": malformed}, headers=self.headers)
+                self.assertEqual(refused.status_code, 400)
+                self.assertEqual(refused.json()["code"], "invalid_preview")
+                self.assertIsNone(chapter_versions.chapter_path(self.project, 1))
+        preview = self.client.post(target, json=content, headers=self.headers)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertIsNone(chapter_versions.chapter_path(self.project, 1))
+        imported = self.client.post(target, json={**content, "preview": False}, headers=self.headers)
+        self.assertEqual(imported.status_code, 200, imported.text)
+        self.assertIsNotNone(chapter_versions.chapter_path(self.project, 1))
+
     def test_outline_files_meta_and_lore(self):
         (self.project / "大纲").mkdir()
         (self.project / "大纲" / "总纲.md").write_text("总纲", encoding="utf-8", newline="\n")

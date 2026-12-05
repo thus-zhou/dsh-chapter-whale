@@ -2,6 +2,7 @@
 """Skills 执行器 - 完整复用 .claude 目录中的 Skills 工作流"""
 
 import sys
+import hashlib
 import json
 import re
 import asyncio
@@ -1531,7 +1532,7 @@ class SkillExecutor:
                 skipped.append({"reason": reason or "replacement 未变化", "original": original[:80]})
                 continue
 
-            occurrences = updated.count(original)
+            occurrences = sum(1 for _ in re.finditer(rf"(?={re.escape(original)})", updated))
             if occurrences != 1:
                 skipped.append({
                     "reason": reason or f"original 匹配次数异常: {occurrences}",
@@ -4413,6 +4414,10 @@ class SkillExecutor:
              try:
                  polished_content, patch_report = await self._run_targeted_fix_edit_pass(chapter_id, content, suggestions)
                  polished_content, sanitize_report = self._sanitize_reader_facing_content(polished_content)
+                 patch_report["scope"] = {
+                     "input_sha256": hashlib.sha256(content.strip().encode("utf-8")).hexdigest(),
+                     "output_sha256": hashlib.sha256(polished_content.strip().encode("utf-8")).hexdigest(),
+                 }
                  removed_count = int(sanitize_report.get("removed_lines", 0)) + int(sanitize_report.get("removed_inline_tags", 0))
                  if removed_count > 0:
                      self._debug(f"[TARGETED-FIX SANITIZE] 清理记录标签 {removed_count} 处")
@@ -7334,8 +7339,10 @@ class SkillExecutor:
             raise RuntimeError(applied.get("error", "章节实体写入失败"))
 
     @costs.attributed("rag",project="self",chapter="chapter")
-    async def sync_post_save_artifacts(self, chapter: int, content: str) -> Dict[str, Any]:
+    async def sync_post_save_artifacts(self, chapter: int, content: str, *, on_rag_saved=None) -> Dict[str, Any]:
         """在用户确认保存后执行持久化副作用（RAG 索引 + 连续性摘要）。"""
+        from integration import concurrent_engine, bridge
+
         text = self._safe_text(content)
         if not text.strip():
             return {"rag_indexed": False, "continuity_written": False}
@@ -7361,12 +7368,18 @@ class SkillExecutor:
                 for idx, item in enumerate(scene_chunks)
                 if self._safe_text(item.get("content", "")).strip()
             ]
-            stored = await rag.store_chunks(chunks, replace_chapter=chapter)
+            options = {'before_write': concurrent_engine.commit_checkpoint} if on_rag_saved is not None else {}
+            stored = await rag.store_chunks(chunks, replace_chapter=chapter, **options)
             rag_indexed = bool(chunks) and stored == len(chunks)
+        except concurrent_engine.SchedulerError:
+            raise
         except Exception as e:
             from integration.writer_runner import _safe_error
             failures['rag_failure'] = _safe_error(e)
             print(f"[POST-SAVE RAG] Failed: {e}")
+        else:
+            if rag_indexed and on_rag_saved is not None:
+                on_rag_saved()
         finally:
             try:
                 if rag and getattr(rag, "api_client", None):
@@ -7379,11 +7392,15 @@ class SkillExecutor:
         try:
             continuity_summary = await self._generate_continuity_summary(chapter, text)
             if continuity_summary:
+                if on_rag_saved is not None:
+                    concurrent_engine.commit_checkpoint()
                 continuity_dir = self.project_root / "正文" / ".continuity"
                 continuity_dir.mkdir(parents=True, exist_ok=True)
                 continuity_file = continuity_dir / f"第{chapter}章_状态.md"
-                continuity_file.write_text(continuity_summary, encoding="utf-8")
+                bridge._write_text_atomic(continuity_file, continuity_summary)
                 continuity_written = True
+        except concurrent_engine.SchedulerError:
+            raise
         except Exception as e:
             from integration.writer_runner import _safe_error
             failures['continuity_failure'] = _safe_error(e)

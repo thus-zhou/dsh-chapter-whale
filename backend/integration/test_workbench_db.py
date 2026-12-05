@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from integration import workbench_db as wb
 
@@ -14,6 +15,46 @@ def project(folder):
 
 
 class WorkbenchDbTest(unittest.TestCase):
+    def test_readonly_fallback_refuses_pending_sqlite_recovery(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = project(folder)
+            wb.initialize(root)
+            path = wb.db_path(root)
+            original = sqlite3.connect
+            attempts = []
+
+            class DeniedProbe:
+                row_factory = None
+
+                def execute(self, statement):
+                    if "sqlite_master" in statement:
+                        raise sqlite3.OperationalError("unable to open database file")
+
+                def close(self):
+                    pass
+
+            def connect(database_uri, **kwargs):
+                attempts.append(database_uri)
+                if "immutable=1" not in database_uri:
+                    return DeniedProbe()
+                return original(database_uri, **kwargs)
+
+            with patch.object(wb.sqlite3, "connect", side_effect=connect):
+                with wb.connect(root, readonly=True) as db:
+                    self.assertIsNotNone(db.execute("SELECT name FROM sqlite_master").fetchone())
+                self.assertEqual(len(attempts), 2)
+                for suffix in ("-wal", "-journal"):
+                    attempts.clear()
+                    sidecar = path.with_name(path.name + suffix)
+                    sidecar.write_bytes(b"stand-in recovery journal bytes")
+                    try:
+                        with self.subTest(suffix=suffix), self.assertRaises(sqlite3.OperationalError):
+                            with wb.connect(root, readonly=True):
+                                self.fail("unsafe read returned a stale database")
+                        self.assertEqual(len(attempts), 1)
+                    finally:
+                        sidecar.unlink(missing_ok=True)
+
     def test_wal_and_schema_are_initialized(self):
         with tempfile.TemporaryDirectory() as folder:
             root = project(folder)
@@ -108,6 +149,44 @@ class WorkbenchDbTest(unittest.TestCase):
             retry = wb.idempotency_begin(root, actor="author", project_id="p", action="chapter_save",
                                          op_id="op-2", params=params)
             self.assertEqual(retry["status"], "new")
+
+    def test_reclaimed_operation_rejects_old_completion_and_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = project(folder)
+            key = {"actor": "author", "project_id": "p", "action": "fixture", "op_id": "reclaimed"}
+            params = {"chapter": 1}
+            first = wb.idempotency_begin(root, **key, params=params)
+            with wb.write_tx(root) as db:
+                db.execute("UPDATE idempotency_keys SET created_at='2000-01-01T00:00:00Z' WHERE op_id=?",
+                           (key["op_id"],))
+            current = wb.idempotency_begin(root, **key, params=params)
+            self.assertEqual(current["status"], "failed_retry")
+            self.assertNotEqual(current["attempt_id"], first["attempt_id"])
+
+            self.assertFalse(wb.idempotency_fail(root, **key, attempt_id=first["attempt_id"]))
+            self.assertFalse(wb.idempotency_complete(root, **key, attempt_id=first["attempt_id"],
+                                                      response={"worker": "expired"}))
+            self.assertEqual(wb.idempotency_begin(root, **key, params=params)["status"], "in_progress")
+            self.assertTrue(wb.idempotency_complete(root, **key, attempt_id=current["attempt_id"],
+                                                     response={"worker": "current"}))
+            self.assertEqual(wb.idempotency_begin(root, **key, params=params)["response"], {"worker": "current"})
+
+    def test_adding_attempt_ownership_preserves_completed_rows_from_old_databases(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = project(folder)
+            key = {"actor": "author", "project_id": "p", "action": "fixture", "op_id": "legacy"}
+            params = {"chapter": 1}
+            current = wb.idempotency_begin(root, **key, params=params)
+            wb.idempotency_complete(root, **key, attempt_id=current["attempt_id"], response={"old": True})
+            with wb.write_tx(root) as db:
+                db.execute("ALTER TABLE idempotency_keys DROP COLUMN attempt_id")
+
+            restored = wb.idempotency_begin(root, **key, params=params)
+
+            self.assertEqual(restored["response"], {"old": True})
+            self.assertIsNone(restored["record"]["attempt_id"])
+            fresh = wb.idempotency_begin(root, **{**key, "op_id": "fresh"}, params=params)
+            self.assertRegex(fresh["attempt_id"], r"^[0-9a-f]{32}$")
 
     def test_two_character_chinese_name_recall(self):
         with tempfile.TemporaryDirectory() as folder:

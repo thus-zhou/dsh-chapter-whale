@@ -67,9 +67,11 @@ def install(app, load, config_path, *, costs_db=None):
         bridge.write_json_atomic(config_path, doc)
         bridge.harden_secret_file(config_path)
 
-    def transaction(change):
+    def transaction(change, *, migrate_config=True):
         with writer_runner.file_lock(config_path.with_suffix('.lock'), blocking=True):
-            doc=providers.migrate(load());result=change(doc)
+            current = load()
+            doc = providers.migrate(current) if migrate_config else current
+            result = change(doc)
             from integration import secret_store
             secret_store.save(config_path.parent, doc, write_config)
             return result
@@ -228,9 +230,10 @@ def install(app, load, config_path, *, costs_db=None):
         current=load()
         updated,identity,catalog=free_channels.import_channel(current,payload,known_projects=known)
         def change(latest):
-            if latest.get('providers')!=providers.migrate(current).get('providers'):
+            if latest != current:
                 raise ValueError('供应商设置已变化，请重新接入')
-            latest['providers']=updated['providers']
-        transaction(change)
+            latest.clear()
+            latest.update(updated)
+        transaction(change, migrate_config=False)
         bridge.write_json_atomic(free_channels.cache_path(),catalog)
         return {'id':identity,**listing()}

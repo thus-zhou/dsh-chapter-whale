@@ -6,6 +6,7 @@
 import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -144,6 +145,25 @@ class PlatformScheduleTest(unittest.TestCase):
         self.assertTrue(loaded["capabilities"]["can_schedule"])
         self.assertIsNone(ps.capability_for("fanqie", "acc", "别的书")["capabilities"]["can_schedule"])
 
+    def test_malformed_persisted_capabilities_do_not_unlock_scheduling(self):
+        for field, invalid in [('can_confirm_body', 'false'), ('max_scheduled', True),
+                               ('max_chapters_per_day', 1.5)]:
+            with self.subTest(field=field):
+                ps.record_capability({'platform': 'fanqie', 'account': 'acc', 'book_id': 'book',
+                                      'capabilities': {**CAP['capabilities'], field: invalid}})
+                record = ps.capability_for('fanqie', 'acc', 'book')
+                self.assertIsNone(record['capabilities'][field])
+                self.assertFalse(ps.can_auto_schedule(record)[0])
+
+    def test_concurrent_capability_records_keep_distinct_books(self):
+        def record(number):
+            return ps.record_capability({'platform': 'fanqie', 'account': 'acc',
+                                         'book_id': f'book-{number}', **CAP})
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            recorded = list(pool.map(record, range(12)))
+        self.assertEqual(len(ps.load_capabilities()['records']), len(recorded))
+
 
 class BufferPlanTest(unittest.TestCase):
     def setUp(self):
@@ -200,6 +220,27 @@ class BufferPlanTest(unittest.TestCase):
         planned = sb.plan(_job(), now=_at("2026-11-20T07:00:00"), approved=_approved(4),
                           capability=capability, settings=self.settings(target_days=3))
         self.assertEqual(planned["planned_count"], 2)
+
+    def test_new_target_ignores_previous_intents_and_remote_rows(self):
+        old_job = _job()
+        now = _at("2026-11-20T07:00:00")
+        first = sb.plan(old_job, now=now, approved=_approved(2), capability=CAP, settings=self.settings())
+        sb.apply_plan("daily", old_job, first)
+        sb.mark_submitted("daily", first["entries"][0]["key"], {})
+        rows = [{"platform": "fanqie", "account": old_job["account"], "book_id": old_job["book"],
+                 "chapter_id": "2", "state": ps.STATE_SCHEDULED}]
+        current = {**old_job, "book": "另一部作品"}
+        plan = sb.plan(current, now=now, approved=_approved(2), remote=rows,
+                       capability=CAP, settings=self.settings())
+
+        self.assertEqual(plan["in_flight"], 0)
+        self.assertEqual([entry["chapter_id"] for entry in plan["entries"]], [1, 2])
+        sb.apply_plan("daily", current, plan)
+        self.assertEqual({item["chapter_id"]: item["state"] for item in sb.load_store("daily")["intents"]
+                          if item["book_id"] == old_job["book"]}, {"1": "submitted", "2": "planned"})
+        self.assertEqual(sb.coverage_summary("daily", current)["in_flight"], 2)
+        with self.assertRaises(sb.ScheduleStoreConflict):
+            sb.apply_plan("daily", current, first)
 
     def test_existing_intents_are_not_replanned_cross_day(self):
         job = _job()
@@ -438,6 +479,16 @@ class ReconcileTest(unittest.TestCase):
         states = [item["state"] for item in sb.load_store("daily")["intents"]]
         self.assertEqual(states, ["scheduled_verified", "scheduled_verified"])
 
+    def test_verified_intent_can_become_published(self):
+        sb.reconcile("daily", self.snapshot([self.row(entry) for entry in self.entries]),
+                     capability=CAP)
+        row = self.row(self.entries[0], state="已发布")
+        result = sb.reconcile("daily", self.snapshot([row]), capability=CAP)
+        self.assertEqual(result["published"], 1)
+        summary = sb.coverage_summary("daily")
+        self.assertEqual(summary["verified"], 1)
+        self.assertEqual(summary["published"], 1)
+
     def test_published_counts_as_published_not_scheduled(self):
         rows = [self.row(self.entries[0], state="已发布"),
                 self.row(self.entries[1], state="草稿")]
@@ -456,6 +507,26 @@ class ReconcileTest(unittest.TestCase):
         result = sb.reconcile("daily", self.snapshot([]), capability=CAP)
         self.assertEqual(result["needs_review"], 1)
 
+    def test_complete_snapshot_for_another_book_does_not_change_old_intents(self):
+        key = self.entries[0]["key"]
+        sb.mark_submitted("daily", key, {})
+        snapshot = ps.read_snapshot([], platform="fanqie", account="acc", book_id="别的作品")
+
+        result = sb.reconcile("daily", snapshot, capability=CAP)
+
+        self.assertEqual(result["checked"], 0)
+        self.assertEqual(sb._find(sb.load_store("daily")["intents"], key)["state"], "submitted")
+
+    def test_other_book_and_incomplete_reads_preserve_prior_remote_rows(self):
+        external = self.row(self.entries[0], chapter_id=9)
+        sb.reconcile("daily", self.snapshot([external]), capability=CAP)
+        sb.reconcile("daily", self.snapshot([], complete=False), capability=CAP)
+        other = ps.read_snapshot([], platform="fanqie", account="acc", book_id="别的作品")
+        sb.reconcile("daily", other, capability=CAP)
+
+        rows = sb.load_store("daily")["last_reconcile"]["rows"]
+        self.assertEqual([(row["book_id"], row["chapter_id"]) for row in rows], [("潮汐钟", "9")])
+
     def test_published_with_foreign_body_goes_to_review(self):
         """已发布也要核正文身份：别章/别版本的发布不能记到这条意图上。"""
         row = self.row(self.entries[0], state="已发布", content_sha256="f" * 64)
@@ -467,10 +538,27 @@ class ReconcileTest(unittest.TestCase):
     def test_published_without_body_identity_is_marked_unverified(self):
         row = self.row(self.entries[0], state="已发布", content_sha256="")
         result = sb.reconcile("daily", self.snapshot([row]), capability=CAP)
-        self.assertEqual(result["published"], 1)
+        self.assertEqual(result["published"], 0)
+        self.assertEqual(result["published_unverified"], 1)
+        self.assertEqual(result["needs_review"], 1)
         remote = sb.load_store("daily")["intents"][0]["remote"]
         self.assertFalse(remote["body_verified"])
         self.assertTrue(remote["planned_at_verified"])
+
+    def test_observed_publication_without_body_is_visible_and_cannot_be_replanned(self):
+        observed = self.row(self.entries[0], state="已发布", content_sha256="")
+        sb.reconcile("daily", self.snapshot([observed]), capability=CAP)
+        pending = sb.review_items("daily")
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["chapter_id"], "1")
+        self.assertFalse(pending[0]["resolvable"])
+        self.assertIn("正文身份", pending[0]["last_error"])
+        self.assertEqual(sb.resolve_review("daily", 1, "planned")["changed"], 0)
+        self.assertEqual(sb.load_store("daily")["intents"][0]["state"], "published")
+
+        verified = self.row(self.entries[0], state="已发布")
+        sb.reconcile("daily", self.snapshot([verified]), capability=CAP)
+        self.assertEqual(sb.review_items("daily"), [])
 
     def test_coverage_summary_reports_facts(self):
         sb.reconcile("daily", self.snapshot([self.row(self.entries[0])]), capability=CAP)

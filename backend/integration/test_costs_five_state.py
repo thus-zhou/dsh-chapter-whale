@@ -336,6 +336,35 @@ class FallbackGapTest(unittest.TestCase):
         costs.MISSED_EVENTS = 7
         self.reserve(self.book_a)
 
+    def test_case_distinct_projects_do_not_share_alerts(self):
+        other_book = self.book_a.with_name(self.book_a.name.upper())
+        other_book.mkdir(exist_ok=True)
+        if self.book_a.samefile(other_book):
+            self.skipTest("filesystem has no distinct directories at these paths")
+        costs.record_gap(self.db, "fallback_settlement_unknown", project=self.book_a)
+        self.assertEqual(costs.ledger_gaps(self.db, project=self.book_a), 1)
+        self.assertEqual(costs.ledger_gaps(self.db, project=other_book), 0)
+        self.assertEqual(costs.resolve_gaps(self.db, project=other_book), 0)
+        self.assertEqual(costs.resolve_gaps(self.db, project=self.book_a), 1)
+
+    def test_gap_alerts_match_a_second_spelling_of_the_same_project(self):
+        alias = self.book_a.with_name("BOOK-ALIAS")
+        actual_names = {str(self.book_a.resolve()), str(alias.resolve())}
+
+        def same_directory(first, second):
+            return {first, second} == actual_names
+
+        costs.record_gap(self.db, "fallback_settlement_unknown", project=self.book_a)
+        self.addCleanup(costs.UNRECORDED_GAPS.clear)
+        with mock.patch("fanqie_auto_publish.publication_safety.atomic_json", side_effect=OSError("fixture")):
+            costs.record_gap(self.db, "fallback_settlement_unknown", project=self.book_a)
+        with mock.patch.object(costs.os.path, "samefile", side_effect=same_directory):
+            self.assertEqual(costs.ledger_gaps(self.db, project=alias), 1)
+            self.assertEqual(len(costs.gap_records(self.db, project=alias)), 1)
+            self.assertEqual(costs.unrecorded_gap_count(alias), 1)
+            self.assertEqual(costs.resolve_gaps(self.db, project=alias), 1)
+            self.assertEqual(costs.ledger_gaps(self.db, project=alias), 0)
+
     def test_unknown_usage_marks_unknown_without_gap(self):
         identity = self.reserve(self.book_a)
         db = costs.connection(self.db)
@@ -352,10 +381,6 @@ class FallbackGapTest(unittest.TestCase):
         self.assertEqual(costs.ledger_gaps(self.db), 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class UnrecordedGapTest(unittest.TestCase):
     def test_gap_write_failure_blocks_paid_fallback(self):
         # R-03: a gap that cannot be persisted must still fail closed.
@@ -370,3 +395,7 @@ class UnrecordedGapTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fallback_budget.reserve(db, "/book/a", {}, [], 1)
             costs.UNRECORDED_GAPS.clear()
+
+
+if __name__ == "__main__":
+    unittest.main()

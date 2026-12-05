@@ -22,6 +22,8 @@ def _saved(path):
         row = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if not isinstance(row, dict):
+        return None
     text = row.get("text")
     if not isinstance(text, str) or not text.strip():
         return None
@@ -80,7 +82,10 @@ async def draft(project, chapter, word_count, count=2, *, config=None):
             result = await model_roles.json_call("B", prompt,
                                                  config=config, max_tokens=min(6000, max(1200, card["target_chars"] * 2)),
                                                  timeout=240)
-        text = str(result.get("text") or "").strip()
+        text = result.get("text") if isinstance(result, dict) else None
+        if not isinstance(text, str):
+            raise ValueError(f"场景 {card['id']} 未返回正文文本，未保存")
+        text = text.strip()
         if len(text) < 50:
             raise ValueError(f"场景 {card['id']} 生成内容过短，未保存")
         requests += 1

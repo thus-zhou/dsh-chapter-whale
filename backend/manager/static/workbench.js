@@ -60,6 +60,7 @@
     projectToken: 0,
     hydrationToken: 0,
     chapterToken: 0,
+    chapterReadToken: 0,
     referenceToken: 0,
     versionToken: 0,
     outlineToken: 0,
@@ -873,7 +874,7 @@
   async function loadProject(projectId) {
     if (!projectId) return;
     if (state.projectId === projectId && state.chapter) return;
-    if (state.composing) {
+    if (isEditorBusyComposing()) {
       toast("输入法仍在组合文字，请完成后再切换作品", true);
       els.project.value = state.projectId;
       return;
@@ -892,12 +893,33 @@
           els.project.value = state.projectId;
           return;
         }
+        if (state.savingVersion || state.versionSavePending) {
+          toast("正在保存正式版本，请稍候再切换作品", true);
+          els.project.value = state.projectId;
+          return;
+        }
+        if (isEditorBusyComposing()) {
+          toast("输入法仍在组合文字，请完成后再切换作品", true);
+          els.project.value = state.projectId;
+          return;
+        }
+        if (state.dirty) {
+          toast("草稿保存期间有新输入，已保留在当前作品", true);
+          els.project.value = state.projectId;
+          return;
+        }
       } else if (state.dirty && state.draftBlocked) {
         if (!window.confirm("当前章节有草稿冲突，切换作品会丢掉本地未保存内容。继续？")) {
           els.project.value = state.projectId;
           return;
         }
       }
+    }
+    if (state.projectId && state.projectId !== projectId
+        && (state.outline.dirty || state.lore.dirty || state.metaDirty)
+        && !window.confirm("当前作品的大纲、设定或全书规划有未保存修改。放弃这些修改并切换作品？")) {
+      els.project.value = state.projectId;
+      return;
     }
     const project = state.projects.find((item) => item.id === projectId);
     state.projectId = projectId;
@@ -1286,13 +1308,19 @@
           banner("切换章节前草稿保存失败，已留在当前章节：" + describeError(error), "error");
           return;
         }
+        if (state.savingVersion || state.versionSavePending) {
+          toast("正在保存正式版本，请稍候再切换章节", true);
+          return;
+        }
       }
     }
     const token = ++state.chapterToken;
+    const readToken = ++state.chapterReadToken;
+    const readIsCurrent = () => token === state.chapterToken && readToken === state.chapterReadToken;
     setText(els.mobileTitle, "正在读取第 " + chapterId + " 章…");
     try {
       const data = await api("/api/projects/" + enc(state.projectId) + "/chapters/" + enc(chapterId), "GET", undefined, 25000);
-      if (token !== state.chapterToken) return;
+      if (!readIsCurrent()) return;
       if (settings.skipDraft) data.draft = { exists: false };
       // The GET may have taken long enough for the author to keep typing in
       // the chapter that is still on screen.  Never let the arriving data
@@ -1316,10 +1344,9 @@
             setText(els.mobileTitle, stayedTitle);
             return;
           }
-          if (token !== state.chapterToken || state.dirty) {
-            // A new switch started, or the flush was a no-op because the text
-            // did not produce a draft; never stack another apply on top.
-            if (token !== state.chapterToken) return;
+          if (!readIsCurrent() || state.dirty) {
+            // A new switch or a formal save owns the editor now.
+            if (!readIsCurrent()) return;
             setText(els.mobileTitle, stayedTitle);
             return;
           }
@@ -1333,7 +1360,7 @@
         /* selection memory is optional */
       }
     } catch (error) {
-      if (token !== state.chapterToken) return;
+      if (!readIsCurrent()) return;
       banner("第 " + chapterId + " 章读取失败：" + describeError(error), "error");
       setText(els.mobileTitle, "第 " + chapterId + " 章 · 读取失败");
     }
@@ -2117,12 +2144,20 @@
       banner("缺少基线版本信息，无法保存；请先载入最新正文。", "error");
       return;
     }
+    const projectId = state.projectId;
+    const chapterId = state.currentId;
+    const chapterToken = state.chapterToken;
+    const isCurrent = () => state.projectId === projectId && state.currentId === chapterId
+      && state.chapterToken === chapterToken;
     state.versionSavePending = true;
+    // Cancel overlapping chapter reads while keeping draft acknowledgments valid.
+    ++state.chapterReadToken;
     try {
       if (!settings.skipDraftFlush) {
         try {
           await flushDraftNow();
         } catch (error) {
+          if (!isCurrent()) return;
           if (error instanceof ApiError && error.code === "draft_conflict") {
             const current = error.payload && error.payload.current_draft;
             handleDraftError(error);
@@ -2136,6 +2171,7 @@
           }
         }
       }
+      if (!isCurrent()) return;
       state.savingVersion = true;
       updateEditorMeta();
       const title = els.title.value;
@@ -2154,14 +2190,16 @@
         source: "author_edit",
       };
       const response = await api(
-        "/api/projects/" + enc(state.projectId) + "/chapters/" + enc(state.currentId),
+        "/api/projects/" + enc(projectId) + "/chapters/" + enc(chapterId),
         "PUT", payload, 40000,
       );
+      if (!isCurrent()) return;
       applySaveResponse(response, content, title, payload);
       toast("正式版本已保存");
-      refreshChapterMeta(state.currentId);
+      refreshChapterMeta(chapterId);
       if (state.rightTab === "versions") loadVersions().catch(() => {});
     } catch (error) {
+      if (!isCurrent()) return;
       if (error instanceof ApiError && error.code === "concurrent_modification") {
         showVersionConflict(error.payload || {}, els.editor.value, els.title.value);
       } else if (error instanceof ApiError && error.code === "draft_conflict") {
@@ -2171,10 +2209,12 @@
         toast(describeError(error), true);
       }
     } finally {
-      state.savingVersion = false;
-      state.versionSavePending = false;
-      updateEditorMeta();
-      if (state.dirty && !state.draftBlocked) scheduleDraftSave(600);
+      if (isCurrent()) {
+        state.savingVersion = false;
+        state.versionSavePending = false;
+        updateEditorMeta();
+        if (state.dirty && !state.draftBlocked) scheduleDraftSave(600);
+      }
     }
   }
 
@@ -3306,38 +3346,39 @@
       toast("输入法仍在组合文字，请完成后再保存大纲", true);
       return;
     }
+    const outline = state.outline;
+    const name = outline.name;
+    const endpoint = "/api/projects/" + enc(state.projectId) + "/outline/files/" + enc(name);
+    const isCurrent = () => state.outline === outline && outline.name === name;
     const content = els.outlineText.value;
     const payload = {
       content: content,
       revision: state.outline.revision || undefined,
       op_id: newOpId("outline"),
     };
+    const accept = async (result, message) => {
+      if (!isCurrent()) return;
+      outline.revision = String(result.revision || "");
+      outline.content[name] = content;
+      outline.dirty = els.outlineText.value !== content;
+      setText(els.outlineRevision, "revision " + shortId(outline.revision));
+      setText(els.outlineState, outline.dirty ? "有未保存修改" : "已保存");
+      toast(message);
+      if (!outline.dirty) await loadOutlineIndex(true);
+    };
     try {
-      const result = await api(
-        "/api/projects/" + enc(state.projectId) + "/outline/files/" + enc(state.outline.name),
-        "PUT", payload, 25000,
-      );
-      state.outline.revision = String(result.revision || "");
-      state.outline.content[state.outline.name] = content;
-      state.outline.dirty = false;
-      setText(els.outlineRevision, "revision " + shortId(state.outline.revision));
-      setText(els.outlineState, "已保存");
-      toast("大纲已保存");
-      await loadOutlineIndex(true);
+      const result = await api(endpoint, "PUT", payload, 25000);
+      await accept(result, "大纲已保存");
     } catch (error) {
+      if (!isCurrent()) return;
       if (error instanceof ApiError && error.code === "missing_chapter_headings") {
         const missing = error.payload && Array.isArray(error.payload.missing_chapters) ? error.payload.missing_chapters : [];
         if (missing.length && window.confirm("这份大纲删除了第 " + missing.join("、") + " 章标题。确认删除这些章节的细纲？")) {
           try {
-            const result = await api(
-              "/api/projects/" + enc(state.projectId) + "/outline/files/" + enc(state.outline.name),
-              "PUT", { ...payload, confirm_removed_chapters: missing }, 25000,
-            );
-            state.outline.revision = String(result.revision || "");
-            state.outline.dirty = false;
-            setText(els.outlineRevision, "revision " + shortId(state.outline.revision));
-            toast("大纲已保存（已确认删除章节标题）");
-            await loadOutlineIndex(true);
+            const result = await api(endpoint, "PUT", {
+              ...payload, op_id: newOpId("outline-confirm"), confirm_removed_chapters: missing,
+            }, 25000);
+            await accept(result, "大纲已保存（已确认删除章节标题）");
             return;
           } catch (inner) {
             toast(describeError(inner), true);
@@ -3366,6 +3407,9 @@
 
   async function saveOutlineMeta() {
     if (!state.projectId) return;
+    const projectId = state.projectId;
+    const projectToken = state.projectToken;
+    const isCurrent = () => state.projectId === projectId && state.projectToken === projectToken;
     const payload = {
       master_outline: els.metaMaster.value,
       volumes: els.metaVolumes.value,
@@ -3374,11 +3418,17 @@
       expected_meta_revision: Number(state.outline.meta.meta_revision || 0),
     };
     try {
-      const result = await api("/api/projects/" + enc(state.projectId) + "/outline/meta", "PUT", payload, 25000);
+      const result = await api("/api/projects/" + enc(projectId) + "/outline/meta", "PUT", payload, 25000);
+      if (!isCurrent()) return;
       state.outline.meta = result.meta && typeof result.meta === "object" ? result.meta : state.outline.meta;
-      renderOutlineMeta(true);
-      toast("全书规划字段已保存");
+      state.metaDirty = [els.metaMaster.value, els.metaVolumes.value,
+        els.metaArcs.value, els.metaForeshadow.value].some((value, index) => value !== [
+        payload.master_outline, payload.volumes, payload.character_arcs, payload.foreshadowing,
+      ][index]);
+      renderOutlineMeta(false);
+      toast(state.metaDirty ? "已保存提交的规划，之后输入的修改仍待保存" : "全书规划字段已保存");
     } catch (error) {
+      if (!isCurrent()) return;
       if (error instanceof ApiError && error.code === "meta_conflict") {
         const current = error.payload && error.payload.current_meta_revision;
         toast("规划字段已被其他窗口更新" + (current === undefined ? "" : "（当前 revision " + current + "）") + "，请刷新后重试", true);
@@ -3681,6 +3731,10 @@
     }
     const warning = mergeTailDraftMessage(details);
     if (warning && !window.confirm(warning)) return;
+    state.mergeTarget = { projectId, projectToken, expected: {
+      previous: pair.previous, last: pair.last,
+      previous_sha256: details[0].sha256, last_sha256: details[1].sha256,
+    }, op_id: newOpId("merge") };
     setText(els.mergeLabel, "把第 " + pair.last + " 章并入第 " + pair.previous + " 章；两章都必须未发布。");
     openDialog("合并最后两章", "toolMerge");
   }
@@ -3773,11 +3827,14 @@
   }
 
   async function submitMergeTail() {
-    const projectId = state.projectId;
-    const projectToken = state.projectToken;
+    const target = state.mergeTarget;
+    if (!target || state.projectId !== target.projectId || state.projectToken !== target.projectToken) {
+      throw new Error("作品已切换，请重新确认合并目标");
+    }
+    const { projectId, projectToken, expected, op_id } = target;
     const result = await api(
       "/api/projects/" + enc(projectId) + "/chapters/merge-tail",
-      "POST", { op_id: newOpId("merge") }, 40000,
+      "POST", { op_id, expected }, 40000,
     );
     if (state.projectId !== projectId || state.projectToken !== projectToken) {
       toast("作品已切换，合并已完成但未打开结果章节");
@@ -3978,7 +4035,13 @@
     insightLine(els.insightQuality, "六维均分",
       Object.keys(averages).map((key) => key + " " + averages[key]).join(" · ") || "暂无");
     const currentQuality = (quality && quality.chapters || []).find((row) => Number(row.chapter_id) === Number(chapter));
-    if (currentQuality) insightLine(els.insightQuality, "本章", currentQuality.verdict + " · " + currentQuality.total);
+    if (currentQuality) {
+      const effective = currentQuality.effective_verdict;
+      const verdict = effective === "block" ? "质量拦截生效"
+        : effective === "veto_cleared" ? "作者已解除质量拦截"
+          : effective || (currentQuality.total == null ? currentQuality.verdict : "最近一次评分");
+      insightLine(els.insightQuality, "本章", verdict + (currentQuality.total == null ? "" : " · " + currentQuality.total));
+    }
     insightLine(els.insightDiagnostics, "诊断", diagnostics.status || "未知");
     (diagnostics.issues || []).slice(0, 6).forEach((issue) => {
       els.insightDiagnostics.append(node("p", "wb-hint",

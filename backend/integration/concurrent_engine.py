@@ -19,6 +19,7 @@ import urllib.error
 import urllib.request
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
@@ -34,6 +35,29 @@ MAX_ATTEMPTS = 3
 # 兼容旧调用方/测试直接读写该模块变量；新代码优先使用按应用分组的注册表。
 _GLOBAL_PAUSE_PATH: Optional[Path] = None
 _GLOBAL_PAUSE_PATHS: Dict[str, Path] = {}
+_COMMIT_CALLBACKS = ContextVar("task_commit_callbacks", default=None)
+
+
+@contextmanager
+def commit_scope(checkpoint, completed):
+    token = _COMMIT_CALLBACKS.set((checkpoint, completed))
+    try:
+        yield
+    finally:
+        _COMMIT_CALLBACKS.reset(token)
+
+
+def commit_checkpoint(*, prepare_only: bool = False) -> None:
+    callbacks = _COMMIT_CALLBACKS.get()
+    if callbacks is not None:
+        callbacks[0](prepare_only=prepare_only)
+
+
+def commit_completed() -> None:
+    """Resume the ordinary lease after a durable, replayable sub-operation."""
+    callbacks = _COMMIT_CALLBACKS.get()
+    if callbacks is not None:
+        callbacks[1]()
 
 
 class SchedulerError(RuntimeError):
@@ -59,6 +83,7 @@ def _row(row) -> Dict[str, Any]:
     except ValueError:
         item["payload"] = {}
     item["committing"] = bool(item.get("committing"))
+    item["commit_completed"] = bool(item.get("commit_completed"))
     item["hold_requested"] = bool(item.get("hold_requested"))
     return item
 
@@ -433,9 +458,10 @@ def resume(project, scope: str) -> Dict[str, Any]:
     with wb.write_tx(project) as db:
         db.execute("DELETE FROM task_pauses WHERE scope=?", (scope,))
         if scope.startswith("task:"):
-            # 仅清掉「任务暂停」标志；改令 hold 仍由 hold_amendment_id 管理。
+            # A continue amendment does not hold the task. In that case this
+            # flag belongs to the pause being resumed.
             db.execute("UPDATE task_queue SET hold_requested=0, updated_at=? "
-                       "WHERE task_id=? AND hold_amendment_id IS NULL",
+                       "WHERE task_id=? AND (hold_amendment_id IS NULL OR amendment_fallback='continue')",
                        (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         scope.split(":", 1)[1]))
     _event(project, None, "resumed", {"scope": scope})
@@ -525,7 +551,7 @@ def claim(project, owner: str, *, max_slots: int = 4, lease_seconds: float = LEA
         if chosen is None:
             return None
         db.execute("UPDATE task_queue SET state='running', lease_owner=?, lease_expires=?, "
-                   "attempts=attempts+1, updated_at=? WHERE task_id=? AND state='pending'",
+                   "commit_completed=0, attempts=attempts+1, updated_at=? WHERE task_id=? AND state='pending'",
                    (owner, _now() + float(lease_seconds),
                     time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), chosen["task_id"]))
     _event(project, chosen["task_id"], "claimed", {"owner": owner})
@@ -534,15 +560,28 @@ def claim(project, owner: str, *, max_slots: int = 4, lease_seconds: float = LEA
     return item
 
 
+def pin_generation_chapter(project, task_id: str, owner: str, chapter: int) -> int:
+    """Resolve an implicit chapter once while the writer holds its project lock."""
+    with wb.write_tx(project) as db:
+        changed = db.execute(
+            "UPDATE task_queue SET resolved_chapter_id=COALESCE(resolved_chapter_id, ?) "
+            "WHERE task_id=? AND state='running' AND lease_owner=? AND lease_expires>=?",
+            (chapter, task_id, owner, _now()))
+        if not changed.rowcount:
+            raise SchedulerError("task_not_running")
+        return int(db.execute("SELECT resolved_chapter_id FROM task_queue WHERE task_id=?",
+                              (task_id,)).fetchone()[0])
+
+
 def renew(project, task_id: str, owner: str, *, lease_seconds: float = LEASE_SECONDS,
           commit_grace: float = COMMIT_GRACE_SECONDS) -> Dict[str, Any]:
     # Atomic read-modify-write: the old read decided the grace from a stale
     # ``committing`` flag and could shorten a 300s commit lease back to 30s
     # (C-R2-02).  The CASE is evaluated in the same UPDATE that checks owner
     # and a still-live lease.
-    now = _now()
-    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     with wb.write_tx(project) as db:
+        now = _now()
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         cur = db.execute(
             "UPDATE task_queue SET lease_expires = ? + CASE WHEN committing=1 THEN ? ELSE ? END, "
             "updated_at=? WHERE task_id=? AND state='running' AND lease_owner=? "
@@ -563,21 +602,28 @@ def renew(project, task_id: str, owner: str, *, lease_seconds: float = LEASE_SEC
 
 
 def begin_commit(project, task_id: str, owner: str, *,
-                 commit_grace: float = COMMIT_GRACE_SECONDS) -> Dict[str, Any]:
+                 commit_grace: float = COMMIT_GRACE_SECONDS, pause_path=None,
+                 prepare_only: bool = False) -> Dict[str, Any]:
     item = get(project, task_id)
     # 审计 C-08：改令不得把 running 改成 held；提交入口只接受仍在 running 的租约。
     if item["state"] != "running":
         raise SchedulerError("task_not_running", status=409)
     if item["lease_owner"] != owner:
         raise SchedulerError("lease_owner_mismatch")
-    # 审计 C3-13：改令未释放时不得进入提交；旧实现允许 running 任务在
-    # hold_requested=1 时 begin_commit，改令评估时已提交，无法回滚。
-    if _hold_active(item):
-        raise SchedulerError("hold_pending", status=409,
-                             detail={"amendment_id": item.get("hold_amendment_id")})
-    now = _now()
-    expiry = now + float(commit_grace)
     with wb.write_tx(project) as db:
+        current = _get_with_db(project, task_id, db)
+        if _task_paused(project, current, pause_path=pause_path, db=db):
+            raise SchedulerError("task_paused")
+        if _hold_active(current):
+            raise SchedulerError("hold_pending", status=409,
+                                 detail={"amendment_id": current.get("hold_amendment_id")})
+        now = _now()
+        expiry = now + float(commit_grace)
+        if prepare_only:
+            if (current["state"] != "running" or current["lease_owner"] != owner
+                    or (current["lease_expires"] is not None and current["lease_expires"] < now)):
+                raise SchedulerError("task_not_running")
+            return current
         # 审计 C3-11：已过期的租约不得借 begin_commit 复活并续 300 秒；
         # 与 renew() 一样要求 lease_expires 仍然有效。
         cur = db.execute("UPDATE task_queue SET committing=1, lease_expires=?, updated_at=? "
@@ -603,6 +649,20 @@ def begin_commit(project, task_id: str, owner: str, *,
     return get(project, task_id)
 
 
+def end_commit(project, task_id: str, owner: str) -> None:
+    with wb.write_tx(project) as db:
+        now = _now()
+        changed = db.execute(
+            "UPDATE task_queue SET commit_completed=CASE WHEN committing=1 THEN 1 ELSE commit_completed END, "
+            "committing=0, lease_expires=?, updated_at=? "
+            "WHERE task_id=? AND state='running' AND lease_owner=? "
+            "AND (lease_expires IS NULL OR lease_expires>=?)",
+            (now + LEASE_SECONDS, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+             task_id, owner, now))
+        if not changed.rowcount:
+            raise SchedulerError("task_not_running")
+
+
 def _mark_recovery(project, task_id: str, *, owner: str = "", expired: bool = False) -> None:
     now = _now()
     # 审计 C3-13：进入 recovery_required 时保留改令标志；人工对账后由
@@ -621,26 +681,30 @@ def _mark_recovery(project, task_id: str, *, owner: str = "", expired: bool = Fa
     _event(project, task_id, "recovery_required")
 
 
-def complete(project, task_id: str, *, owner: str = "") -> Dict[str, Any]:
+def complete(project, task_id: str, *, owner: str = "", pause_path=None) -> Dict[str, Any]:
     item = get(project, task_id)
     if item.get("state") == "completed":
         return item
     if item.get("state") != "running" or not owner or item.get("lease_owner") != owner:
         raise SchedulerError("task_not_running", status=409)
-    # 审计 C3-13：改令挂起后不得直接完成；必须先 release_amendment。
-    if _hold_active(item):
+    # An author pause stops future writes. A pending amendment still requires release.
+    if item.get("hold_amendment_id") and item.get("amendment_fallback") != "continue":
         raise SchedulerError("hold_pending", status=409,
                              detail={"amendment_id": item.get("hold_amendment_id")})
     with wb.write_tx(project) as db:
+        current = _get_with_db(project, task_id, db)
+        if (not current["committing"] and not current["commit_completed"]
+                and _task_paused(project, current, pause_path=pause_path, db=db)):
+            raise SchedulerError("task_paused")
         cur = db.execute("UPDATE task_queue SET state='completed', lease_owner=NULL, lease_expires=NULL, "
                    "committing=0, hold_requested=0, hold_amendment_id=NULL, amendment_fallback='wait', "
                    "updated_at=? WHERE task_id=? AND state='running' AND lease_owner=? "
-                   "AND COALESCE(hold_requested,0)=0 "
-                   "AND (hold_amendment_id IS NULL OR amendment_fallback='continue')",
-                   (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), task_id, owner))
+                   "AND (hold_amendment_id IS NULL OR amendment_fallback='continue') "
+                   "AND (lease_expires IS NULL OR lease_expires>=?)",
+                   (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), task_id, owner, _now()))
         if not cur.rowcount:
-            current = get(project, task_id)
-            if _hold_active(current):
+            current = _get_with_db(project, task_id, db)
+            if current.get("hold_amendment_id") and current.get("amendment_fallback") != "continue":
                 raise SchedulerError("hold_pending", status=409,
                                      detail={"amendment_id": current.get("hold_amendment_id")})
             raise SchedulerError("task_not_running", status=409)
@@ -648,8 +712,22 @@ def complete(project, task_id: str, *, owner: str = "") -> Dict[str, Any]:
     return get(project, task_id)
 
 
+def defer_before_commit(project, task_id: str, owner: str, reason: str) -> bool:
+    """Return a checkpoint-interrupted task to the queue without charging an attempt."""
+    with wb.write_tx(project) as db:
+        changed = db.execute(
+            "UPDATE task_queue SET state='pending', lease_owner=NULL, lease_expires=NULL, "
+            "attempts=MAX(0, attempts-1), updated_at=? "
+            "WHERE task_id=? AND state='running' AND lease_owner=? AND committing=0 "
+            "AND (lease_expires IS NULL OR lease_expires>=?)",
+            (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), task_id, owner, _now()))
+    if changed.rowcount:
+        _event(project, task_id, "deferred", {"reason": reason})
+    return bool(changed.rowcount)
+
+
 def fail(project, task_id: str, *, owner: str = "", error: str = "",
-         max_attempts: int = MAX_ATTEMPTS) -> Dict[str, Any]:
+         max_attempts: int = MAX_ATTEMPTS, retryable: bool = True) -> Dict[str, Any]:
     item = get(project, task_id)
     if item.get("state") == "completed":
         return item
@@ -659,14 +737,15 @@ def fail(project, task_id: str, *, owner: str = "", error: str = "",
     expected_owner = str(item.get("lease_owner") or "")
     if not owner or owner != expected_owner:
         raise SchedulerError("lease_owner_mismatch")
-    state = "pending" if int(item.get("attempts") or 0) < int(max_attempts) else "failed"
+    state = "pending" if retryable and int(item.get("attempts") or 0) < int(max_attempts) else "failed"
     with wb.write_tx(project) as db:
         # 审计 C3-12：owner 条件必须和 UPDATE 同一条语句。读后到写前若租约
         # 已过期并被新 worker 领取，旧 worker 的迟到失败不得清掉新租约。
         # 审计 C3-13：失败/重试不得清除改令标志，否则 claim() 会在改令
         # 评估前把任务重新领走；离开改令只能走 release_amendment。
-        cur = db.execute("UPDATE task_queue SET state=?, lease_owner=NULL, lease_expires=NULL, "
-                         "committing=0, updated_at=? "
+        cur = db.execute("UPDATE task_queue SET "
+                         "state=CASE WHEN committing=1 THEN 'recovery_required' ELSE ? END, "
+                         "lease_owner=NULL, lease_expires=NULL, committing=0, updated_at=? "
                          "WHERE task_id=? AND state IN ('running','committing') "
                          "AND COALESCE(lease_owner,'')=?",
                          (state, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -678,8 +757,9 @@ def fail(project, task_id: str, *, owner: str = "", error: str = "",
             return current
         raise SchedulerError("task_not_running", status=409,
                              detail={"state": current.get("state")})
-    _event(project, task_id, "failed", {"error": error, "next": state})
-    return get(project, task_id)
+    current = get(project, task_id)
+    _event(project, task_id, "failed", {"error": error, "next": current["state"]})
+    return current
 
 
 def recover(project, *, max_attempts: int = MAX_ATTEMPTS) -> List[Dict[str, Any]]:
@@ -779,43 +859,37 @@ def retry(project, task_id: str, *, owner: str = "author") -> Dict[str, Any]:
     if item["state"] not in {"failed", "recovery_required", "interrupted", "cancelled"}:
         raise SchedulerError("task_not_retryable")
     with wb.write_tx(project) as db:
-        db.execute("UPDATE task_queue SET state='pending', lease_owner=NULL, lease_expires=NULL, "
-                   "committing=0, hold_requested=0, hold_amendment_id=NULL, "
-                   "amendment_fallback='wait', attempts=0, updated_at=? WHERE task_id=?",
-                   (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), task_id))
+        changed = db.execute(
+            "UPDATE task_queue SET state=CASE WHEN hold_amendment_id IS NOT NULL "
+            "AND amendment_fallback!='continue' THEN 'held' ELSE 'pending' END, "
+            "hold_requested=CASE WHEN (hold_amendment_id IS NULL OR amendment_fallback='continue') "
+            "AND NOT EXISTS (SELECT 1 FROM task_pauses WHERE scope=?) THEN 0 ELSE hold_requested END, "
+            "lease_owner=NULL, lease_expires=NULL, committing=0, attempts=0, updated_at=? "
+            "WHERE task_id=? AND state=?",
+            ("task:" + task_id, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+             task_id, item["state"]))
+    if not changed.rowcount:
+        raise SchedulerError("task_not_retryable")
     _event(project, task_id, "retried", {"owner": owner})
     return get(project, task_id)
 
 
 def release_amendment(project, amendment_id: str) -> Dict[str, Any]:
-    released = []
     if not _ensure(project, create=False):
         return {"status": "released", "amendment_id": amendment_id, "released_task_ids": []}
-    with wb.connect(project, readonly=True) as db:
-        rows = [dict(row) for row in db.execute(
-            "SELECT task_id, state FROM task_queue WHERE hold_amendment_id=? "
-            "AND (state='held' OR hold_requested=1 OR amendment_fallback='continue')",
-            (amendment_id,))]
-    for row in rows:
-        with wb.write_tx(project) as db:
-            if row["state"] == "held":
-                # 审计 C3-13：held→pending 必须同时清 committing，并只释放
-                # 仍属于本改令的任务；旧实现会把 recovery_required 洗成
-                # pending 且留下 committing=1。
-                db.execute("UPDATE task_queue SET state='pending', hold_amendment_id=NULL, "
-                           "hold_requested=0, amendment_fallback='wait', committing=0, updated_at=? "
-                           "WHERE task_id=? AND state='held' AND hold_amendment_id=?",
-                           (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                            row["task_id"], amendment_id))
-            else:
-                # 运行中的 worker 清掉协作停止标志后继续完成，不重跑；
-                # recovery_required/failed 等状态保持原样，只清改令标志。
-                db.execute("UPDATE task_queue SET hold_requested=0, hold_amendment_id=NULL, "
-                           "amendment_fallback='wait', updated_at=? "
-                           "WHERE task_id=? AND hold_amendment_id=?",
-                           (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                            row["task_id"], amendment_id))
-        released.append(row["task_id"])
+    eligible = ("hold_amendment_id=? AND "
+                "(state='held' OR hold_requested=1 OR amendment_fallback='continue')")
+    with wb.write_tx(project) as db:
+        released = [row[0] for row in db.execute(
+            "SELECT task_id FROM task_queue WHERE " + eligible, (amendment_id,))]
+        # A task may have been retried while the amendment was pending.
+        # Read and update its live state in the same write transaction.
+        db.execute("UPDATE task_queue SET "
+                   "state=CASE WHEN state='held' THEN 'pending' ELSE state END, "
+                   "committing=CASE WHEN state='held' THEN 0 ELSE committing END, "
+                   "hold_requested=0, hold_amendment_id=NULL, amendment_fallback='wait', "
+                   "updated_at=? WHERE " + eligible,
+                   (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), amendment_id))
     _event(project, None, "amendment_released", {"amendment_id": amendment_id,
                                                   "released": released})
     return {"status": "released", "amendment_id": amendment_id, "released_task_ids": released}

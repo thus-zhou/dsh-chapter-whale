@@ -678,9 +678,6 @@ def write_file(project, filename: str, *, content: str, revision: Optional[str] 
                 old_visible, old_plan = _strip_plan_comment(_decode(current_raw))
                 old_numbers = {row["id"] for row in _parse_visible(old_visible)}
                 new_rows = _parse_visible(normalized)
-                if not new_rows and old_numbers:
-                    raise OutlineError("missing_chapter_headings", status=409,
-                                       detail={"missing_chapters": sorted(old_numbers)})
                 new_numbers = {row["id"] for row in new_rows}
                 removed = sorted(old_numbers - new_numbers)
                 confirmed = {int(x) for x in (confirm_removed_chapters or [])}
@@ -766,7 +763,7 @@ def write_file(project, filename: str, *, content: str, revision: Optional[str] 
             try:
                 from . import workbench_db as wb
                 wb.idempotency_fail(project, actor="author", project_id=project_key,
-                                    action="outline_write", op_id=op)
+                                    action="outline_write", op_id=op, attempt_id=cached["attempt_id"])
             except Exception:
                 pass
         raise
@@ -774,7 +771,8 @@ def write_file(project, filename: str, *, content: str, revision: Optional[str] 
         try:
             from . import workbench_db as wb
             wb.idempotency_complete(project, actor="author", project_id=project_key,
-                                    action="outline_write", op_id=op, response=response)
+                                    action="outline_write", op_id=op, response=response,
+                                    attempt_id=cached["attempt_id"])
         except Exception:
             pass
     return response

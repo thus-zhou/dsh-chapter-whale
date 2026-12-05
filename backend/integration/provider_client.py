@@ -1,6 +1,5 @@
 """Immutable role routing with explicit, budgeted fallback connections."""
 import json
-import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from . import costs
@@ -55,7 +54,7 @@ class ProviderClient:
     def _project(self):
         from pathlib import Path
         value=costs.META.get().get('project')
-        return str(Path(value).resolve()).casefold() if value else None
+        return str(Path(value).resolve()) if value else None
     PROBE_MAX_PAYLOAD_CHARS = 1024
     def _probe_payload_bounded(self, messages):
         try:
@@ -68,12 +67,11 @@ class ProviderClient:
         ``stage='probe'`` only permits a project-less, small connection probe;
         it is never an authorization bypass for a book's prose (B3-03).
         """
-        from pathlib import Path
+        from .providers import permits_project
         meta=costs.META.get()
         project=meta.get('project')
         if project:
-            permitted={str(Path(x).resolve()).casefold() for x in item.get('allowed_projects',[])}
-            if str(Path(project).resolve()).casefold() not in permitted:
+            if not permits_project(item, project):
                 raise ValueError(message)
             return
         if str(meta.get('stage') or '')!='probe':
@@ -147,7 +145,10 @@ class ProviderClient:
                 verify_endpoint(item['base_url'])
             else:
                 from .providers import verify_dsh_gateway
-                verify_dsh_gateway(item['base_url'])
+                verified_base = verify_dsh_gateway(item['base_url'])
+                live = client if client is not None else self._client
+                if isinstance(verified_base, str) and live is not None and getattr(live, "base_url", None) != verified_base:
+                    live.base_url = verified_base
             from pathlib import Path
             from .free_channels import home as dsh_home, token_saver_enabled
             self._authorize_project(item,messages,'此作品尚未授权免费渠道处理正文与记忆')
@@ -155,13 +156,8 @@ class ProviderClient:
             settings=strict_json(dsh_home()/'our-free-model/settings.json',{})
             if token_saver_enabled(settings):
                 raise ValueError('dsh 提示词压缩已开启或状态未知，已停止发送原始创作材料')
-        price=item.get('pricing',{}).get(binding['model_id'])
-        if item.get('protocol')=='free_pool':price={'input':'0','output':'0','cached':'0','currency':'CNY'}
-        if binding['model_id'] in item.get('free_models',[]):
-            price={'input':'0','output':'0','cached':'0','currency':'CNY','revision':item.get('revision',0)}
-        reservation=None;db=costs.META.get().get('db') or os.getenv('NOVEL_HELPER_COST_DB')
-        if price is None and item.get('legacy_pricing') and db:
-            price=costs.price_for(costs.pricing(db),costs.provider(item['base_url']),binding['model_id'],item['id'])
+        reservation=None;db=costs.ledger_path()
+        price=costs.provider_price(item,binding['model_id'],db,provider_id=binding['provider_id'])
         if fallback:
             # Explicit chains only; neither model names nor a missing quote imply free.
             from .retry_budget import extension

@@ -2,12 +2,13 @@
 import json
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from manager import app as module
-from integration import concurrent_engine
+from integration import concurrent_engine, notification_hooks
 
 
 class V09ApiTests(unittest.TestCase):
@@ -102,10 +103,14 @@ class V09ApiTests(unittest.TestCase):
         base = f"/api/projects/{self.identity}/quality"
         judgments = [{"scores": {"plot": 80, "character": 80, "prose": 80,
                                   "continuity": 80, "pacing": 80, "commercial": 80}}]
-        first = self.client.post(base + "/1/review", json={"judgments": judgments}, headers=self.headers)
+        missing = self.client.post(base + "/1/review", json={"judgments": judgments}, headers=self.headers)
+        self.assertEqual(missing.json()["code"], "review_binding_required")
+        chapter = self.client.get(f"/api/projects/{self.identity}/chapters/1").json()
+        payload = {"judgments": judgments, "expected_content_sha256": chapter["sha256"]}
+        first = self.client.post(base + "/1/review", json=payload, headers=self.headers)
         self.assertEqual(first.status_code, 200, first.text)
-        self.client.post(base + "/1/review", json={"judgments": judgments}, headers=self.headers)
-        third = self.client.post(base + "/1/review", json={"judgments": judgments}, headers=self.headers)
+        self.client.post(base + "/1/review", json=payload, headers=self.headers)
+        third = self.client.post(base + "/1/review", json=payload, headers=self.headers)
         self.assertEqual(third.status_code, 409, third.text)
         self.assertEqual(third.json()["code"], "auto_review_limit")
         board = self.client.get(base)
@@ -181,6 +186,21 @@ class V09ApiTests(unittest.TestCase):
             self.client.app.state.operations.start(
                 "generate", ["run", "--project", str(self.project)], "op:pause")
         self.assertEqual(caught.exception.status_code, 503)
+
+    def test_notifications_overview_counts_the_entire_backlog(self):
+        stamp = "2026-03-08T07:30:00+00:00"
+        states = ["pending"] * 201 + ["leased"] * 4 + ["sent", "unknown", "failed", "dead"]
+        with patch.object(notification_hooks, "db_path", return_value=self.root / "notifications.db"):
+            with closing(notification_hooks.connection()) as db:
+                db.executemany(
+                    "INSERT INTO outbox (event_id, recipient_id, state, next_attempt_at, updated_at, created_at)"
+                    " VALUES (?, 'fixture', ?, ?, ?, ?)",
+                    ((f"event-{index}", state, stamp, stamp, stamp) for index, state in enumerate(states)),
+                )
+            response = self.client.get("/api/notifications")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["pending"], 205)
 
     def test_internal_events_notify_route(self):
         # 审计 C-47：LoopbackNotifier 的 /internal/events/notify 曾不存在。

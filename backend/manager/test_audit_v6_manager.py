@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -84,6 +85,22 @@ class Partition3SyntaxAndHygieneTests(unittest.TestCase):
 
 
 class P1SecurityAndEngineTests(unittest.TestCase):
+    def test_health_proves_configured_author_channel_only_for_valid_local_challenge(self):
+        from fastapi.testclient import TestClient
+        from manager.app import create_app
+
+        token = "isolated-credential"
+        nonce = "7d" * 16
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"CHAPTER_WHALE_AUTHOR_TOKEN": token}):
+            app = create_app(db_path=Path(temp) / "manager.sqlite3", start_dispatcher=False)
+            with TestClient(app) as client:
+                self.assertNotIn("author_proof", client.get("/api/health").json())
+                self.assertNotIn("author_proof", client.get("/api/health", params={"author_probe": "bad"}).json())
+                declared = client.get("/api/health", params={"author_probe": nonce}).json()
+                message = f"chapter-whale-author-probe-v1\n{declared['startup_id']}\n{nonce}".encode("utf-8")
+                self.assertEqual(declared["author_proof"], hmac.new(token.encode("utf-8"), message, hashlib.sha256).hexdigest())
+                self.assertNotIn(token, json.dumps(declared))
+
     def test_p3_c01_author_channel_loopback_and_token(self):
         from manager import api_v085
 
@@ -197,7 +214,12 @@ class P1SecurityAndEngineTests(unittest.TestCase):
             self.assertFalse(api_v085.validate_artifact_file(root, {"artifact_path": "chapter.txt"}, max_bytes=4))
             # Symlink rejected
             link = root / "link.txt"
-            link.symlink_to(inside)
+            try:
+                link.symlink_to(inside)
+            except (OSError, NotImplementedError) as error:
+                if isinstance(error, OSError) and getattr(error, 'winerror', None) != 1314:
+                    raise
+                self.skipTest("当前环境不能创建符号链接")
             self.assertFalse(api_v085.validate_artifact_file(root, {"artifact_path": "link.txt"}))
 
     def test_p3_c05_cgnat_excluded_in_no_pairing_and_internal_notify_local(self):

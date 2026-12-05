@@ -1042,12 +1042,12 @@ class MultiProcessTest(_WorkbenchBase):
         results = []
         for _ in processes:
             try:
-                results.append(queue.get(timeout=30))
+                results.append(queue.get(timeout=60))
             except Empty:
                 for process in processes:
                     if process.is_alive():
                         process.terminate()
-                self.fail("multiprocess worker did not report within 30 s")
+                self.fail("multiprocess worker did not report within 60 s")
         for process in processes:
             process.join(timeout=60)
         self.assertFalse(any(process.is_alive() for process in processes))

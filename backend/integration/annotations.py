@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 from integration import chapter_editor
 from integration import chapter_versions as versions
+from integration import lock_manager
 from integration import revision_plan
 from integration import text_merge
 from integration import workbench_db as wb
@@ -57,29 +58,51 @@ def _as_list(value: Any, field: str) -> List[str]:
                                                      "message": f"{field} 必须是数组"})
 
 
-def _idempotency_begin(project, action: str, op_id: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _idempotency_begin(project, chapter: int, action: str, op_id: str,
+                       params: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     result = wb.idempotency_begin(project, actor="author",
                                   project_id=str(Path(project).resolve()),
-                                  action=action, op_id=op_id, params=params)
+                                  action=action, op_id=op_id, params={**params, "chapter": chapter})
     if result["status"] == "mismatch":
+        previous = result["record"]
+        if previous["params_hash"] != wb.params_hash(params):
+            raise AnnotationError("op_id_params_mismatch", status=409)
+        # Older records did not hash the chapter. Require evidence that their
+        # response or already-committed hunks belong to this chapter.
+        if previous["state"] == "completed":
+            try:
+                response = json.loads(previous["response_json"] or "null")
+            except (TypeError, ValueError):
+                response = None
+            if (isinstance(response, dict) and type(response.get("chapter_id")) is int
+                    and response["chapter_id"] == chapter):
+                return response, None
+        if previous["state"] == "in_progress":
+            committed_state = {"annotations.apply_hunks": "applied_to_draft",
+                               "annotations.reject_hunks": "rejected"}.get(action)
+            if committed_state and _selected_states(project, chapter, params["hunk_ids"]) == {committed_state}:
+                raise AnnotationError("op_in_progress", status=409)
         raise AnnotationError("op_id_params_mismatch", status=409)
     if result["status"] == "completed":
-        return result.get("response")
+        return result.get("response"), None
     if result["status"] == "in_progress":
         raise AnnotationError("op_in_progress", status=409,
                               detail={"message": "同一操作正在执行，请稍候"})
-    return None
+    return None, result["attempt_id"]
 
 
-def _idempotency_complete(project, action: str, op_id: str, response: Dict[str, Any]) -> None:
-    wb.idempotency_complete(project, actor="author", project_id=str(Path(project).resolve()),
-                            action=action, op_id=op_id, response=response)
+def _idempotency_complete(project, action: str, op_id: str, response: Dict[str, Any],
+                          attempt_id: Optional[str]) -> None:
+    recorded = wb.idempotency_complete(project, actor="author", project_id=str(Path(project).resolve()),
+                                       action=action, op_id=op_id, response=response, attempt_id=attempt_id)
+    if not recorded:
+        raise AnnotationError("op_superseded", status=409)
 
 
-def _idempotency_fail(project, action: str, op_id: str) -> None:
+def _idempotency_fail(project, action: str, op_id: str, attempt_id: Optional[str]) -> None:
     try:
         wb.idempotency_fail(project, actor="author", project_id=str(Path(project).resolve()),
-                            action=action, op_id=op_id)
+                            action=action, op_id=op_id, attempt_id=attempt_id)
     except Exception:
         pass
 
@@ -131,21 +154,23 @@ def save_snapshot(project, text: str) -> str:
     text = text_merge.normalize_lf(text)
     digest = _sha(text)
     path = _snapshot_path(project, digest)
-    if not path.is_file():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    if path.is_file():
+        read_snapshot(project, digest)
+        return digest
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        from fanqie_auto_publish.publication_safety import replace_with_retry
+        replace_with_retry(Path(temporary), path)
+    finally:
         try:
-            with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
-                stream.write(text)
-                stream.flush()
-                os.fsync(stream.fileno())
-            from fanqie_auto_publish.publication_safety import replace_with_retry
-            replace_with_retry(Path(temporary), path)
-        finally:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
     return digest
 
 
@@ -153,7 +178,13 @@ def read_snapshot(project, digest: str) -> str:
     path = _snapshot_path(project, digest)
     if not path.is_file():
         raise AnnotationError("snapshot_missing", status=404)
-    return path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeError as exc:
+        raise AnnotationError("snapshot_corrupt", status=409) from exc
+    if _sha(text_merge.normalize_lf(text)) != digest:
+        raise AnnotationError("snapshot_corrupt", status=409)
+    return text
 
 
 def _current_text(project, chapter: int, *, against: str = "version") -> Tuple[str, Dict[str, Any]]:
@@ -177,6 +208,7 @@ def _current_text(project, chapter: int, *, against: str = "version") -> Tuple[s
 
 def _row_annotation(row) -> Dict[str, Any]:
     item = dict(row)
+    item.pop("run_owner", None)
     for key in ("anchor_json", "conflict_with_json", "candidate_ids_json", "thread_json"):
         try:
             item[key[:-5]] = json.loads(item.pop(key) or "null")
@@ -269,27 +301,34 @@ def create_annotation(project, chapter: int, data: Dict[str, Any]) -> Dict[str, 
 
 
 def update_annotation(project, chapter: int, annotation_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
-    item = get_annotation(project, chapter, annotation_id)
-    updates = {}
-    if "instruction" in data:
-        value = str(data.get("instruction") or "").strip()
-        if not value or len(value) > 4000:
-            raise AnnotationError("instruction_required")
-        updates["instruction"] = value
-        updates["annotation_revision"] = int(item.get("annotation_revision") or 1) + 1
-        thread = list(item.get("thread") or [])
-        thread.append({"role": "author", "text": value, "at": _now()})
-        updates["thread_json"] = json.dumps(thread, ensure_ascii=False)
-    if "status" in data:
-        status = str(data.get("status") or "")
-        if status not in ANNOTATION_STATES:
-            raise AnnotationError("invalid_annotation_status")
-        updates["status"] = status
-    if not updates:
-        return {"status": "unchanged", **item}
-    updates["updated_at"] = _now()
-    assignments = ", ".join(f"{key}=?" for key in updates)
     with wb.write_tx(project) as db:
+        row = db.execute("SELECT * FROM annotations WHERE id=? AND chapter_id=?",
+                         (annotation_id, int(chapter))).fetchone()
+        if row is None:
+            raise AnnotationError("annotation_missing", status=404)
+        item = _row_annotation(row)
+        updates = {}
+        if "instruction" in data:
+            value = str(data.get("instruction") or "").strip()
+            if not value or len(value) > 4000:
+                raise AnnotationError("instruction_required")
+            updates["instruction"] = value
+            updates["annotation_revision"] = int(item.get("annotation_revision") or 1) + 1
+            thread = list(item.get("thread") or [])
+            thread.append({"role": "author", "text": value, "at": _now()})
+            updates["thread_json"] = json.dumps(thread, ensure_ascii=False)
+        if "status" in data:
+            status = str(data.get("status") or "")
+            if status not in ANNOTATION_STATES:
+                raise AnnotationError("invalid_annotation_status")
+            updates["status"] = status
+        if not updates:
+            return {"status": "unchanged", **item}
+        if item["status"] == "running":
+            updates.setdefault("status", "open")
+        updates["run_owner"] = None
+        updates["updated_at"] = _now()
+        assignments = ", ".join(f"{key}=?" for key in updates)
         db.execute(f"UPDATE annotations SET {assignments} WHERE id=? AND chapter_id=?",
                    (*updates.values(), annotation_id, int(chapter)))
         if updates.get("status") == "rejected":
@@ -533,16 +572,21 @@ def run_annotations(project, chapter: int, data: Dict[str, Any], *,
               "variants": int(data.get("variants") or 0),
               "against": str(data.get("against") or "draft"),
               "triage": bool(data.get("triage", True))}
-    cached = _idempotency_begin(project, "annotations.run", op_id, params)
-    if cached is not None:
-        return cached
     try:
-        result = _run_annotations_impl(project, chapter, data, generate=generate, op_id=op_id)
-    except BaseException:
-        _idempotency_fail(project, "annotations.run", op_id)
-        raise
-    _idempotency_complete(project, "annotations.run", op_id, result)
-    return result
+        with lock_manager.hold(project, "book_meta", f"annotation-run:{op_id}", timeout=0):
+            cached, attempt_id = _idempotency_begin(project, chapter, "annotations.run", op_id, params)
+            if cached is not None:
+                return cached
+            try:
+                result = _run_annotations_impl(project, chapter, data, generate=generate, op_id=op_id)
+            except BaseException:
+                _idempotency_fail(project, "annotations.run", op_id, attempt_id)
+                raise
+            _idempotency_complete(project, "annotations.run", op_id, result, attempt_id)
+            return result
+    except lock_manager.LockError as exc:
+        code = "op_in_progress" if exc.code == "lock_busy" else exc.code
+        raise AnnotationError(code, status=exc.status) from exc
 
 
 def _run_annotations_impl(project, chapter: int, data: Dict[str, Any], *,
@@ -574,8 +618,9 @@ def _run_annotations_impl(project, chapter: int, data: Dict[str, Any], *,
                 (chapter,))]
     if not rows:
         raise AnnotationError("no_open_annotations")
-    triage_result = triage(project, chapter, rows) if data.get("triage", True) else {
-        "conflicts": [], "coupled_batch": [], "independent": [row["id"] for row in rows]}
+    eligible = [row for row in rows if row["status"] != "rejected"]
+    triage_result = triage(project, chapter, eligible) if data.get("triage", True) else {
+        "conflicts": [], "coupled_batch": [], "independent": [row["id"] for row in eligible]}
     if generate is None:
         try:
             from integration import model_gateway
@@ -592,11 +637,14 @@ def _run_annotations_impl(project, chapter: int, data: Dict[str, Any], *,
         not (item.get("anchor") or {}) for item in rows) else None
     previews = []
     errors = []
+    conflicted = {aid for group in triage_result["conflicts"] for aid in group}
     for item in rows:
-        if item["id"] in {aid for group in triage_result["conflicts"] for aid in group}:
-            with wb.write_tx(project) as db:
-                db.execute("UPDATE annotations SET status='conflicted', updated_at=? WHERE id=?",
-                           (_now(), item["id"]))
+        aid = item["id"]
+        if item["status"] == "rejected":
+            errors.append({"annotation_id": aid, "error": "annotation_rejected"})
+            continue
+        if aid in conflicted:
+            _change_run_status(project, chapter, item, "conflicted")
             continue
         anchor = item.get("anchor") or {}
         base_text = read_snapshot(project, anchor.get("base_snapshot_id")) if anchor else current_text
@@ -604,56 +652,68 @@ def _run_annotations_impl(project, chapter: int, data: Dict[str, Any], *,
             "status": "chapter_scope", "start": 0,
             "end": text_merge.codepoint_length(current_text)}
         if located["status"] in {"relocated_needed", "overlap_conflict"}:
-            status = "author_rewrote_selection" if located["status"] == "overlap_conflict" \
-                else "relocated_needed"
-            # The model must not be billed to rewrite text the author already
-            # changed; the stored range would point at unrelated prose (B-08).
-            with wb.write_tx(project) as db:
-                db.execute("UPDATE annotations SET status=?, updated_at=? WHERE id=?",
-                           (status, _now(), item["id"]))
+            status = "author_rewrote_selection" if located["status"] == "overlap_conflict" else "relocated_needed"
+            _change_run_status(project, chapter, item, status)
             continue
-        with wb.write_tx(project) as db:
-            db.execute("UPDATE annotations SET status='running', updated_at=? WHERE id=?",
-                       (_now(), item["id"]))
+        owner = uuid.uuid4().hex
+        if not _change_run_status(project, chapter, item, "running", owner):
+            errors.append({"annotation_id": aid, "error": "annotation_changed"})
+            continue
         context = {
             "base_text": base_text, "current_text": current_text,
             "range": [located.get("start"), located.get("end")],
             "scope": item.get("scope"), "instruction": item.get("instruction"),
             "edit_policy": item.get("edit_policy"), "op_id": op_id,
         }
-        for variant in range(variants):
-            try:
-                output = generate({**item, "variant": variant, "op_id": op_id}, context)
-                parsed = output if isinstance(output, dict) and "format" in output else parse_edit_output(
-                    str(output or ""), expected_ids=[item["id"]])
-            except Exception as exc:
-                errors.append({"annotation_id": item["id"], "variant": variant,
-                               "error": getattr(exc, "code", None) or str(exc)[:200]})
-                continue
-            built = _build_candidate(project, chapter, {**item, "variant": variant}, base_text, current_text,
-                                     located, parsed, group_id=group_id,
-                                     base_snapshot_id=chapter_base_snapshot)
-            previews.append(built)
-    for item in rows:
-        remaining = _pending_count(project, item["id"])
-        if remaining:
+        candidates = []
+        try:
+            for variant in range(variants):
+                if not _owns_run(project, chapter, aid, owner):
+                    break
+                try:
+                    output = generate({**item, "variant": variant, "op_id": op_id}, context)
+                    parsed = output if isinstance(output, dict) and "format" in output else parse_edit_output(
+                        str(output or ""), expected_ids=[aid])
+                except Exception as exc:
+                    errors.append({"annotation_id": aid, "variant": variant,
+                                   "error": getattr(exc, "code", None) or str(exc)[:200]})
+                    continue
+                candidates.append((variant, parsed))
+            if _owns_run(project, chapter, aid, owner):
+                previews.extend(_publish_candidates(project, chapter, item, base_text, located, candidates,
+                                                     group_id=group_id, owner=owner,
+                                                     base_snapshot_id=chapter_base_snapshot))
+            else:
+                errors.append({"annotation_id": aid, "error": "annotation_changed"})
+        finally:
             with wb.write_tx(project) as db:
-                db.execute("UPDATE annotations SET status='proposed', updated_at=? WHERE id=?",
-                           (_now(), item["id"]))
-        else:
-            # 全部 variant 失败时不能把批注永久留在 running；恢复为 open 让默认重跑能选中。
-            with wb.write_tx(project) as db:
-                db.execute("UPDATE annotations SET status='open', updated_at=? "
-                           "WHERE id=? AND status='running'", (_now(), item["id"]))
+                db.execute("UPDATE annotations SET status='open', run_owner=NULL, updated_at=? "
+                           "WHERE id=? AND chapter_id=? AND status='running' AND run_owner=?",
+                           (_now(), aid, chapter, owner))
     return {"status": "proposed" if previews else "failed", "chapter_id": chapter,
             "group_id": group_id, "previews": previews, "triage": triage_result,
             "errors": errors, "op_id": op_id}
 
 
+def _change_run_status(project, chapter: int, item: Dict[str, Any], status: str,
+                       owner: Optional[str] = None) -> bool:
+    with wb.write_tx(project) as db:
+        return db.execute(
+            "UPDATE annotations SET status=?, run_owner=?, updated_at=? "
+            "WHERE id=? AND chapter_id=? AND annotation_revision=? AND status=? AND updated_at=?",
+            (status, owner, _now(), item["id"], chapter, item["annotation_revision"],
+             item["status"], item["updated_at"]),
+        ).rowcount == 1
+
+
+def _owns_run(project, chapter: int, aid: str, owner: str) -> bool:
+    with wb.connect(project) as db:
+        return db.execute("SELECT 1 FROM annotations WHERE id=? AND chapter_id=? "
+                          "AND status='running' AND run_owner=?", (aid, chapter, owner)).fetchone() is not None
+
+
 def _build_candidate(project, chapter: int, annotation: Dict[str, Any], base_text: str,
-                     current_text: str, located: Dict[str, Any], parsed: Dict[str, Any],
-                     *, group_id: str, base_snapshot_id: Optional[str] = None) -> Dict[str, Any]:
-    variant = int(annotation.get("variant") or 0)
+                     located: Dict[str, Any], parsed: Dict[str, Any], variant: int) -> Dict[str, Any]:
     variant_name = "AB"[variant] if variant < 2 else str(variant)
     preview_id = wb.new_id("prev") + "_" + variant_name.lower()
     # ``located`` is in current-draft coordinates (it was relocated against the
@@ -700,45 +760,72 @@ def _build_candidate(project, chapter: int, annotation: Dict[str, Any], base_tex
     preview = revision_plan.save_preview(project, chapter, base_text, candidate_text,
                                          base_sha256=(versions.current_version(project, chapter) or {}).get("sha256"),
                                          mode="annotation", preview_id=preview_id)
-    with wb.write_tx(project) as db:
-        db.execute(
-            "INSERT INTO preview_index(preview_id, chapter_id, chapter_uid, group_id, annotation_id, "
-            "status, base_snapshot_id, base_version_id, artifacts_json, created_at, updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (preview_id, chapter, wb.chapter_uid(project, chapter), group_id, annotation["id"],
-             "pending", (annotation.get("anchor", {}).get("base_snapshot_id")
-                            if annotation.get("anchor") else base_snapshot_id),
-             annotation.get("anchor", {}).get("base_version_id") if annotation.get("anchor") else None,
-             json.dumps({"variant": variant_name, "explanation": parsed.get("explanation", "")},
-                        ensure_ascii=False), _now(), _now()),
-        )
-        for hunk in hunks:
-            hunk_id = f"{annotation['id']}_{preview_id}_{hunk['id']}"
-            hunk["db_id"] = hunk_id
-            hunk["id"] = hunk_id
-            db.execute(
-                "INSERT INTO annotation_hunks(id, annotation_id, preview_id, candidate_id, group_id, "
-                "chapter_id, chapter_uid, status, before_text, after_text, char_start, char_end, "
-                "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (hunk_id, annotation["id"], preview_id,
-                 preview.get("preview_id"), group_id, chapter, wb.chapter_uid(project, chapter),
-                 "pending", hunk["before_text"], hunk["after_text"], hunk["char_start"],
-                 hunk["char_end"], _now(), _now()),
-            )
-        candidates = json.loads((db.execute("SELECT candidate_ids_json FROM annotations WHERE id=?",
-                                            (annotation["id"],)).fetchone() or ["[]"])[0] or "[]")
-        candidates.append(preview_id)
-        db.execute("UPDATE annotations SET candidate_ids_json=?, updated_at=? WHERE id=?",
-                   (json.dumps(candidates, ensure_ascii=False), _now(), annotation["id"]))
     return {"preview_id": preview_id, "annotation_id": annotation["id"], "variant": variant_name,
-            "hunks": hunks, "candidate_text": candidate_text,
+            "hunks": hunks, "candidate_text": candidate_text, "explanation": parsed.get("explanation", ""),
             "revision": preview.get("preview_id")}
 
 
-def _pending_count(project, annotation_id: str) -> int:
-    with wb.connect(project) as db:
-        return int(db.execute("SELECT COUNT(*) FROM annotation_hunks WHERE annotation_id=? AND status='pending'",
-                              (annotation_id,)).fetchone()[0])
+def _publish_candidates(project, chapter: int, annotation: Dict[str, Any], base_text: str,
+                        located: Dict[str, Any], candidates: List[tuple], *, group_id: str,
+                        owner: str, base_snapshot_id: Optional[str]) -> List[Dict[str, Any]]:
+    pending = []
+    published = False
+    try:
+        for variant, parsed in candidates:
+            pending.append(_build_candidate(project, chapter, annotation, base_text, located, parsed, variant))
+        with wb.write_tx(project) as db:
+            row = db.execute("SELECT candidate_ids_json FROM annotations WHERE id=? AND chapter_id=? "
+                             "AND status='running' AND run_owner=?",
+                             (annotation["id"], chapter, owner)).fetchone()
+            if row is None:
+                raise AnnotationError("annotation_changed", status=409)
+            previous = json.loads(row[0] or "[]")
+            for built in pending:
+                _index_candidate(project, chapter, annotation, built, group_id, base_snapshot_id, db)
+                previous.append(built["preview_id"])
+            remaining = db.execute("SELECT 1 FROM annotation_hunks WHERE annotation_id=? AND status='pending'",
+                                   (annotation["id"],)).fetchone()
+            db.execute("UPDATE annotations SET status=?, run_owner=NULL, candidate_ids_json=?, updated_at=? "
+                       "WHERE id=?", ("proposed" if remaining else "open", json.dumps(previous, ensure_ascii=False),
+                                      _now(), annotation["id"]))
+        published = True
+        return [{key: value for key, value in item.items() if key != "explanation"} for item in pending]
+    finally:
+        if not published:
+            for item in pending:
+                revision_plan._mark(project, chapter, item["preview_id"], "rejected",
+                                    reject_reason="annotation_changed")
+
+
+def _index_candidate(project, chapter: int, annotation: Dict[str, Any], built: Dict[str, Any],
+                     group_id: str, base_snapshot_id: Optional[str], db) -> None:
+    preview_id = built["preview_id"]
+    variant_name = built["variant"]
+    hunks = built["hunks"]
+    db.execute(
+        "INSERT INTO preview_index(preview_id, chapter_id, chapter_uid, group_id, annotation_id, "
+        "status, base_snapshot_id, base_version_id, artifacts_json, created_at, updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (preview_id, chapter, wb.chapter_uid(project, chapter), group_id, annotation["id"],
+         "pending", (annotation.get("anchor", {}).get("base_snapshot_id")
+                        if annotation.get("anchor") else base_snapshot_id),
+         annotation.get("anchor", {}).get("base_version_id") if annotation.get("anchor") else None,
+         json.dumps({"variant": variant_name, "explanation": built["explanation"]},
+                    ensure_ascii=False), _now(), _now()),
+    )
+    for hunk in hunks:
+        hunk_id = f"{annotation['id']}_{preview_id}_{hunk['id']}"
+        hunk["db_id"] = hunk_id
+        hunk["id"] = hunk_id
+        db.execute(
+            "INSERT INTO annotation_hunks(id, annotation_id, preview_id, candidate_id, group_id, "
+            "chapter_id, chapter_uid, status, before_text, after_text, char_start, char_end, "
+            "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (hunk_id, annotation["id"], preview_id,
+             built["revision"], group_id, chapter, wb.chapter_uid(project, chapter),
+             "pending", hunk["before_text"], hunk["after_text"], hunk["char_start"],
+             hunk["char_end"], _now(), _now()),
+        )
 
 
 def _selected_states(project, chapter: int, selected: List[str]) -> set:
@@ -749,7 +836,7 @@ def _selected_states(project, chapter: int, selected: List[str]) -> set:
         rows = db.execute(
             f"SELECT status FROM annotation_hunks WHERE chapter_id=? AND id IN ({placeholders})",
             (int(chapter), *selected)).fetchall()
-    return {str(row[0]) for row in rows}
+    return {str(row[0]) for row in rows} if len(rows) == len(set(selected)) else set()
 
 
 def list_previews(project, chapter: int) -> Dict[str, Any]:
@@ -808,18 +895,17 @@ def apply_hunks(project, chapter: int, data: Dict[str, Any]) -> Dict[str, Any]:
               "expected_draft_epoch": int(data.get("expected_draft_epoch") or 0),
               "expected_draft_revision": int(data.get("expected_draft_revision") or 0)}
     try:
-        cached = _idempotency_begin(project, "annotations.apply_hunks", op_id, params)
+        cached, attempt_id = _idempotency_begin(project, chapter, "annotations.apply_hunks", op_id, params)
     except AnnotationError as exc:
         # A failed completion write leaves the key in_progress even though the
         # draft/hunk commit landed.  When every selected hunk is already
         # applied, rebuild the response from that authoritative state
         # (A-P3-15); otherwise the operation may really be running.
-        if exc.code == "op_in_progress" and _selected_states(project, chapter, selected) == {"applied_to_draft"}:
-            try:
-                return _apply_hunks_impl(project, chapter, data, op_id=op_id, target=target,
-                                         selected=selected)
-            except AnnotationError:
-                pass
+        if exc.code == "op_in_progress":
+            with wb.write_tx(project):
+                if _selected_states(project, chapter, selected) == {"applied_to_draft"}:
+                    return _apply_hunks_impl(project, chapter, data, op_id=op_id, target=target,
+                                                     selected=selected)
         raise
     if cached is not None:
         return cached
@@ -827,10 +913,10 @@ def apply_hunks(project, chapter: int, data: Dict[str, Any]) -> Dict[str, Any]:
         result = _apply_hunks_impl(project, chapter, data, op_id=op_id, target=target,
                                    selected=selected)
     except BaseException:
-        _idempotency_fail(project, "annotations.apply_hunks", op_id)
+        _idempotency_fail(project, "annotations.apply_hunks", op_id, attempt_id)
         raise
     try:
-        _idempotency_complete(project, "annotations.apply_hunks", op_id, result)
+        _idempotency_complete(project, "annotations.apply_hunks", op_id, result, attempt_id)
     except Exception:
         # The draft/hunk/ledger commit already succeeded.  A completion-key
         # failure must not turn it into a 500; a retry reconstructs the result
@@ -1018,6 +1104,14 @@ def _apply_hunks_impl(project, chapter: int, data: Dict[str, Any], *,
     # never duplicate an insertion or leave a replacement permanently pending
     # (B-01R-4/B3-04).
     with wb.write_tx(project) as db:
+        states = {row["id"]: (row["status"], row["updated_at"]) for row in db.execute(
+            "SELECT h.id, h.status, h.updated_at FROM annotation_hunks h JOIN annotations a ON a.id=h.annotation_id "
+            f"WHERE h.chapter_id=? AND h.id IN ({placeholders}) AND a.status<>'rejected'",
+            (chapter, *selected))}
+        expected = {row["id"]: (row["status"], row["updated_at"]) for row in rows}
+        if states != expected:
+            raise AnnotationError("hunks_changed", status=409,
+                                  detail={"message": "所选批注状态已经变化，请刷新后再采纳"})
         if draft:
             if text_changed or not pre_applied:
                 updated = chapter_editor.save_draft(project, chapter, {
@@ -1137,18 +1231,18 @@ def undo_apply(project, chapter: int, data: Dict[str, Any]) -> Dict[str, Any]:
     op_id = str(data.get("op_id") or "")
     params = {"ledger_id": data.get("ledger_id")}
     if op_id:
-        cached = _idempotency_begin(project, "annotations.undo_apply", op_id, params)
+        cached, attempt_id = _idempotency_begin(project, chapter, "annotations.undo_apply", op_id, params)
         if cached is not None:
             return cached
     try:
         result = _undo_apply_impl(project, chapter, data)
     except BaseException:
         if op_id:
-            _idempotency_fail(project, "annotations.undo_apply", op_id)
+            _idempotency_fail(project, "annotations.undo_apply", op_id, attempt_id)
         raise
     if op_id:
         try:
-            _idempotency_complete(project, "annotations.undo_apply", op_id, result)
+            _idempotency_complete(project, "annotations.undo_apply", op_id, result, attempt_id)
         except Exception:
             pass
     return result
@@ -1257,52 +1351,49 @@ def reject_hunks(project, chapter: int, data: Dict[str, Any]) -> Dict[str, Any]:
         raise AnnotationError("hunk_ids_required")
     params = {"hunk_ids": sorted(selected)}
     try:
-        cached = _idempotency_begin(project, "annotations.reject_hunks", op_id, params)
+        cached, attempt_id = _idempotency_begin(project, chapter, "annotations.reject_hunks", op_id, params)
     except AnnotationError as exc:
-        if exc.code == "op_in_progress" and _selected_states(project, chapter, selected) == {"rejected"}:
-            try:
-                return _reject_hunks_impl(project, chapter, selected)
-            except AnnotationError:
-                pass
+        if exc.code == "op_in_progress":
+            with wb.write_tx(project):
+                if _selected_states(project, chapter, selected) == {"rejected"}:
+                    return _reject_hunks_impl(project, chapter, selected)
         raise
     if cached is not None:
         return cached
     try:
         result = _reject_hunks_impl(project, chapter, selected)
     except BaseException:
-        _idempotency_fail(project, "annotations.reject_hunks", op_id)
+        _idempotency_fail(project, "annotations.reject_hunks", op_id, attempt_id)
         raise
     try:
-        _idempotency_complete(project, "annotations.reject_hunks", op_id, result)
+        _idempotency_complete(project, "annotations.reject_hunks", op_id, result, attempt_id)
     except Exception:
         pass
     return result
 
 
 def _reject_hunks_impl(project, chapter: int, selected: List[str]) -> Dict[str, Any]:
-    with wb.connect(project) as db:
-        placeholders = ",".join("?" for _ in selected)
+    placeholders = ", ".join("?" for _ in selected)
+    with wb.write_tx(project) as db:
         rows = [dict(r) for r in db.execute(
             f"SELECT id, annotation_id, preview_id, status FROM annotation_hunks "
             f"WHERE chapter_id=? AND id IN ({placeholders}) AND status IN ('pending','rejected')",
             (chapter, *selected))]
-    pending = [row for row in rows if row["status"] == "pending"]
-    if not pending:
-        if rows:
-            # A retry whose response was lost must not become "no pending
-            # hunks": the author's rejections already landed (A-P3-03).
+        if not rows:
+            raise AnnotationError("no_pending_hunks")
+        pending = [row for row in rows if row["status"] == "pending"]
+        rejected = [row["id"] for row in rows]
+        if not pending:
+            # A prior rejection can have committed before its response was saved.
             return {"status": "rejected", "chapter_id": chapter,
-                    "rejected": [row["id"] for row in rows], "already_rejected": True}
-        raise AnnotationError("no_pending_hunks")
-    stamp = _now()
-    with wb.write_tx(project) as db:
+                    "rejected": rejected, "already_rejected": True}
+        stamp = _now()
         for row in pending:
-            db.execute("UPDATE annotation_hunks SET status='rejected', updated_at=? "
-                       "WHERE id=? AND status='pending'", (stamp, row["id"]))
+            db.execute("UPDATE annotation_hunks SET status='rejected', updated_at=? WHERE id=?",
+                       (stamp, row["id"]))
         for preview_id in {row.get("preview_id") for row in pending if row.get("preview_id")}:
             _refresh_preview_status(db, preview_id, stamp)
         _recompute_annotation_status(project, {row["annotation_id"] for row in pending}, db=db)
-    rejected = [row["id"] for row in rows]
     return {"status": "rejected", "chapter_id": chapter, "rejected": rejected}
 
 
@@ -1464,7 +1555,7 @@ def _annotation_status_updates(db, ids: List[str]) -> List[tuple]:
             status = "open"
         else:
             status = "rejected"
-        if current.get(annotation_id) == "rejected" and status in {"accepted", "partially_applied"}:
+        if current.get(annotation_id) == "rejected":
             # Rejection is a one-way author decision for the remaining hunks.
             status = "rejected"
         updates.append((status, _now(), annotation_id))

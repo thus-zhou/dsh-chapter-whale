@@ -682,7 +682,12 @@ class TrashAndSymlinkTest(unittest.TestCase):
             book = project(folder)
             outside = root / "outside"
             outside.mkdir()
-            os.symlink(outside, book / ".webnovel" / "chapter_versions")
+            try:
+                os.symlink(outside, book / ".webnovel" / "chapter_versions")
+            except (OSError, NotImplementedError) as error:
+                if isinstance(error, OSError) and getattr(error, 'winerror', None) != 1314:
+                    raise
+                self.skipTest("当前环境不能创建符号链接")
             with self.assertRaises(cv.VersionConflict) as caught:
                 cv.commit_raw_bytes(book, 1, b"body\n", title="开端", op_id="symlink")
             self.assertEqual(caught.exception.args[0], "unsafe_version_store")
@@ -690,7 +695,12 @@ class TrashAndSymlinkTest(unittest.TestCase):
 
             lore = root / "lore-outside"
             lore.mkdir()
-            (book / "设定").symlink_to(lore)
+            try:
+                (book / "设定").symlink_to(lore)
+            except (OSError, NotImplementedError) as error:
+                if isinstance(error, OSError) and getattr(error, 'winerror', None) != 1314:
+                    raise
+                self.skipTest("当前环境不能创建符号链接")
             with self.assertRaises(oe.OutlineError) as outline_caught:
                 oe.write_lore(book, "世界观.md", content="设定\n")
             self.assertEqual(outline_caught.exception.code, "path_escape")
@@ -701,7 +711,12 @@ class TrashAndSymlinkTest(unittest.TestCase):
             target = outside_outline / "AI规划-0001-0001.md"
             target.write_text("## 第1章 开端\n旧\n", encoding="utf-8", newline="\n")
             target_revision = hashlib.sha256(target.read_bytes()).hexdigest()
-            (book / "大纲").symlink_to(outside_outline)
+            try:
+                (book / "大纲").symlink_to(outside_outline)
+            except (OSError, NotImplementedError) as error:
+                if isinstance(error, OSError) and getattr(error, 'winerror', None) != 1314:
+                    raise
+                self.skipTest("当前环境不能创建符号链接")
             with self.assertRaises(oe.OutlineError) as plan_caught:
                 oe.write_file(book, target.name, content="## 第1章 开端\n新\n",
                               revision=target_revision)

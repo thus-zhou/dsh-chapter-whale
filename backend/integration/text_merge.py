@@ -65,6 +65,16 @@ def context_of(text: str, start: int, end: int, *, size: int = CONTEXT_CHARS) ->
     return "".join(points[max(0, start - size):start]), "".join(points[end:end + size])
 
 
+def quote_occurrences(text: str, quote: str) -> Iterable[int]:
+    """Yield every matching offset, including overlapping occurrences."""
+    if not quote:
+        return
+    offset = text.find(quote)
+    while offset >= 0:
+        yield offset
+        offset = text.find(quote, offset + 1)
+
+
 def _context_score(left: str, right: str) -> float:
     if not left and not right:
         return 1.0
@@ -161,16 +171,12 @@ def relocate_anchor(base_text: str, current_text: str, anchor: Dict[str, Any]) -
 
     # Level 2b: search every exact quote occurrence, require a unique winner.
     candidates: List[Dict[str, Any]] = []
-    cursor = 0
-    while True:
-        found = current.find(quote, cursor)
-        if found < 0:
-            break
-        c_start, c_end = found, found + len(quote)
-        p_b, s_b = context_of(current, c_start, c_end)
+    for found in quote_occurrences(current, quote):
+        c_end = found + len(quote)
+        p_b = current[max(0, found - CONTEXT_CHARS):found]
+        s_b = current[c_end:c_end + CONTEXT_CHARS]
         score = context_similarity(prefix_a, suffix_a, p_b, s_b)
-        candidates.append({"start": c_start, "end": c_end, "score": score})
-        cursor = found + max(1, len(quote))
+        candidates.append({"start": found, "end": c_end, "score": score})
     if candidates:
         ranked = sorted(candidates, key=lambda item: item["score"], reverse=True)
         best = ranked[0]
@@ -265,7 +271,7 @@ def _unique_quote_range(text: str, quote: str) -> Optional[Tuple[int, int]]:
     first = text.find(quote)
     if first < 0:
         return None
-    if text.find(quote, first + max(1, len(quote))) >= 0:
+    if text.find(quote, first + 1) >= 0:
         return None
     return first, first + len(quote)
 
@@ -508,25 +514,11 @@ def reverse_patch(current_text: str, entry: Dict[str, Any]) -> Dict[str, Any]:
         position = int(start) if start is not None else 0
         position = max(0, min(position, len(points)))
         if prefix or suffix:
-            candidates = []
             if suffix:
-                begin = 0
-                while True:
-                    found = current.find(suffix, begin)
-                    if found < 0:
-                        break
-                    if current[max(0, found - len(prefix)):found] == prefix:
-                        candidates.append(found)
-                    begin = found + 1
+                candidates = [found for found in quote_occurrences(current, suffix)
+                              if current[max(0, found - len(prefix)):found] == prefix]
             else:
-                begin = 0
-                while True:
-                    found = current.find(prefix, begin)
-                    if found < 0:
-                        break
-                    candidates.append(found + len(prefix))
-                    begin = found + max(1, len(prefix))
-            candidates = sorted(set(candidates))
+                candidates = [found + len(prefix) for found in quote_occurrences(current, prefix)]
             if len(candidates) != 1:
                 return {"text": current, "status": "relocated_needed",
                         "reason": "deletion_anchor_ambiguous" if candidates
@@ -550,18 +542,12 @@ def reverse_patch(current_text: str, entry: Dict[str, Any]) -> Dict[str, Any]:
     suffix = str(entry.get("suffix_ctx") or "")
     if prefix or suffix:
         candidates = []
-        cursor = 0
-        while True:
-            found = current.find(applied, cursor)
-            if found < 0:
-                break
+        for found in quote_occurrences(current, applied):
             before_ok = current[max(0, found - len(prefix)):found] == prefix if prefix else True
             after = found + len(applied)
             after_ok = current[after:after + len(suffix)] == suffix if suffix else True
             if before_ok and after_ok:
                 candidates.append(found)
-            cursor = found + max(1, len(applied))
-        candidates = sorted(set(candidates))
         if len(candidates) == 1:
             found = candidates[0]
             points[found:found + len(applied)] = to_codepoints(before)

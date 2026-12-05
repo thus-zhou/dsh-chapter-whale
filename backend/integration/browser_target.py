@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-from . import bridge, publication_state
+from . import bridge, publication_state, writer_runner
 
 SCHEMA = 1
 STATE_DIR = "browser"
@@ -33,6 +33,7 @@ TARGET_NAME = "target.json"
 LOGIN_NAME = "login.json"
 JOURNAL_NAME = "journal.jsonl"
 JOURNAL_LOCK = "journal.lock"
+JOURNAL_LOCK_TIMEOUT_SECONDS = 30
 LEDGER_DIR = "publish_ledger"
 PROFILE_DIR = "profile"
 MAX_JOURNAL = 200
@@ -46,6 +47,7 @@ STATUSES = (REAL, SIMULATED, PENDING)
 
 LOGIN_STATES = ("unknown", "valid", "expired", "needs_human", "cancelled")
 LOGIN_MAX_AGE_HOURS = 24.0
+LOGIN_CLOCK_SKEW_SECONDS = 60
 IDENTITY_KEYS = ("platform", "account", "book_id", "chapter_id", "content_sha256")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_PLATFORM = "fanqie"
@@ -76,7 +78,7 @@ def profile_path(project) -> Path:
 
 
 def _read(path: Path, default: Dict[str, Any]) -> Dict[str, Any]:
-    if not path.is_file():
+    if not _check_state_file(path):
         return dict(default)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -88,7 +90,7 @@ def _read(path: Path, default: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _write(path: Path, data: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _check_state_file(path)
     bridge.write_json_atomic(path, data)
 
 
@@ -176,13 +178,13 @@ def validate_target(config: Dict[str, Any], *, project=None) -> Dict[str, Any]:
 def save_target(project, config: Dict[str, Any]) -> Dict[str, Any]:
     clean = validate_target(config, project=project)
     clean.update({"schema": SCHEMA, "updated_at": _now()})
-    _write(state_dir(project) / TARGET_NAME, clean)
+    _write(_state_directory(project, create=True) / TARGET_NAME, clean)
     return clean
 
 
 def load_target(project) -> Dict[str, Any]:
-    path = state_dir(project) / TARGET_NAME
-    if not path.is_file():
+    path = _state_directory(project) / TARGET_NAME
+    if not _check_state_file(path):
         return {}
     data = _read(path, {})
     # 磁盘上的 target 也要复核：手改 profile 到项目外不能被直接信任。
@@ -193,6 +195,7 @@ def ensure_profile(project, *, project_target: Optional[Dict[str, Any]] = None,
                    mode: int = 0o700) -> Path:
     """建 profile 目录；已存在时校验不是链接/联接、属主可写。"""
     target = project_target if project_target is not None else load_target(project)
+    _state_directory(project, create=True)
     raw = target.get("profile") if target else None
     path = _check_profile(Path(str(raw or profile_path(project))), project)
     path.mkdir(parents=True, exist_ok=True)
@@ -224,73 +227,44 @@ def _harden_windows_acl(path: Path) -> None:
         pass
 
 
-def _journal_path(project) -> Path:
-    return state_dir(project) / JOURNAL_NAME
-
-
-def _lock_path(project) -> Path:
-    return state_dir(project) / JOURNAL_LOCK
-
-
-class _JournalLock:
-    """跨进程互斥：O_EXCL 抢锁文件，忙等有上限。
-
-    拒绝路径也会删掉自己刚创建的锁（否则每次崩溃残留都要等满超时）；
-    锁目录不可写时转成可读错误，不让 `PermissionError` 冒到 HTTP 层。
-    """
-
-    def __init__(self, path: Path, timeout: float = 0.2, stale_after: float = 5.0):
-        self.path = path
-        self.timeout = timeout
-        self.stale_after = stale_after
-        self.handle = None
-
-    def _try(self):
-        self.handle = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.write(self.handle, str(os.getpid()).encode("ascii"))
-
-    def __enter__(self):
+def _state_stat(path: Path):
+    for attempt in range(5):
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            return os.lstat(path)
+        except FileNotFoundError:
+            return None
         except OSError as error:
-            raise BrowserTargetError(f"journal 目录不可用：{error}") from error
-        deadline = time.monotonic() + self.timeout
-        retried = False
-        while True:
-            try:
-                self._try()
-                return self
-            except PermissionError as error:
-                raise BrowserTargetError(f"journal 不可写：{error}") from error
-            except FileExistsError:
-                try:
-                    stale = time.time() - self.path.stat().st_mtime > self.stale_after
-                except OSError:
-                    stale = True
-                if stale:
-                    try:
-                        self.path.unlink(missing_ok=True)
-                    except OSError as error:
-                        raise BrowserTargetError(f"journal 锁不可清理：{error}") from error
-                    continue
-                if time.monotonic() > deadline:
-                    if retried:
-                        raise BrowserTargetError("journal 被另一个进程占用：稍后重试")
-                    # 第二次机会：确认锁仍是别人的就放弃，不制造永久 5 秒延迟
-                    retried = True
-                    deadline = time.monotonic() + self.timeout
-                    continue
-                time.sleep(0.02)
+            if getattr(error, 'winerror', None) not in {32, 33} or attempt == 4:
+                raise
+            time.sleep(.025 * (attempt + 1))
 
-    def __exit__(self, *exc):
-        if self.handle is not None:
-            os.close(self.handle)
-            self.handle = None
-        try:
-            self.path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return False
+
+def _check_state_file(path: Path) -> bool:
+    info = _state_stat(path)
+    if info is not None and (not stat.S_ISREG(info.st_mode)
+                             or getattr(info, 'st_file_attributes', 0) & _REPARSE_POINT):
+        raise BrowserTargetError('浏览器状态必须使用作品目录内的普通文件')
+    return info is not None
+
+
+def _state_directory(project, *, create=False, ledger=False):
+    directory = state_dir(Path(project).resolve())
+    # Verify each fixed child without a second realpath call. Windows can
+    # return different aliases while another process creates the directory.
+    folders = (directory.parent, directory)
+    if ledger:
+        folders += (directory / LEDGER_DIR,)
+    for folder in folders:
+        info = _state_stat(folder)
+        if info is None:
+            if not create:
+                break
+            folder.mkdir(exist_ok=True)
+            info = _state_stat(folder)
+        if (info is None or not stat.S_ISDIR(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT):
+            raise BrowserTargetError("浏览器状态目录必须是作品内的普通目录")
+    return folders[-1]
 
 
 def read_journal(project, *, limit: int = MAX_JOURNAL) -> List[Dict[str, Any]]:
@@ -298,11 +272,12 @@ def read_journal(project, *, limit: int = MAX_JOURNAL) -> List[Dict[str, Any]]:
 
     坏行（半行写入、非法 UTF-8）跳过而不是让整份日志不可读。
     """
-    path = _journal_path(project)
-    if not path.is_file():
-        return []
     entries: List[Dict[str, Any]] = []
     try:
+        directory = _state_directory(project)
+        path = directory / JOURNAL_NAME
+        if not _check_state_file(path):
+            return []
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 line = line.strip()
@@ -321,18 +296,27 @@ def read_journal(project, *, limit: int = MAX_JOURNAL) -> List[Dict[str, Any]]:
 
 def append_journal(project, entry: Dict[str, Any]) -> Dict[str, Any]:
     """只追加一行；并发下不丢条目（整文件重写会丢，已在审计中复现）。"""
-    path = _journal_path(project)
     record = dict(entry, at=_now())
     line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
-    with _JournalLock(_lock_path(project)):
-        try:
+    try:
+        directory = _state_directory(project, create=True)
+        lock_path = directory / JOURNAL_LOCK
+        path = directory / JOURNAL_NAME
+        _check_state_file(lock_path)
+        # File and directory fsync can hold the lock longer on a busy volume.
+        with writer_runner.file_lock(lock_path, blocking=True, timeout=JOURNAL_LOCK_TIMEOUT_SECONDS):
+            _check_state_file(path)
             with path.open("a", encoding="utf-8", newline="\n") as handle:
                 handle.write(line)
                 handle.flush()
                 os.fsync(handle.fileno())
-        except OSError as error:
-            raise BrowserTargetError(f"journal 不可写：{error}") from error
-        _fsync_dir(path.parent)
+            _fsync_dir(path.parent)
+    except OSError as error:
+        raise BrowserTargetError(f"journal 不可写：{error}") from error
+    except RuntimeError as error:
+        if str(error).startswith("已有任务正在运行："):
+            raise BrowserTargetError("journal 被另一个进程占用：稍后重试") from error
+        raise
     return record
 
 
@@ -356,7 +340,7 @@ def login_state(project, *, max_age_hours: float = LOGIN_MAX_AGE_HOURS) -> Dict[
     `valid` 必须是适配器写入、带 64 位证据摘要、且在时效内；否则降级为
     `unknown` 并标 `stale`/`invalid_evidence`——手写 login.json 不能冒充登录有效。
     """
-    data = _read(state_dir(project) / LOGIN_NAME, {"status": "unknown"})
+    data = _read(_state_directory(project) / LOGIN_NAME, {"status": "unknown"})
     status = str(data.get("status") or "unknown")
     if status not in LOGIN_STATES:
         status = "unknown"
@@ -372,6 +356,9 @@ def login_state(project, *, max_age_hours: float = LOGIN_MAX_AGE_HOURS) -> Dict[
             return dict(result, status="unknown", stale=True,
                         invalid_evidence=f"登录记录时间无法解析：{checked}")
         age = (datetime.now(timezone.utc) - stamp).total_seconds()
+        if age < -LOGIN_CLOCK_SKEW_SECONDS:
+            return dict(result, status="unknown", stale=True,
+                        invalid_evidence="登录证据时间晚于当前时间，需要重新核验")
         if age > max_age_hours * 3600:
             return dict(result, status="unknown", stale=True,
                         invalid_evidence=f"登录证据已过期：{checked}")
@@ -384,11 +371,11 @@ def _parse_instant(value: str) -> Optional[datetime]:
         return None
     try:
         stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone(timedelta(hours=8)))
+        return stamp.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if stamp.tzinfo is None:
-        stamp = stamp.replace(tzinfo=timezone(timedelta(hours=8)))
-    return stamp.astimezone(timezone.utc)
 
 
 def record_login(project, *, status: str, account: str = "", evidence: str = "",
@@ -407,7 +394,7 @@ def record_login(project, *, status: str, account: str = "", evidence: str = "",
     data = {"schema": SCHEMA, "status": status, "account": account.strip(),
             "evidence": evidence.strip().lower(), "reason": reason.strip(),
             "source": source, "checked_at": _now()}
-    _write(state_dir(project) / LOGIN_NAME, data)
+    _write(_state_directory(project, create=True) / LOGIN_NAME, data)
     return data
 
 
@@ -474,11 +461,12 @@ def stop(adapter, project, *, reason: str = "author") -> Dict[str, Any]:
     return result
 
 
-def _writes(value) -> int:
-    try:
-        return max(0, int(value))
-    except (TypeError, ValueError):
-        return 0
+def _writes(value) -> Optional[int]:
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value.strip()):
+        return int(value)
+    return None
 
 
 def verify_readonly(adapter, project, *, book_id: str, chapter: int,
@@ -514,7 +502,10 @@ def verify_readonly(adapter, project, *, book_id: str, chapter: int,
     if not isinstance(row, dict):
         return {"status": "needs_review", "reason": "适配器没有返回结构化行",
                 "writes": 0, "writes_confirmed": 0}
-    writes = _writes(row.get("writes"))
+    writes = _writes(row.get("writes", 0))
+    if writes is None:
+        return {"status": "needs_review", "writes": 0, "writes_confirmed": 0,
+                "reason": "适配器返回了无效的写入次数，无法确认只读"}
     missing = [key for key in IDENTITY_KEYS if not str(row.get(key) or "").strip()]
     if missing:
         return {"status": "needs_review", "writes": writes, "writes_confirmed": 0,
@@ -565,28 +556,18 @@ def _intent_key(book_id: str, chapter: int, body_sha256: str = "") -> str:
 LEDGER_KEY_RE = re.compile(r"^[0-9a-f]{16}$")
 
 
-def _ledger_dir(project) -> Path:
-    return state_dir(project) / LEDGER_DIR
+def _ledger_dir(project, *, create=False) -> Path:
+    return _state_directory(project, create=create, ledger=True)
 
 
-def _ledger_path(project, key: str) -> Path:
-    """账本路径：键必须是 16 位十六进制，且解析后仍在本目录内。
-
-    审计实测过 `key="..\\..\\..\\victim"` 能把任意 JSON 覆盖掉，这里两道闸：
-    形状校验 + 解析后父目录比对。
-    """
-    folder = _ledger_dir(project)
+def _ledger_path(project, key: str, *, create=False) -> Path:
+    """只接受固定账本目录内、键名合法的普通文件。"""
     text = str(key or "")
-    if not LEDGER_KEY_RE.match(text):
+    if not LEDGER_KEY_RE.fullmatch(text):
         raise BrowserTargetError(f"账本键不合法：{text!r}（应为 16 位十六进制）")
+    folder = _ledger_dir(project, create=create)
     path = folder / f"{text}.json"
-    try:
-        folder_resolved = folder.resolve()
-        path_resolved = path.resolve()
-    except OSError as error:
-        raise BrowserTargetError(f"账本路径不可解析：{error}") from error
-    if path_resolved.parent != folder_resolved:
-        raise BrowserTargetError(f"账本路径越界：{text}")
+    _check_state_file(path)
     return path
 
 
@@ -599,15 +580,14 @@ def ledger_state(project, key: str) -> Dict[str, Any]:
 
 def _ledger_write(project, key: str, data: Dict[str, Any]) -> Dict[str, Any]:
     record = dict(data, schema=SCHEMA, key=key, updated_at=_now())
-    _write(_ledger_path(project, key), record)
+    _write(_ledger_path(project, key, create=True), record)
     return record
 
 
 def _claim_ledger(project, key: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """用 O_EXCL 占位：两个进程只有一个能拿到该键，另一个直接判重复。"""
-    path = _ledger_path(project, key)
+    path = _ledger_path(project, key, create=True)
     record = dict(data, schema=SCHEMA, key=key, created_at=_now(), updated_at=_now())
-    path.parent.mkdir(parents=True, exist_ok=True)
     try:
         handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
@@ -683,8 +663,8 @@ def publish_once(adapter, project, *, book_id: str, chapter: int,
         return {"status": "refused", "reason": "缺少授权依据（target 未记录授权）", "writes": 0}
     if adapter is None:
         return {"status": "unavailable", "reason": "adapter_unavailable", "writes": 0}
-    login_file = state_dir(project) / LOGIN_NAME
-    if require_login or login_file.exists():
+    login_file = _state_directory(project) / LOGIN_NAME
+    if require_login or _state_stat(login_file) is not None:
         login = login_state(project)
         if login.get("status") != "valid":
             return {"status": "refused", "writes": 0, "login": login,

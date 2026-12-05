@@ -21,12 +21,10 @@ committed。任何一步崩溃都靠 ``recover_pending()`` 补齐或明确停在
 """
 from __future__ import annotations
 
-import errno
 import hashlib
 import os
 import re
 import sys
-import time
 import unicodedata
 import uuid
 from datetime import datetime, timezone
@@ -39,12 +37,19 @@ if str(_ROOT) not in sys.path:
 
 try:
     from fanqie_auto_publish.publication_safety import (
-        atomic_json, body_digest, file_lock, read_json_strict, replace_with_retry,
+        atomic_json, body_digest, creative_contract_hash, file_lock, read_json_strict, replace_with_retry,
     )
 except ImportError:  # 直接以脚本运行本文件所在目录时
     from publication_safety import (  # type: ignore
-        atomic_json, body_digest, file_lock, read_json_strict, replace_with_retry,
+        atomic_json, body_digest, creative_contract_hash, file_lock, read_json_strict, replace_with_retry,
     )
+
+if __package__:
+    from . import transaction_journal
+else:  # standalone worker import
+    from integration import transaction_journal
+
+_rename_no_replace = transaction_journal.rename_no_replace
 
 SCHEMA_VERSION = 1
 _LOCK_NAME = ".lock"
@@ -214,6 +219,30 @@ def _chapter_entry(index, chapter: int) -> Dict[str, Any]:
     entry.setdefault("current", None)
     entry.setdefault("versions", [])
     return entry
+
+
+def _merge_archived_history(entry: Dict[str, Any], archive: Any) -> None:
+    if not isinstance(archive, list):
+        return
+
+    def identity(version):
+        uid = version.get("version_id")
+        if uid:
+            return ("version", str(uid))
+        return ("legacy", str(version.get("sha256")), str(version.get("seq")), str(version.get("title")))
+
+    existing = {identity(version) for version in entry["versions"] if isinstance(version, dict)}
+    imported = []
+    for version in archive:
+        if not isinstance(version, dict) or not version.get("sha256"):
+            continue
+        key = identity(version)
+        if key in existing:
+            continue
+        imported.append(version)
+        existing.add(key)
+    if imported:
+        entry["versions"] = imported + entry["versions"]
 
 
 def _next_seq(entry) -> int:
@@ -506,7 +535,8 @@ def _write_chapter_bytes(project, chapter: int, data: bytes, title: str) -> Path
 def commit_candidate(project, chapter: int, candidate_id: str, *, op_id: Optional[str] = None,
                      expected_sha256: Optional[str] = None,
                      title: Optional[str] = None, allow_new: bool = False,
-                     action: str = "chapter_save") -> Dict[str, Any]:
+                     action: str = "chapter_save",
+                     preserve_current_title: bool = False) -> Dict[str, Any]:
     """把候选稿提交为当前正文，并登记版本。
 
     ``expected_sha256`` 是调用方读到的当前正文原始字节哈希；与实际不符即
@@ -555,8 +585,11 @@ def commit_candidate(project, chapter: int, candidate_id: str, *, op_id: Optiona
         index = load_index(project)
         entry = _chapter_entry(index, chapter)
         index_reconciled = entry.get("current") not in (None, current_sha)
-        final_title = title if title is not None else (candidate.get("title") or _chapter_title(project, chapter))
         title_before = _chapter_title(project, chapter, current_path) if current_path is not None else None
+        if preserve_current_title and title is None and title_before is not None:
+            final_title = title_before
+        else:
+            final_title = title if title is not None else (candidate.get("title") or title_before or "")
         title_pending = bool(current_path is not None
                              and normalize_title(final_title or "") != normalize_title(title_before or ""))
         if current_path is None:
@@ -567,7 +600,8 @@ def commit_candidate(project, chapter: int, candidate_id: str, *, op_id: Optiona
         record = {
             "schema_version": SCHEMA_VERSION, "op_id": op, "project_id": project_id(project),
             "chapter_id": int(chapter), "candidate_id": candidate_id, "content_sha256": sha,
-            "previous_sha256": current_sha, "state": "prepared", "done": [],
+            "previous_sha256": current_sha, "previous_version_id": entry.get("current_version_id"),
+            "state": "prepared", "done": [],
             "title": final_title, "title_before": title_before,
             "title_pending": title_pending, "title_rename_done": not title_pending,
             "index_reconciled": index_reconciled, "action": str(action or "chapter_save"),
@@ -698,7 +732,31 @@ def _is_lock_busy(exc: BaseException) -> bool:
             or "resource_busy" in str(exc))
 
 
-def recover_pending(project) -> List[Dict[str, Any]]:
+def _unwritten_draft_contract(project, chapter, record):
+    if "creative_contract_hash" in record:
+        return record["creative_contract_hash"]
+    # Before the binding was stored on the version record it existed only in
+    # the writer's receipt. Match both the operation and the exact raw bytes.
+    if record.get("raw_bytes") is True:
+        from . import publication_state
+        receipt = publication_state.chapter_receipt(project, chapter)
+        pending = receipt.get("pending_writer_commit")
+        if (isinstance(pending, dict) and pending.get("op_id") == record.get("op_id")
+                and pending.get("sha256") == record.get("content_sha256")):
+            return pending.get("creative_contract_hash", "")
+    return None
+
+
+def _commit_matches_current_version(entry: Dict[str, Any], record: Dict[str, Any]) -> bool:
+    content_sha = record.get("content_sha256")
+    if content_sha and entry.get("current") != content_sha:
+        return False
+    active_id = entry.get("current_version_id")
+    recorded_id = record.get("version_id")
+    return not (active_id and recorded_id) or active_id == recorded_id
+
+
+def recover_pending(project, *, op_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """补齐被中断的提交；逐条隔离，无法判定的标记终态并保留现场。
 
     ``conflict``/``abandoned`` 是终态，绝不在下一次恢复时重新评估——否则
@@ -708,7 +766,8 @@ def recover_pending(project) -> List[Dict[str, Any]]:
     """
     paths = _ensure(project)
     results: List[Dict[str, Any]] = []
-    for path in sorted(paths["commits"].glob("*.json")):
+    records = [_commit_path(project, op_id)] if op_id is not None else sorted(paths["commits"].glob("*.json"))
+    for path in records:
         try:
             record = read_json_strict(path)
         except Exception as exc:  # noqa: BLE001 - one corrupt record must not stop the rest
@@ -733,8 +792,7 @@ def recover_pending(project) -> List[Dict[str, Any]]:
                     current_entry = load_index(project)["chapters"].get(str(chapter)) or {}
                 except Exception:  # noqa: BLE001 - corrupt index must not stop recovery
                     current_entry = {}
-                if (record.get("content_sha256") and current_entry.get("current")
-                        and current_entry.get("current") != record.get("content_sha256")):
+                if not _commit_matches_current_version(current_entry, record):
                     # Superseded commit: its title belongs to an old version.
                     continue
                 op = str(record.get("op_id") or path.stem)
@@ -767,8 +825,23 @@ def recover_pending(project) -> List[Dict[str, Any]]:
             continue
         try:
             with file_lock(paths["lock"]):
+                if _load_commit(project, path.stem) != record:
+                    results.append({"op_id": path.stem, "chapter_id": chapter,
+                                    "state": "deferred", "reason": "commit_changed"})
+                    continue
                 current_path = chapter_path(project, chapter)
                 current_sha = file_sha256(current_path)
+                if (state == "prepared" and current_sha == record.get("previous_sha256")
+                        and current_sha != sha
+                        and "chapter" not in (record.get("done") or [])):
+                    contract = _unwritten_draft_contract(project, chapter, record)
+                    if contract is not None and contract != creative_contract_hash(project):
+                        record.update(state="abandoned", conflict_reason="creative_contract_changed",
+                                      updated_at=_now())
+                        atomic_json(path, record)
+                        results.append({"op_id": path.stem, "chapter_id": chapter,
+                                        "state": "abandoned", "reason": "creative_contract_changed"})
+                        continue
                 try:
                     data = _material_for_commit(project, record, current_sha)
                 except VersionNotFound:
@@ -782,11 +855,30 @@ def recover_pending(project) -> List[Dict[str, Any]]:
                 entry = _chapter_entry(index, chapter)
                 digest = _digest_or_empty(data)
                 candidate = _candidate_meta(project, record)
-                if entry.get("current") == sha:
+                indexed_target = entry.get("current") == sha
+                indexed_version = current_version(project, chapter, index=index) if indexed_target else None
+                op = record.get("op_id")
+                owned = bool(op and indexed_version and indexed_version.get("op_id") == op)
+                previous_id = record.get("previous_version_id")
+                active_id = entry.get("current_version_id")
+                previous_sha = record.get("previous_sha256")
+                same_body_edit = previous_sha == sha and previous_id and previous_id == active_id
+                base_superseded = bool(previous_id and active_id and previous_id != active_id)
+                body_unwritten = current_sha == previous_sha and "chapter" not in (record.get("done") or [])
+                target_unowned = indexed_target and (current_sha != sha or not (owned or same_body_edit))
+                older_replay = not owned and base_superseded and (current_sha == sha or body_unwritten)
+                if target_unowned or older_replay:
+                    error = VersionConflict("current_version_changed")
+                    _mark_recovery_failure(path, record, error, "conflict", str(error))
+                    results.append({"op_id": record.get("op_id"), "chapter_id": chapter,
+                                    "state": "conflict", "reason": str(error)})
+                    continue
+                if indexed_target and owned:
                     record.setdefault("done", []).append("index")
                     record["state"] = "committed"
-                    record["version_id"] = entry.get("current_version_id")
+                    record["version_id"] = indexed_version.get("version_id")
                 elif current_sha == sha:
+                    _merge_archived_history(entry, record.get("archived_versions"))
                     # 正文已写、索引未写：向前补索引，不能把现场判成冲突。
                     entry.setdefault("versions", [])
                     meta = next((v for v in entry["versions"]
@@ -833,6 +925,7 @@ def recover_pending(project) -> List[Dict[str, Any]]:
                         continue
                     _write_chapter_bytes(project, chapter, data,
                                          record.get("title") or _chapter_title(project, chapter))
+                    _merge_archived_history(entry, record.get("archived_versions"))
                     entry.setdefault("versions", [])
                     if not any(v.get("op_id") == record.get("op_id") for v in entry["versions"]):
                         meta = _register_version(entry, sha256=sha, digest=digest,
@@ -851,6 +944,8 @@ def recover_pending(project) -> List[Dict[str, Any]]:
                     record["state"] = "conflict"
                     record["conflict_current"] = current_sha
                 record["updated_at"] = _now()
+                if record.get("state") == "committed":
+                    record.pop("archived_versions", None)
                 atomic_json(path, record)
                 if record.get("state") == "committed":
                     # The body/index are committed; finish the title rename and
@@ -961,6 +1056,26 @@ def discard_commit(project, op_id: str) -> bool:
         return existed
 
 
+def discard_unwritten_new_chapter(project, chapter: int, op_id: str, digest: str) -> bool:
+    """Clear an interrupted new-chapter commit that wrote no object or body."""
+    paths = _ensure(project)
+    with file_lock(paths["lock"]):
+        record = _load_commit(project, op_id)
+        if not (record and record.get("chapter_id") == chapter
+                and record.get("content_sha256") == digest
+                and record.get("previous_sha256") is None
+                and record.get("done") == []
+                and (record.get("state") == "prepared"
+                     or (record.get("state") == "conflict" and record.get("conflict_reason") == "source_missing"))):
+            return False
+        entry = load_index(project)["chapters"].get(str(chapter), {})
+        if (chapter_path(project, chapter) is not None or entry.get("current")
+                or any(version.get("op_id") == op_id for version in entry.get("versions", []))
+                or os.path.lexists(_object_path(project, digest))):
+            return False
+        return discard_commit(project, op_id)
+
+
 # ----------------------------------------------------------------------- 读取
 
 def list_versions(project, chapter: int) -> List[Dict[str, Any]]:
@@ -969,8 +1084,9 @@ def list_versions(project, chapter: int) -> List[Dict[str, Any]]:
     return list(versions or [])
 
 
-def current_version(project, chapter: int) -> Optional[Dict[str, Any]]:
-    entry = load_index(project)["chapters"].get(str(int(chapter))) or {}
+def current_version(project, chapter: int, *, index: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    data = load_index(project) if index is None else index
+    entry = data["chapters"].get(str(int(chapter))) or {}
     current = entry.get("current") if isinstance(entry, dict) else None
     current_uid = entry.get("current_version_id") if isinstance(entry, dict) else None
     versions = entry.get("versions", []) if isinstance(entry, dict) else []
@@ -1061,35 +1177,35 @@ def snapshot(project, chapter: int, *, source: str = "backup", note: str = "") -
     恢复之前用它保底：作者在两次操作之间的手改不会因为恢复而消失。
     """
     paths = _ensure(project)
-    path = chapter_path(project, chapter)
-    if path is None:
-        return None
-    data = path.read_bytes()
-    sha = raw_sha256(data)
-    text = _decode(data)
     with file_lock(paths["lock"]):
+        path = chapter_path(project, chapter)
+        if path is None:
+            return None
+        data = path.read_bytes()
+        sha = raw_sha256(data)
+        text = _decode(data)
+        title = _chapter_title(project, chapter, path)
+        title_key = normalize_title(title)
         index = load_index(project)
         entry = _chapter_entry(index, chapter)
-        for meta in reversed(entry.get("versions", [])):
-            if meta.get("sha256") != sha:
+        active = current_version(project, chapter, index=index)
+        for meta in [active, *reversed(entry.get("versions", []))]:
+            if (meta is None or meta.get("sha256") != sha
+                    or normalize_title(meta.get("title") or "") != title_key):
                 continue
-            if entry.get("current") == sha and entry.get("current_version_id"):
-                meta = next((item for item in entry.get("versions", [])
-                             if item.get("version_id") == entry.get("current_version_id")), meta)
-            entry["current"] = sha
-            if meta.get("version_id"):
-                entry["current_version_id"] = meta["version_id"]
-            _save_index(project, index)
+            if entry.get("current") != sha or entry.get("current_version_id") != meta.get("version_id"):
+                entry["current"] = sha
+                entry["current_version_id"] = meta.get("version_id")
+                _save_index(project, index)
             return meta
         _store_object(project, data)
         meta = _register_version(entry, sha256=sha, digest=body_digest(text), size=len(data),
                                  source=source, op_id=None, run_id=None, attempt_id=None,
-                                 parent=entry.get("current"), title=_chapter_title(project, chapter),
-                                 note=note or "恢复前备份")
+                                 parent=entry.get("current"), title=title, note=note or "恢复前备份")
         entry["current"] = sha
         entry["current_version_id"] = meta["version_id"]
         _save_index(project, index)
-    return meta
+        return meta
 
 
 def _resolve_version(project, chapter: int, version_id: str) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -1107,7 +1223,9 @@ def commit_raw_bytes(project, chapter: int, data: bytes, *, title: Optional[str]
                      source: str = "restored", note: str = "",
                      allow_new: bool = False, expect_absent: bool = False,
                      action: str = "chapter_save",
-                     invalidation_reason: Optional[str] = "chapter_edited") -> Dict[str, Any]:
+                     invalidation_reason: Optional[str] = "chapter_edited",
+                     expected_contract_hash: Optional[str] = None,
+                     archived_versions: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Byte-exact commit used for legacy restore (keeps BOM and CRLF intact).
 
     Unlike :func:`write_chapter` the payload is never decoded/re-encoded, so the
@@ -1144,6 +1262,8 @@ def commit_raw_bytes(project, chapter: int, data: bytes, *, title: Optional[str]
             raise VersionConflict("chapter_exists")
         if expected_sha256 is not None and expected_sha256 != current_sha:
             raise VersionConflict("concurrent_modification")
+        if expected_contract_hash is not None and expected_contract_hash != creative_contract_hash(project):
+            raise VersionConflict("creative_contract_changed")
         index = load_index(project)
         entry = _chapter_entry(index, chapter)
         final_title = title if title is not None else _chapter_title(project, chapter)
@@ -1157,13 +1277,18 @@ def commit_raw_bytes(project, chapter: int, data: bytes, *, title: Optional[str]
         record = {
             "schema_version": SCHEMA_VERSION, "op_id": op, "project_id": project_id(project),
             "chapter_id": int(chapter), "candidate_id": None, "content_sha256": sha,
-            "previous_sha256": current_sha, "state": "prepared", "done": [],
+            "previous_sha256": current_sha, "previous_version_id": entry.get("current_version_id"),
+            "state": "prepared", "done": [],
             "title": final_title, "title_before": title_before,
             "title_pending": title_pending, "title_rename_done": not title_pending,
             "index_reconciled": entry.get("current") not in (None, current_sha),
             "raw_bytes": True, "action": str(action or "chapter_save"),
             "created_at": _now(), "updated_at": _now(),
         }
+        if expected_contract_hash is not None:
+            record["creative_contract_hash"] = expected_contract_hash
+        if archived_versions and action == "trash_restore":
+            record["archived_versions"] = archived_versions
         atomic_json(_commit_path(project, op), record)
         _store_object(project, data)
         record["done"].append("object")
@@ -1173,6 +1298,7 @@ def commit_raw_bytes(project, chapter: int, data: bytes, *, title: Optional[str]
         record["done"].append("chapter")
         record["state"] = "chapter_written"
         atomic_json(_commit_path(project, op), record)
+        _merge_archived_history(entry, record.get("archived_versions"))
         meta = _register_version(entry, sha256=sha, digest=body_digest(_decode(data)), size=len(data),
                                  source=source, op_id=op, run_id=None, attempt_id=None,
                                  parent=current_sha, title=final_title, note=note)
@@ -1183,6 +1309,7 @@ def commit_raw_bytes(project, chapter: int, data: bytes, *, title: Optional[str]
         record["version"] = meta
         record["version_id"] = meta["version_id"]
         record["state"] = "committed"
+        record.pop("archived_versions", None)
         record["updated_at"] = _now()
         atomic_json(_commit_path(project, op), record)
     if invalidation_reason:
@@ -1260,52 +1387,6 @@ def _update_commit_chapter_path(project, op_id: Optional[str], chapter_path_valu
         return True
 
 
-def _rename_no_replace(source: Path, target: Path) -> None:
-    """Rename without silently overwriting a file that appeared meanwhile.
-
-    ``os.replace`` overwrites an external file created between the existence
-    check and the rename (A-P3-10).  A hard link is atomic and fails with
-    ``FileExistsError`` instead; Windows sharing violations are retried like
-    ``transaction_journal.rename_with_retry``.  On filesystems without hard
-    links we fall back to a re-checked ``os.replace``.
-    """
-    last_error: Optional[BaseException] = None
-    for attempt in range(6):
-        try:
-            os.link(source, target)
-            break
-        except FileExistsError:
-            raise
-        except OSError as exc:
-            retryable = (isinstance(exc, PermissionError)
-                         or getattr(exc, "winerror", None) in (5, 32, 33))
-            if retryable:
-                last_error = exc
-                if attempt + 1 >= 6:
-                    raise
-                time.sleep(0.05 * (2 ** attempt))
-                continue
-            unsupported = {errno.EPERM, errno.EACCES, errno.EXDEV, errno.ENOSYS,
-                           errno.EOPNOTSUPP if hasattr(errno, "EOPNOTSUPP") else errno.EPERM,
-                           errno.ENOTSUP if hasattr(errno, "ENOTSUP") else errno.EPERM}
-            if getattr(exc, "errno", None) not in unsupported:
-                raise
-            if target.exists():
-                raise FileExistsError(str(target))
-            os.replace(source, target)
-            return
-    else:  # pragma: no cover - the loop either breaks or raises
-        raise last_error or OSError("rename_failed")
-    try:
-        os.unlink(source)
-    except OSError:
-        # Never leave two names for one chapter if the source unlink fails.
-        try:
-            os.unlink(target)
-        finally:
-            raise
-
-
 def reconcile_title(project, chapter: int, *, title: Optional[str] = None,
                     op_id: Optional[str] = None,
                     record: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1337,8 +1418,8 @@ def reconcile_title(project, chapter: int, *, title: Optional[str] = None,
                     "renamed": False, "title_renamed": False}
         if isinstance(record, dict) and record.get("content_sha256"):
             index_entry = load_index(project)["chapters"].get(str(chapter)) or {}
-            current = index_entry.get("current")
-            if current and current != record.get("content_sha256"):
+            if (not _commit_matches_current_version(index_entry, record)
+                    or file_sha256(path) != record["content_sha256"]):
                 # An older commit must never rename the file that a newer
                 # version now owns.
                 return {"chapter_id": chapter, "status": "stale",
@@ -1359,10 +1440,10 @@ def reconcile_title(project, chapter: int, *, title: Optional[str] = None,
             try:
                 validate_chapter_filename(chapter, desired, with_temporary=True)
                 target = path.with_name(f"第{chapter}章" + (f"-{desired}" if desired else "") + ".md")
-                if target.resolve() != path.resolve():
-                    if target.exists():
-                        raise FileExistsError(str(target))
+                if target.name != path.name:
                     if replace_with_retry is not _ORIGINAL_REPLACE:
+                        if target.exists() and target.resolve() != path.resolve():
+                            raise FileExistsError(str(target))
                         # A caller-supplied/fault-injected replace strategy
                         # stays authoritative for this atomic move.
                         replace_with_retry(path, target)
@@ -1468,6 +1549,30 @@ def restore_version(project, chapter: int, version_id: str, *, op_id: Optional[s
     return result
 
 
+def _recovery_object_refs(project, paths: Dict[str, Path]) -> Optional[set[str]]:
+    """Find objects still needed outside the active version index."""
+    refs: set[str] = set()
+    trash = Path(project) / ".webnovel" / "trash"
+    try:
+        for path in trash.glob("*/manifest.json"):
+            record = read_json_strict(path)
+            if not isinstance(record, dict):
+                return None
+            refs.update(transaction_journal._version_object_digests(record.get("index_entry")))
+        for path in paths["commits"].glob("*.json"):
+            record = read_json_strict(path)
+            if not isinstance(record, dict):
+                return None
+            if record.get("state") in {"prepared", "chapter_written", "conflict", "recovery_error"}:
+                refs.update(transaction_journal._version_object_digests({
+                    "current": record.get("content_sha256"),
+                    "versions": record.get("archived_versions"),
+                }))
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return refs
+
+
 def prune_adopted(project, chapter: Optional[int] = None) -> Dict[str, Any]:
     """只回滚本模块登记过的兼容条目（不动用户正文和真实提交）。"""
     paths = _ensure(project)
@@ -1487,22 +1592,30 @@ def prune_adopted(project, chapter: Optional[int] = None) -> Dict[str, Any]:
                     keep.append(meta)
             if len(keep) == len(entry.get("versions", [])):
                 continue
+            active_id = entry.get("current_version_id")
+            active_sha = entry.get("current")
+            active_survives = any(
+                meta.get("version_id") == active_id if active_id else meta.get("sha256") == active_sha
+                for meta in keep
+            )
             entry["versions"] = keep
-            entry["current"] = keep[-1]["sha256"] if keep else None
-            entry["current_version_id"] = keep[-1].get("version_id") if keep else None
             if not keep:
                 index["chapters"].pop(key, None)
+            elif not active_survives:
+                entry["current"] = keep[-1]["sha256"]
+                entry["current_version_id"] = keep[-1].get("version_id")
         if chapter is None:
             unattributed = [m for m in index.get("unattributed", []) if m.get("source") != "originals-legacy"]
             dropped += [m for m in index.get("unattributed", []) if m.get("source") == "originals-legacy"]
             index["unattributed"] = unattributed
         _save_index(project, index)
-        referenced = {v.get("sha256") for e in index["chapters"].values() for v in e.get("versions", [])}
-        referenced |= {m.get("sha256") for m in index.get("unattributed", [])}
-        for meta in dropped:
-            sha = meta.get("sha256")
-            if sha and sha not in referenced:
-                _object_path(project, sha).unlink(missing_ok=True)
+        candidates = set(transaction_journal._version_object_digests({"versions": dropped}))
+        candidates.difference_update(sha for _, sha in transaction_journal._index_version_objects(index))
+        if candidates:
+            recovery_refs = _recovery_object_refs(project, paths)
+            if recovery_refs is not None:
+                for sha in sorted(candidates - recovery_refs):
+                    _object_path(project, sha).unlink(missing_ok=True)
         return {"removed": len(dropped), "versions": dropped}
 
 

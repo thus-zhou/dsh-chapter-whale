@@ -1,13 +1,15 @@
 """六维融合、自动审稿上限与双轨仪表盘（v0.9.5）。"""
+import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
 from integration import annotations
 from integration import chapter_editor as ce
-from integration import quality
+from integration import publication_state, quality
 from integration import workbench_db as wb
 from integration import world_state as ws
 
@@ -25,6 +27,32 @@ def seed(path, chapter, text):
 
 
 class QualityTest(unittest.TestCase):
+    def test_readonly_legacy_review_keeps_its_publication_veto(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book = project(folder)
+            text = "保留旧审查结果。"
+            (book / "正文" / "第1章-旧稿.md").write_text(text, encoding="utf-8")
+            db_path = wb.db_path(book)
+            with closing(sqlite3.connect(db_path)) as db:
+                db.execute("CREATE TABLE quality_reviews (id INTEGER PRIMARY KEY, chapter_id INTEGER, "
+                           "version_id TEXT, reviewer TEXT, scores_json TEXT, total REAL, verdict TEXT, created_at TEXT)")
+                db.execute("INSERT INTO quality_reviews VALUES (1, 1, ?, 'auto', '{}', 22, 'block', '2026-01-01')",
+                           (quality._review_key("", text),))
+                db.commit()
+            before = db_path.read_bytes()
+            connect = wb.connect
+
+            def existing_only(project, *, readonly=False):
+                if not readonly:
+                    raise sqlite3.OperationalError("attempt to write a readonly database")
+                return connect(project, readonly=True)
+
+            with mock.patch.object(wb, "connect", side_effect=existing_only):
+                self.assertEqual(quality.history(book, 1)[0]["verdict"], "block")
+                self.assertEqual(publication_state.quality_advisory(book, 1)["gate"], "block")
+                self.assertEqual(quality.dashboard(book)["chapters"][0]["effective_verdict"], "block")
+            self.assertEqual(db_path.read_bytes(), before)
+
     def test_fuse_requires_all_dimensions_and_range(self):
         good = {dim: 80 for dim in quality.DIMENSIONS}
         fused = quality.fuse([{"scores": good}, {"scores": {dim: 70 for dim in quality.DIMENSIONS}}])
@@ -100,10 +128,10 @@ class QualityTest(unittest.TestCase):
             self.assertEqual([row["chapter_id"] for row in second["chapters"]], [3])
             self.assertFalse(second["truncated"])
             original = quality._chapter_text
-            def flaky(project_arg, chapter_arg):
-                if int(chapter_arg) == 2:
-                    raise quality.QualityError("chapter_missing", status=404)
-                return original(project_arg, chapter_arg)
+            def flaky(path):
+                if path.name.startswith("第2章"):
+                    raise FileNotFoundError(path)
+                return original(path)
             with mock.patch.object(quality, "_chapter_text", side_effect=flaky):
                 board = quality.dashboard(book)
             verdicts = {row["chapter_id"]: row["verdict"] for row in board["chapters"]}

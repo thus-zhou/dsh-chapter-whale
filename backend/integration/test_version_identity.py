@@ -1,11 +1,15 @@
 """v0.8 版本身份、标题指纹与原始字节恢复契约。"""
+import errno
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from integration import chapter_versions as cv
+from integration import version_history
 
 
 def make_project(folder):
@@ -32,6 +36,36 @@ class VersionIdentityTest(unittest.TestCase):
             self.assertEqual(result["state"], "committed")
             self.assertEqual(result["version_id"], meta["version_id"])
 
+    def test_interrupted_commit_does_not_claim_another_operations_identical_body(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            first = cv.write_chapter(project, 1, "旧正文。\n", title="开端", op_id="initial", allow_new=True)
+            with patch.object(cv, "_write_chapter_bytes", side_effect=RuntimeError("fixture stops before body")):
+                with self.assertRaisesRegex(RuntimeError, "fixture stops before body"):
+                    cv.write_chapter(project, 1, "相同正文。\n", title="旧操作的标题", op_id="stalled",
+                                     expected_sha256=first["content_sha256"])
+            owner = cv.write_chapter(project, 1, "相同正文。\n", title="新操作的标题", op_id="actual-owner",
+                                     expected_sha256=first["content_sha256"])
+            cv.reconcile_title(project, 1, op_id="actual-owner")
+            result = cv.recover_pending(project, op_id="stalled")[0]
+            self.assertEqual((result["state"], result["reason"]), ("conflict", "current_version_changed"))
+            self.assertEqual(cv.current_version(project, 1)["version_id"], owner["version_id"])
+            self.assertEqual(cv.chapter_path(project, 1).name, "第1章-新操作的标题.md")
+
+    def test_interrupted_same_body_title_change_recovers_from_its_original_version(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            first = cv.write_chapter(project, 1, "原正文。\n", title="原名", op_id="initial", allow_new=True)
+            with patch.object(cv, "_write_chapter_bytes", side_effect=RuntimeError("fixture stops before body")):
+                with self.assertRaisesRegex(RuntimeError, "fixture stops before body"):
+                    cv.write_chapter(project, 1, "原正文。\n", title="新名", op_id="rename",
+                                     expected_sha256=first["content_sha256"])
+            result = cv.recover_pending(project, op_id="rename")[0]
+            self.assertEqual(result["state"], "committed")
+            self.assertEqual(cv.chapter_path(project, 1).name, "第1章-新名.md")
+            self.assertEqual(cv.current_version(project, 1)["op_id"], "rename")
+            self.assertNotEqual(cv.current_version(project, 1)["version_id"], first["version_id"])
+
     def test_title_only_change_creates_new_version_id(self):
         with tempfile.TemporaryDirectory() as folder:
             project = make_project(folder)
@@ -44,6 +78,74 @@ class VersionIdentityTest(unittest.TestCase):
             self.assertEqual(new_meta["title"], "新标题")
             self.assertEqual(cv.load_index(project)["chapters"]["1"]["current"], first["content_sha256"])
             self.assertEqual(cv.current_version(project, 1)["version_id"], new_meta["version_id"])
+
+    def test_restore_backs_up_the_title_of_an_externally_renamed_chapter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            cv.write_chapter(project, 1, "第一版\n", op_id="first", title="原题", allow_new=True)
+            first = cv.current_version(project, 1)
+            cv.write_chapter(project, 1, "当前正文\n", op_id="current", title="原题")
+            current = cv.current_version(project, 1)
+            original = cv.chapter_path(project, 1)
+            original.rename(original.with_name("第1章-手工改名.md"))
+
+            restored = version_history.restore(project, 1, first["version_id"], op_id="restore-first")
+            self.assertEqual(restored["backup_version_id"], current["sha256"])
+            self.assertIn("手工改名", [row["title"] for row in cv.list_versions(project, 1)])
+            backup = cv.read_version(project, 1, restored["backup_version_uid"])
+            self.assertNotEqual(backup["meta"]["version_id"], current["version_id"])
+            self.assertEqual(backup["meta"]["title"], "手工改名")
+            self.assertEqual(backup["text"], "当前正文\n")
+
+            again = version_history.restore(project, 1, restored["backup_version_uid"], op_id="restore-backup")
+            self.assertEqual(again["status"], "restored")
+            self.assertEqual(cv.chapter_path(project, 1).name, "第1章-手工改名.md")
+            self.assertEqual(cv.read_version(project, 1)["text"], "当前正文\n")
+
+    def test_pending_body_cannot_replay_over_a_newer_title_only_save(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            cv.write_chapter(project, 1, "初稿\n", title="原标题", op_id="initial", allow_new=True)
+            with patch.object(cv, "_write_chapter_bytes", side_effect=OSError("fixture interrupted")):
+                with self.assertRaisesRegex(OSError, "fixture interrupted"):
+                    cv.write_chapter(project, 1, "待续正文\n", title="旧操作标题", op_id="stalled")
+            cv.write_chapter(project, 1, "初稿\n", title="作者新标题", op_id="author-title")
+            cv.reconcile_title(project, 1, op_id="author-title")
+            latest = cv.current_version(project, 1)
+
+            result, = cv.recover_pending(project, op_id="stalled")
+            self.assertEqual((result["state"], result.get("reason")), ("conflict", "current_version_changed"))
+            self.assertEqual(cv.current_version(project, 1)["version_id"], latest["version_id"])
+            self.assertEqual(cv.chapter_path(project, 1).name, "第1章-作者新标题.md")
+            self.assertEqual(cv.read_version(project, 1)["text"], "初稿\n")
+
+    def test_case_only_title_is_applied_to_the_filename(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            cv.write_chapter(project, 1, "正文\n", title="Title", op_id="first", allow_new=True)
+            cv.commit_raw_bytes(project, 1, b"body\n", title="title", op_id="case-change")
+            result = cv.reconcile_title(project, 1, op_id="case-change")
+            self.assertEqual(result["status"], "ok")
+            self.assertTrue(result["title_renamed"])
+            self.assertEqual([path.name for path in (project / "正文").iterdir()], ["第1章-title.md"])
+
+    @unittest.skipIf(os.name == "nt", "Windows uses an exclusive rename without hard links")
+    def test_unsupported_hard_link_does_not_fall_back_to_overwriting_rename(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            cv.write_chapter(project, 1, "正文\n", title="原名", op_id="first", allow_new=True)
+            cv.commit_raw_bytes(project, 1, b"body\n", title="新名", op_id="restore-new")
+            source = cv.chapter_path(project, 1)
+            target = source.with_name("第1章-新名.md")
+            with (patch.object(cv.os, "link", side_effect=OSError(errno.ENOTSUP, "fixture no hard links")),
+                  patch.object(cv.transaction_journal, "_rename_posix_exclusive", return_value=False)):
+                with patch.object(cv.os, "replace", wraps=os.replace) as replace:
+                    result = cv.reconcile_title(project, 1, op_id="restore-new")
+            self.assertEqual(result["status"], "partial")
+            self.assertTrue(cv._load_commit(project, "restore-new")["title_pending"])
+            self.assertFalse(any(call.args[1] == target for call in replace.call_args_list))
+            self.assertEqual(source.read_bytes(), b"body\n")
+            self.assertFalse(target.exists())
 
     def test_version_fingerprint_and_title_digest(self):
         with tempfile.TemporaryDirectory() as folder:

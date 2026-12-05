@@ -244,7 +244,12 @@ class VersionStoreSymlinkTest(unittest.TestCase):
             store.mkdir()
             outside = Path(folder) / 'outside'
             outside.mkdir()
-            os.symlink(outside, store / 'objects')
+            try:
+                os.symlink(outside, store / 'objects')
+            except (OSError, NotImplementedError) as error:
+                if isinstance(error, OSError) and getattr(error, 'winerror', None) != 1314:
+                    raise
+                self.skipTest("当前环境不能创建符号链接")
             with self.assertRaises(cv.VersionConflict) as caught:
                 cv.commit_raw_bytes(project, 1, b'body\n', title='开端', op_id='symlink-objects')
             self.assertEqual(caught.exception.args[0], 'unsafe_version_store')

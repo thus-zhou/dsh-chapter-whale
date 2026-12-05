@@ -3,9 +3,12 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -69,6 +72,21 @@ class Base(unittest.TestCase):
         return created
 
 
+class StandaloneOriginPlanTest(Base):
+    def test_plan_can_import_backend_without_pythonpath(self):
+        (self.project / ".webnovel" / "writer_receipts.json").write_text("{}", encoding="utf-8")
+        publisher = Path(__file__).resolve().parents[1] / "fanqie_auto_publish"
+        program = (
+            "import sys; from publication_safety import validate_origin_plan; "
+            "validate_origin_plan({'schema': 1, 'project': sys.argv[1], 'book': 'fixture', "
+            "'account': 'local', 'chapters': []}, [], 'fixture', 'local')"
+        )
+        completed = subprocess.run([sys.executable, "-E", "-B", "-X", "utf8", "-c", program,
+                                    str(self.project)], cwd=publisher, capture_output=True,
+                                   text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+
 class CapabilityTest(Base):
     def test_two_platforms_and_unknown_is_refused(self):
         rows = {row["platform"]: row for row in pub.capabilities()}
@@ -99,8 +117,62 @@ class CapabilityTest(Base):
         self.assertEqual(target["account"], "qm-acc")
         self.assertEqual(target["platform_book_id"], "qm-9")
 
+    def test_publishing_registries_reject_a_linked_workspace(self):
+        outside = Path(self.temp.name) / "elsewhere"
+        outside.mkdir()
+        workspace = pub.workspace(self.project)
+        if os.name == "nt":
+            result = subprocess.run(["cmd", "/c", "mklink", "/J", str(workspace), str(outside)],
+                                    capture_output=True)
+            if result.returncode:
+                self.skipTest("无法创建 Windows 目录联接")
+            self.addCleanup(workspace.rmdir)
+        else:
+            try:
+                workspace.symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(str(error))
+        for read in (pub.load_targets, pub.load_bindings, pub.load_authorizations):
+            with self.subTest(registry=read.__name__), self.assertRaises(pub.PublishError):
+                read(self.project)
+        with self.assertRaises(pub.PublishError):
+            pub.set_target_platform(self.project, "qimao")
+        self.assertEqual(list(outside.iterdir()), [])
+
 
 class ExportTest(Base):
+    def test_export_rejects_a_conflicting_chapter_heading(self):
+        with self.assertRaisesRegex(pub.PublishError, "章号"):
+            pub.format_chapter(2, "第1章 潮声", BODY, platform="qimao")
+
+    def test_export_rebuilds_a_bad_manifest_and_preserves_its_source_bytes(self):
+        folder = pub.namespace(self.project, "qimao", account="acc",
+                               platform_book_id="b-1") / pub.EXPORT_DIR
+        folder.mkdir(parents=True)
+        manifest = folder / "manifest.json"
+        manifest.write_text("{malformed", encoding="utf-8")
+        chapter = folder / "第0002章.txt"
+        chapter.write_text("之前的导出", encoding="utf-8")
+        result = pub.export_chapter(self.project, platform="qimao", chapter=1, title=TITLE,
+                                    body=BODY, account="acc", platform_book_id="b-1")
+        self.assertEqual(result["status"], "exported")
+        self.assertEqual(chapter.read_text(encoding="utf-8"), "之前的导出")
+        self.assertTrue(json.loads(manifest.read_text(encoding="utf-8"))["corrupt"])
+        backups = list(folder.glob("manifest.corrupt-*.json"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(encoding="utf-8"), "{malformed")
+
+    def test_parallel_exports_keep_both_entries_in_the_manifest(self):
+        def export(chapter):
+            return pub.export_chapter(self.project, platform="qimao", chapter=chapter,
+                                      title=TITLE, body=BODY, account="acc", platform_book_id="b-1")
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(export, (1, 2)))
+        self.assertEqual([result["status"] for result in results], ["exported", "exported"])
+        listing = pub.exports(self.project, platform="qimao", account="acc", platform_book_id="b-1")
+        self.assertEqual([item["chapter"] for item in listing["items"]], [1, 2])
+
     def test_export_writes_file_and_manifest_without_uploading(self):
         result = pub.export_chapter(self.project, platform="qimao", chapter=2,
                                     title=TITLE, body=BODY, account="qm-acc",
@@ -306,6 +378,40 @@ class SubmitTest(Base):
                                     title=TITLE, body=BODY)
         self.assertEqual(result["status"], "unknown")
         self.assertIn("未确认接收", result["reason"])
+
+    def test_abandoned_intent_has_one_owner_when_two_publishers_retry(self):
+        identity = {"platform": "fanqie", "account": "acc", "platform_book_id": "b-1", "chapter": 1}
+        pub.register_adapter("fanqie", Adapter(raises=TimeoutError("离线替身")))
+        request = dict(identity, title=TITLE, body=BODY)
+        self.assertEqual(pub.submit_chapter(self.project, **request)["status"], "unknown")
+        body_sha256 = pub.format_chapter(1, TITLE, BODY, platform="fanqie")["sha256"]
+        pub.reconcile(self.project, **identity, body_sha256=body_sha256, resolution="abandoned",
+                      note="确认平台没有发布", evidence="离线替身回执")
+        adapter = Adapter()
+        pub.register_adapter("fanqie", adapter)
+        snapshot_read = threading.Event()
+        proceed = threading.Event()
+        load_intent = pub._read_ledger_strict
+
+        def wait_after_read(*args):
+            entry = load_intent(*args)
+            if not snapshot_read.is_set():
+                snapshot_read.set()
+                if not proceed.wait(10):
+                    raise TimeoutError("等待测试中的第二个写入者")
+            return entry
+
+        with patch.object(pub, "_read_ledger_strict", side_effect=wait_after_read), \
+                ThreadPoolExecutor(max_workers=1) as threads:
+            first = threads.submit(pub.submit_chapter, self.project, **request)
+            try:
+                self.assertTrue(snapshot_read.wait(10))
+                second = pub.submit_chapter(self.project, **request)
+            finally:
+                proceed.set()
+            self.assertEqual(first.result(timeout=10)["status"], "accepted")
+        self.assertEqual(second["status"], "duplicate")
+        self.assertEqual(len(adapter.calls), 1)
 
     def test_body_mismatch_is_visible(self):
         adapter = Adapter(echo="f" * 64)

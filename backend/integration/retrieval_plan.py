@@ -296,7 +296,7 @@ def search(project, chapter, query="", **kwargs):
     except (OSError, ValueError) as exc:
         if isinstance(exc, ValueError) and "章号" in str(exc):
             raise
-        fallback = plan(project, chapter, query, trace=False, **{**kwargs, "budget": kwargs.get("budget")})
+        fallback = plan(project, chapter, query, **{**kwargs, "trace": False})
         fallback["fallback"] = {"reason": "index_unavailable", "detail": str(exc)[:120]}
         fallback["mode"] = "text_fallback"
         return fallback

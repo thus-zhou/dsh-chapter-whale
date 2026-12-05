@@ -175,7 +175,8 @@ def reverse_index(project, chapter_limit=None):
             entry["uses"].append({"chapter": use_chapter, "state": state})
         elif state in ("located", "confirmed"):
             for item in entry["uses"]:
-                if item["chapter"] == use_chapter and item["state"] not in ("located", "confirmed"):
+                if item["chapter"] == use_chapter and (state == "confirmed"
+                                                       or item["state"] not in ("located", "confirmed")):
                     item["state"] = state
     return index
 
@@ -216,12 +217,13 @@ def metrics(project, fixture=None):
                 for chapter in row.get("use_chapters") or []}
     found = {(int(source), int(entry["chapter"])) for source, bucket in index.items()
              for entry in bucket.values() for entry in entry["uses"] if entry["state"] in ("located", "confirmed")}
-    # 精确率只在该夹具声明的依赖上算：没被标注的「使用」既不算对也不算错。
+    # 只统计夹具标注的依赖和干扰项，未标注的使用不计分。
     judged = expected & found
-    wrong = {(int(row["source_chapter"]), int(row["chapter"])) for row in distractors} & judged
+    negatives = {(int(row["source_chapter"]), int(row["chapter"])) for row in distractors} - expected
+    wrong = negatives & found
     report.update(samples=len(expected),
-                  precision=round((len(judged) - len(wrong)) / len(judged), 3) if judged else None,
-                  precision_scope="仅标注依赖",
+                  precision=round(len(judged) / (len(judged) + len(wrong)), 3) if judged or wrong else None,
+                  precision_scope="仅标注依赖和干扰项",
                   recall=round(len(judged) / len(expected), 3) if expected else None,
                   found_total=len(found),
                   missed=sorted(f"{source}->{chapter}" for source, chapter in expected - found),

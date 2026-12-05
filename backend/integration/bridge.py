@@ -33,7 +33,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fanqie_auto_publish.publication_safety import (
-    PublicationBlocked, account_lock, atomic_json, creative_contract_hash, digest_file, file_lock, review_eligible, body_digest,
+    PublicationBlocked, account_lock, atomic_json, chapter_text_paths, creative_contract_hash, digest_file, file_lock, review_eligible, body_digest,
     journal_path, queue_lock, read_json_strict, valid_receipt,
 )
 from integration import publication_state
@@ -258,23 +258,30 @@ def title_from_content(content: str, chapter_id: int) -> str:
     return ""
 
 
-def iter_source_chapters(project_root: Path) -> Iterable[Tuple[Path, int, str, str]]:
+def _source_chapter_snapshots(project_root: Path) -> Iterable[Tuple[Path, int, str, str, str]]:
+    """Read each chapter once so the title, text and checksum describe the same bytes."""
     chapters_dir = project_root / "正文"
     if not chapters_dir.is_dir():
         raise FileNotFoundError(f"项目没有找到正文目录：{chapters_dir}")
-    files = sorted(chapters_dir.glob("*.md"), key=lambda path: path.name.casefold())
     parsed_files: List[Tuple[Path, int, str]] = []
-    for path in files:
+    for path in chapters_dir.iterdir():
+        if path.suffix.lower() != ".md" or path.is_symlink() or not path.is_file():
+            continue
         parsed = parse_chapter_name(path.name)
         if not parsed:
             continue
         chapter_id, title = parsed
-        content = path.read_text(encoding="utf-8-sig")
-        title = title or title_from_content(content, chapter_id)
         parsed_files.append((path, chapter_id, title))
     parsed_files.sort(key=lambda item: (item[1], item[0].name.casefold()))
     for path, chapter_id, title in parsed_files:
-        yield path, chapter_id, title, path.read_text(encoding="utf-8-sig")
+        raw = path.read_bytes()
+        content = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+        yield path, chapter_id, title or title_from_content(content, chapter_id), content, hashlib.sha256(raw).hexdigest()
+
+
+def iter_source_chapters(project_root: Path) -> Iterable[Tuple[Path, int, str, str]]:
+    for path, chapter_id, title, content, _ in _source_chapter_snapshots(project_root):
+        yield path, chapter_id, title, content
 
 
 def markdown_to_plaintext(content: str, chapter_id: int = 0) -> str:
@@ -336,19 +343,29 @@ def archived_chapters(book_dir: Path) -> Dict[int, Path]:
     result: Dict[int, Path] = {}
     if not book_dir.is_dir():
         return result
-    for path in sorted(book_dir.rglob("*.txt"), key=lambda item: str(item).casefold()):
+    paths = chapter_text_paths(book_dir, recursive=True)
+    for path in sorted(paths, key=lambda item: str(item).casefold()):
         chapter_id = _chapter_number_from_txt(path)
         if chapter_id is not None:
-            if chapter_id in result:
-                raise ValueError("同章号存在多个队列或归档文件")
             if path.is_symlink() or book_dir.resolve() not in path.resolve().parents:
                 raise ValueError("不安全的章节路径")
+            if chapter_id in result:
+                raise ValueError("同章号存在多个队列或归档文件")
             result[chapter_id] = path
     return result
 
 
 def queued_chapters(book_dir: Path) -> Dict[int, Path]:
     return archived_chapters(book_dir)
+
+
+def _archive_matches_body(path: Path, receipt: Dict[str, Any], body: str) -> bool:
+    try:
+        raw = path.read_bytes()
+        text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    except (OSError, UnicodeError):
+        return False
+    return hashlib.sha256(raw).hexdigest() == receipt.get("file_sha256") and text == body
 
 
 def _record_for_book(manifest: Dict[str, Any], safe_book: str, display_name: str, project_root: Path) -> Dict[str, Any]:
@@ -416,6 +433,30 @@ def _record_staged_receipts(project_root: Path, book: str,
     return recorded
 
 
+def _published_archive(item: Dict[str, Any], book: str, account: str, folder: str,
+                       expected_sha256: str) -> Optional[Tuple[Path, Dict[str, Any]]]:
+    raw_path = item.get("archive_path")
+    chapter = item.get("chapter_id")
+    if (item.get("state") != "platform_confirmed" or item.get("archived") is not True
+            or type(chapter) is not int or chapter < 1 or not isinstance(raw_path, str) or not raw_path
+            or not isinstance(book, str) or not book or not folder or safe_dir_name(folder) != folder
+            or not expected_sha256 or item.get("file_sha256") != expected_sha256):
+        return None
+    archive = Path(raw_path)
+    root = UPLOADED_ROOT / folder
+    try:
+        if (not archive.is_absolute() or root.is_symlink() or archive.is_symlink()
+                or journal_path(archive).is_symlink() or not archive.is_file()
+                or root.resolve() not in archive.resolve().parents):
+            return None
+        receipt = valid_receipt(archive, book, chapter, account)
+    except (OSError, ValueError, PublicationBlocked):
+        return None
+    if not receipt or receipt.get("file_sha256") != expected_sha256:
+        return None
+    return archive, receipt
+
+
 def _record_published_receipts(plan: Dict[str, Any], report: Dict[str, Any],
                                account: Optional[str]) -> List[Dict[str, Any]]:
     """发布器明确确认并归档后，把 published_sha256 写回来源项目（E-01）。
@@ -426,6 +467,9 @@ def _record_published_receipts(plan: Dict[str, Any], report: Dict[str, Any],
     project = str(plan.get("project") or "")
     if not project:
         return []
+    identity = str(account or "legacy-root")
+    book = plan.get("book")
+    folder = str(plan.get("queue_book") or "")
     sources: Dict[int, Dict[str, Any]] = {}
     for item in plan.get("chapters", []):
         if isinstance(item, dict):
@@ -445,13 +489,17 @@ def _record_published_receipts(plan: Dict[str, Any], report: Dict[str, Any],
         source = sources.get(chapter)
         if source is None:
             continue
+        archive = _published_archive(item, book, identity, folder, source.get("file_sha256"))
+        if archive is None:
+            recorded.append({"chapter": chapter, "recorded": False, "reason": "archive_evidence_mismatch"})
+            continue
+        path, evidence = archive
         try:
             outcome = publication_state.record_published(
                 project, chapter,
                 content_sha256=str(source.get("source_sha256") or ""),
-                platform="fanqie", account=str(account or "legacy-root"),
-                source="legacy_publish",
-                evidence=str(item.get("archive_path") or ""))
+                platform="fanqie", account=identity, at=evidence["verified_at"],
+                source="legacy_publish", evidence=str(path))
         except Exception as error:  # noqa: BLE001 - 平台已确认，回执失败不回滚
             outcome = {"recorded": False, "reason": type(error).__name__}
         recorded.append({"chapter": chapter, **outcome})
@@ -529,35 +577,41 @@ def stage_project(
     skipped: List[Dict[str, Any]] = []
     conflicts: List[Dict[str, Any]] = []
     invalid: List[Dict[str, Any]] = []
+    sources = list(_source_chapter_snapshots(project_root))
     # Check all filenames before writing any files in a potentially mixed batch.
-    for _, number, title, _ in iter_source_chapters(project_root):
+    for _, number, title, _, _ in sources:
         output_filename(number, title)
 
-    sources = list(iter_source_chapters(project_root))
     ids = [item[1] for item in sources]
     if len(set(ids)) != len(ids):
         raise ValueError("源项目中同章号对应多个文件")
-    for source, chapter_id, title, markdown in sources:
+    for source, chapter_id, title, markdown, source_sha256 in sources:
         if not _select_ids(chapter_id, selected_ids, start, end):
             continue
+        body = markdown_to_plaintext(markdown, chapter_id)
         if chapter_id in archived and not include_published:
-            valid = valid_receipt(archived[chapter_id], display_name, chapter_id)
+            archive = archived[chapter_id]
+            valid = valid_receipt(archive, display_name, chapter_id, record.get("account") or None)
             item = {
                 "chapter_id": chapter_id,
                 "source": str(source),
                 "status": "published" if valid else "archive_unverified",
-                "uploaded_path": str(archived[chapter_id]),
+                "uploaded_path": str(archive),
             }
-            if valid:
+            if valid and valid.get("title") and valid["title"] != title:
+                item["publication_state"] = {"recorded": False, "reason": "archive_title_mismatch"}
+            elif valid and not _archive_matches_body(archive, valid, body):
+                item["publication_state"] = {"recorded": False, "reason": "archive_body_mismatch"}
+            elif valid and not dry_run:
                 # Upgrade/backfill: 0.7.5 published chapters only have an
                 # uploaded archive, not writer_receipts publication fields.
                 # Record the verified archive before skipping it so delete/
                 # split/merge stay protected after upgrade (E-01B).
                 try:
                     item["publication_state"] = publication_state.record_published(
-                        project_root, chapter_id, content_sha256=digest_file(source),
-                        platform="fanqie", account=str(record.get("account") or ""),
-                        source="archive_backfill", evidence=str(archived[chapter_id]))
+                        project_root, chapter_id, content_sha256=source_sha256,
+                        platform="fanqie", account=valid["account"], at=valid["verified_at"],
+                        source="archive_backfill", evidence=str(archive))
                 except Exception as exc:  # noqa: BLE001 - diagnostics only
                     item["publication_state"] = {"recorded": False,
                                                  "reason": type(exc).__name__}
@@ -568,7 +622,6 @@ def stage_project(
             skipped.append(item)
             continue
 
-        body = markdown_to_plaintext(markdown, chapter_id)
         if not body.strip():
             item = {"chapter_id": chapter_id, "source": str(source), "status": "empty"}
             invalid.append(item)
@@ -601,7 +654,7 @@ def stage_project(
             "source_relative": str(source.relative_to(project_root)),
             "destination": str(destination),
             "sha256": content_hash,
-            "source_sha256": digest_file(source),
+            "source_sha256": source_sha256,
         }
 
         if existing_path is not None:
@@ -789,7 +842,7 @@ def find_queue_book(book: str) -> Tuple[int, str, Path]:
     candidates: List[Tuple[str, Path]] = []
     if QUEUE_ROOT.is_dir():
         for path in sorted(QUEUE_ROOT.iterdir(), key=lambda item: item.name.casefold()):
-            if path.is_dir() and list(path.glob("*.txt")):
+            if chapter_text_paths(path):
                 candidates.append((path.name, path))
     wanted = book.strip()
     safe_wanted = safe_dir_name(wanted)
@@ -835,13 +888,13 @@ def validate_queue_origin(book: str, project: Optional[Path] = None,
     receipts = read_json_strict(receipt_path) if receipt_path.exists() else {}
     if not isinstance(receipts, dict):
         raise ValueError("审查回执损坏")
-    sources = list(iter_source_chapters(origin))
+    sources = list(_source_chapter_snapshots(origin))
     contract_hash = creative_contract_hash(origin)
     source_map = {}
-    for source, number, title, markdown in sources:
+    for source, number, title, markdown, source_sha256 in sources:
         if number in source_map:
             raise ValueError("源项目同章号不唯一")
-        source_map[number] = (source, title, markdown)
+        source_map[number] = (source, title, markdown, source_sha256)
     chapters = []
     for number, queued in sorted(queued_chapters(queue).items()):
         if chapter_filter is not None and number not in chapter_filter:
@@ -851,7 +904,9 @@ def validate_queue_origin(book: str, project: Optional[Path] = None,
         item = record.get("chapters", {}).get(str(number), {})
         if number not in source_map or not isinstance(item, dict):
             raise ValueError("待发章节缺少唯一来源")
-        source, title, markdown = source_map[number]
+        source, title, markdown, source_sha256 = source_map[number]
+        if digest_file(source) != source_sha256:
+            raise ValueError("核对期间正文已变更，请重新读取待发来源")
         receipt = receipts.get(str(number), {})
         review = receipt.get("review", {}) if isinstance(receipt, dict) else {}
         if not reconcile_only and isinstance(receipt, dict) and receipt.get("publish_pending"):
@@ -860,12 +915,12 @@ def validate_queue_origin(book: str, project: Optional[Path] = None,
             raise ValueError("该章有结果不明的平台写入，请先对账再发布")
         if not reconcile_only:
             world_check = publication_state.world_facts_binding(
-                origin, number, content_sha256=digest_file(source))
+                origin, number, content_sha256=source_sha256)
             if not world_check.get("ok"):
                 raise ValueError("该章存在未解决的世界观事实冲突，请先确认或修复后再发布")
         if not (review_eligible(review,body_digest(markdown),origin,number) and
                 receipt.get("destination") == str(source.resolve()) and
-                receipt.get("sha256") == digest_file(source) and
+                receipt.get("sha256") == source_sha256 and
                 qualification_contract_matches(origin,number,receipt,contract_hash)):
             raise ValueError("待发内容未通过与源文件及当前创作约定绑定的审查，请重新审查")
         body = markdown_to_plaintext(markdown, number)
@@ -897,10 +952,13 @@ def validate_queue_origin(book: str, project: Optional[Path] = None,
         elif reconcile_only:
             # 队列章节没有任何 journal = 从未尝试提交，不是待核对对象。
             continue
+        quality = {} if reconcile_only else publication_state.quality_advisory(
+            origin, number, content_sha256=source_sha256)
+        if quality.get("available") is False:
+            raise ValueError(f"第{number}章质量审查记录暂不可读，恢复后再提交")
         chapters.append({"chapter_id": number, "filename": queued.name, "source": str(source.resolve()),
-                         "source_sha256": digest_file(source), "file_sha256": digest_file(queued),"review_status":review.get("review_decision"),
-                         "quality": ({} if reconcile_only else publication_state.quality_advisory(
-                             origin, number, content_sha256=digest_file(source)))})
+                         "source_sha256": source_sha256, "file_sha256": digest_file(queued),
+                         "review_status": review.get("review_decision"), "quality": quality})
     if not chapters:
         raise ValueError("没有需要只读核对的提交记录" if reconcile_only else "没有待发章节")
     binding=read_json(origin/".webnovel"/"platform_binding.json",{})
@@ -936,15 +994,24 @@ def latest_publish_report(book: str, account: Optional[str] = None) -> Dict[str,
     pointer = FANQIE_ROOT / ".publication" / "reports" / (_report_key(book, account) + ".latest.json")
     index = read_json_strict(pointer)
     report = read_json_strict(Path(index["report_path"]))
-    if report.get("requested_book") != book or report.get("account") != (account or "legacy-root"):
+    identity = account or "legacy-root"
+    if not isinstance(report, dict) or report.get("requested_book") != book or report.get("account") != identity:
         raise ValueError("发布报告目标不匹配")
-    chapters = report.get("chapters", [])
-    verified = report.get("exit_code") == 0 and bool(chapters) and report.get("confirmed_count") == len(chapters)
-    for item in chapters:
-        path = Path(item.get("archive_path", ""))
-        verified = verified and item.get("state") == "platform_confirmed" and item.get("archived") is True and path.is_file()
-        if verified:
-            verified = valid_receipt(path, report.get("book"), item.get("chapter_id"), report.get("account")) is not None
+    chapters = report.get("chapters")
+    plan_rows = report.get("plan_chapters")
+    planned = {row["chapter_id"]: row.get("file_sha256") for row in plan_rows
+               if isinstance(row, dict) and type(row.get("chapter_id")) is int} if isinstance(plan_rows, list) else {}
+    folder = str(report.get("queue_book") or safe_dir_name(report.get("book")))
+    verified = (report.get("exit_code") == 0 and isinstance(chapters, list) and bool(chapters)
+                and report.get("confirmed_count") == len(chapters)
+                and all(isinstance(item, dict) and type(item.get("chapter_id")) is int for item in chapters)
+                and ("plan_chapters" not in report or len(planned) == len(chapters)))
+    if verified:
+        chapter_ids = {item["chapter_id"] for item in chapters}
+        verified = len(chapter_ids) == len(chapters) and (not planned or chapter_ids == planned.keys()) and all(_published_archive(
+            item, report.get("book"), identity, folder,
+            planned.get(item["chapter_id"]) if planned else item.get("file_sha256")) is not None
+            for item in chapters)
     return {**report, "report_path": index["report_path"], "verified_success": bool(verified)}
 
 
@@ -1046,6 +1113,9 @@ def run_publish(
         """把已确认并归档的章节写回回执；超时/异常分支也必须调用（E-01E）。"""
         if plan is None or not isinstance(source_report, dict):
             return []
+        source_report["queue_book"] = plan["queue_book"]
+        source_report["plan_chapters"] = [
+            {"chapter_id": item["chapter_id"], "file_sha256": item["file_sha256"]} for item in plan["chapters"]]
         try:
             receipts = _record_published_receipts(plan, source_report, identity)
         except Exception as error:  # noqa: BLE001 - 平台写入已发生，回执失败只记诊断

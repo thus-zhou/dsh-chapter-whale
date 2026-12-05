@@ -969,7 +969,11 @@ class RecipientInput(BaseModel):
     secret: str | None = Field(default=None, max_length=512)
 
 
-class ScheduleBufferInput(BaseModel):
+class ScheduleActionInput(BaseModel):
+    expected_target: tuple[str, str, str] | None = None
+
+
+class ScheduleBufferInput(ScheduleActionInput):
     schedule_buffer: dict = Field(default_factory=dict)
     # 乐观并发：带上客户端看到的台账版本（revision 更强；updated_at 兼容旧客户端）。
     # 两者都没带表示“不申领租约”，允许写入；带了就必须对上，落后即 409。
@@ -977,7 +981,7 @@ class ScheduleBufferInput(BaseModel):
     expected_revision: int | None = Field(default=None, ge=0)
 
 
-class ScheduleCapabilityInput(BaseModel):
+class ScheduleCapabilityInput(ScheduleActionInput):
     observed_at: str | None = Field(default=None, max_length=64)
     source: str = Field(default="", max_length=200)
     evidence: str = Field(default="", max_length=2000)
@@ -989,8 +993,15 @@ class ScheduleCapabilityInput(BaseModel):
     max_scheduled: int | None = Field(default=None, ge=0, le=500)
     max_chapters_per_day: int | None = Field(default=None, ge=0, le=200)
 
+    @field_validator('lead_time_minutes', 'max_scheduled', 'max_chapters_per_day', mode='before')
+    @classmethod
+    def require_numeric_limit(cls, value):
+        if type(value) is bool:
+            raise ValueError('排期限额必须是数字')
+        return value
 
-class ScheduleReconcileInput(BaseModel):
+
+class ScheduleReconcileInput(ScheduleActionInput):
     """对账输入：既可用适配器回读，也可由作者粘贴/导入只读清单。"""
 
     rows: list[dict] = Field(default_factory=list)
@@ -998,7 +1009,7 @@ class ScheduleReconcileInput(BaseModel):
     source: str = Field(default="", max_length=200)
 
 
-class ScheduleResolveInput(BaseModel):
+class ScheduleResolveInput(ScheduleActionInput):
     """销账：作者确认平台没有该章，或确认要重新排。"""
 
     chapter_id: int | str
@@ -1087,7 +1098,7 @@ def _persist_ai(config):
     try:
         return secret_store.save(AI_PATH.parent, config, _write_ai_config)
     except (OSError, ValueError, secret_store.SecretCorrupt):
-        _write_ai_config(config)
+        _write_ai_config({**config, "secret_store": "plaintext-acl"})
         return {"mode": "plaintext-acl", "migrated": False, "stored": 0,
                 "detail": "凭据保护暂不可用，已保留明文配置"}
 
@@ -1140,7 +1151,7 @@ def public_ai():
             "roles":{role:{"model":config.get("roles",{}).get(role,{}).get("model",""),
                 "base_url":config.get("roles",{}).get(role,{}).get("base_url",""),
                 "key_masked":"••••••••" if config.get("roles",{}).get(role,{}).get("api_key") else ""} for role in model_roles.ROLES},
-            "credential_store":secret_store.status(AI_PATH.parent)}
+            "credential_store":secret_store.status(AI_PATH.parent, config=config)}
 
 
 def project_summary(item: dict):
@@ -1506,14 +1517,21 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
     app.add_exception_handler(Exception, unhandled_handler)
 
     @app.get("/api/health")
-    def health():
+    def health(request: Request):
         maintenance = bridge.read_json(DATA / 'maintenance.json', {})
-        return {"status": "healthy", "service": "novel-helper-manager", 'release_id':loaded_release,
+        result = {"status": "healthy", "service": "novel-helper-manager", 'release_id':loaded_release,
             'pid':os.getpid(),'startup_id':STARTUP_ID,'started_at':STARTED_AT,
             'root':str(bridge.COMBINED_ROOT.resolve()),'port':_LISTEN_PORT,
             'mode':os.getenv('CHAPTER_WHALE_SERVICE_MODE','standalone'),
             'schema_version':1, 'upgrade_guard':1,
             'maintenance':maintenance.get('state') == 'maintenance'}
+        nonce = request.query_params.get("author_probe", "")
+        token = os.environ.get("CHAPTER_WHALE_AUTHOR_TOKEN", "")
+        peer = request.client.host if request.client else ""
+        if token and re.fullmatch(r"[0-9a-f]{32}", nonce) and api_v085.is_loopback_host(peer):
+            challenge = f"chapter-whale-author-probe-v1\n{STARTUP_ID}\n{nonce}"
+            result["author_proof"] = hmac.new(token.encode("utf-8"), challenge.encode("utf-8"), hashlib.sha256).hexdigest()
+        return result
 
     device_access.install_routes(app, access, STATIC)
 
@@ -1688,9 +1706,11 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
     @app.get("/api/projects/{identity}/readers/comments")
     def readers_comments(identity: str, chapter: int = 1, limit: int = 5):
         path = Path(project(identity)["path"])
+        book = observation.current_work_id(path)
         return {"chapter": chapter,
-                "clusters": reader_metrics.cluster_comments(path, chapter, limit=max(1, min(10, limit))),
-                "trace": reader_metrics.rows_for(path, metric="comments", chapter_id=chapter)}
+                "clusters": reader_metrics.cluster_comments(path, chapter, limit=max(1, min(10, limit)),
+                                                            work_id=book),
+                "trace": reader_metrics.rows_for(path, metric="comments", chapter_id=chapter, work_id=book)}
 
     @app.post("/api/projects/{identity}/readers/comments")
     def readers_add_comments(identity: str, data: ReaderCommentInput):
@@ -1886,9 +1906,11 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
 
     @app.get("/api/projects/{identity}/publish/platforms")
     def publish_platforms(identity: str):
-        project(identity)
-        return {"platforms": publishing.capabilities(),
-                "target": publishing.target_platform(Path(project(identity)["path"]))}
+        try:
+            return {"platforms": publishing.capabilities(),
+                    "target": publishing.target_platform(Path(project(identity)["path"]))}
+        except publishing.PublishError as error:
+            return JSONResponse({"code": "invalid_publish_state", "message": str(error)}, status_code=409)
 
     @app.put("/api/projects/{identity}/publish/target")
     def publish_target(identity: str, data: PublishTargetInput):
@@ -1977,7 +1999,10 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
 
     @app.get("/api/projects/{identity}/publish/status")
     def publish_status(identity: str):
-        return publishing.status(Path(project(identity)["path"]))
+        try:
+            return publishing.status(Path(project(identity)["path"]))
+        except publishing.PublishError as error:
+            return JSONResponse({"code": "invalid_publish_state", "message": str(error)}, status_code=409)
 
     @app.get("/api/projects/{identity}/creative")
     def creative_settings(identity: str):
@@ -2565,16 +2590,21 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
     # ---- 平台排期缓冲（0.6.1） ------------------------------------------------
     from integration import platform_adapters, platform_schedule, schedule_buffer, scheduled_delivery
 
-    def _schedule_job(identity: str):
+    @app.exception_handler(schedule_buffer.ScheduleStoreConflict)
+    async def _schedule_store_conflict(request, exc):
+        return JSONResponse(status_code=409, content={"code": "stale_buffer", "message": str(exc)})
+
+    def _schedule_job(identity: str, expected_target: tuple[str, str, str] | None = None):
         job = scheduler.load_scheduler()["jobs"].get(identity)
         if not isinstance(job, dict):
             raise HTTPException(404, "任务不存在")
+        if expected_target is not None and schedule_buffer.schedule_target(job) != expected_target:
+            raise HTTPException(409, "排期目标已变更，请刷新后重试")
         return job
 
     def _schedule_context(identity: str, job):
         settings = schedule_buffer.normalize_settings(job.get("schedule_buffer"))
-        platform = str(job.get("platform") or "fanqie")
-        account, book = str(job.get("account") or ""), str(job.get("book") or "")
+        platform, account, book = schedule_buffer.schedule_target(job)
         capability = platform_schedule.capability_for(platform, account, book)
         try:
             published = scheduler._published_ids(book, account or None) if book else []
@@ -2595,11 +2625,13 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
         ctx = _schedule_context(identity, job)
         state = scheduled_delivery.state_for_job(identity, job)
         return {"job_id": identity, "settings": ctx["settings"], "platform": ctx["platform"],
+                "target": [ctx["platform"], ctx["account"], ctx["book"]],
                 "capability": ctx["capability"].get("capabilities") or {},
                 "capability_observed_at": ctx["capability"].get("observed_at", ""),
                 "capability_source": ctx["capability"].get("source", ""),
                 "capability_evidence": ctx["capability"].get("evidence", ""),
-                "review": schedule_buffer.review_items(identity, ctx["store"]),
+                "review": schedule_buffer.review_items(identity, ctx["store"],
+                                                       target=schedule_buffer.schedule_target(job)),
                 "preview": ctx["planned"], "state": state}
 
     @app.get("/api/jobs/{identity}/schedule")
@@ -2613,12 +2645,12 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
 
     @app.post("/api/jobs/{identity}/schedule/capability")
     def set_schedule_capability(identity: str, data: ScheduleCapabilityInput):
-        job = _schedule_job(identity)
-        platform = str(job.get("platform") or "fanqie")
+        job = _schedule_job(identity, data.expected_target)
+        platform, account, book = schedule_buffer.schedule_target(job)
         record = platform_schedule.record_capability({
             "platform": platform,
-            "account": str(job.get("account") or ""),
-            "book_id": str(job.get("book") or ""),
+            "account": account,
+            "book_id": book,
             "observed_at": data.observed_at or "",
             "source": data.source or "author_confirmed",
             "evidence": data.evidence,
@@ -2638,7 +2670,12 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
 
     @app.post("/api/jobs/{identity}/schedule/apply")
     def apply_schedule(identity: str, data: ScheduleBufferInput):
-        job = _schedule_job(identity)
+        with schedule_buffer.store_lock(identity):
+            return _apply_schedule(identity, data)
+
+    def _apply_schedule(identity: str, data: ScheduleBufferInput):
+        job = _schedule_job(identity, data.expected_target)
+        admitted_target = schedule_buffer.schedule_target(job)
         if scheduler.publication_mode(job) != "platform_scheduled":
             # 只存稿/立即发布任务没有排期语义；在这里建意图只会在切模式时被一次性补写。
             return JSONResponse(status_code=409, content={
@@ -2663,14 +2700,16 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
                 "updated_at": store.get("updated_at") or "",
                 "revision": int(store.get("revision") or 0)})
         try:
-            updated = scheduler.update_job(identity, {"schedule_buffer": settings})
+            updated = scheduler.update_job(identity, {"schedule_buffer": settings},
+                                           expected_schedule_target=admitted_target)
+        except scheduler.ScheduleTargetChanged as exc:
+            raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
             return JSONResponse(status_code=400, content={
                 "code": "update_rejected", "message": str(exc)[:300]})
         # 用更新后的任务重新计算，避免拿旧字段生成计划（审计 P2-2）。
-        job = _schedule_job(identity)
-        platform = str(job.get("platform") or "fanqie")
-        account, book = str(job.get("account") or ""), str(job.get("book") or "")
+        job = _schedule_job(identity, admitted_target)
+        platform, account, book = schedule_buffer.schedule_target(job)
         capability = platform_schedule.capability_for(platform, account, book)
         allowed, reason = platform_schedule.can_auto_schedule(capability)
         try:
@@ -2691,6 +2730,7 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
                 "message": "平台排期能力未证实：已保存设置，只交本地存稿候选"})
         if not settings["enabled"]:
             # 关闭补货：只保存设置，不把已有台账的 plan 覆盖成空预览（审计 P2-6）。
+            schedule_buffer.save_store(identity, store)
             return {"settings": settings, "applied": 0, "intents": len(store.get("intents") or []),
                     "preview": planned, "job": updated}
         result = schedule_buffer.apply_plan(identity, job, planned, store=store)
@@ -2711,10 +2751,11 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
     @app.post("/api/jobs/{identity}/schedule/resolve")
     def resolve_schedule(identity: str, data: ScheduleResolveInput):
         """销账：把一条“结果未知”的意图解除，否则排期会永久停写（审计 P1-4）。"""
-        _schedule_job(identity)
+        job = _schedule_job(identity, data.expected_target)
         try:
             return schedule_buffer.resolve_review(identity, data.chapter_id,
-                                                  data.resolution, note=data.note)
+                                                  data.resolution, note=data.note,
+                                                  target=schedule_buffer.schedule_target(job))
         except ValueError as exc:
             return JSONResponse(status_code=400, content={
                 "code": "invalid_resolution", "message": str(exc)[:200]})
@@ -2722,19 +2763,18 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
     @app.get("/api/jobs/{identity}/schedule/review")
     def schedule_review(identity: str):
         """只读：列出所有需要人工/对账处理的意图，界面据此给销账入口。"""
-        _schedule_job(identity)
-        return {"items": schedule_buffer.review_items(identity)}
+        job = _schedule_job(identity)
+        return {"items": schedule_buffer.review_items(identity, target=schedule_buffer.schedule_target(job))}
 
     @app.post("/api/jobs/{identity}/schedule/reconcile")
     def reconcile_schedule(identity: str, data: ScheduleReconcileInput | None = None):
-        job = _schedule_job(identity)
-        platform = str(job.get("platform") or "fanqie")
-        account, book = str(job.get("account") or ""), str(job.get("book") or "")
+        job = _schedule_job(identity, data.expected_target if data is not None else None)
+        platform, account, book = schedule_buffer.schedule_target(job)
         complete = True
         source = ""
         rows: list = []
-        if data is not None and data.rows:
-            # 没有适配器时也能对账：作者粘贴/导入的只读清单是可验证的输入。
+        if data is not None and "rows" in data.model_fields_set:
+            # 空清单也是作者提交的观察结果。省略 rows 时才从适配器回读。
             rows = list(data.rows)
             complete = bool(data.complete)
             source = str(data.source or "author_import")
@@ -2833,7 +2873,7 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
                 "outbox": notifications.list_outbox(db, state={"unknown", "failed", "dead"},
                                                     limit=50),
                 "recipients": notifications.list_recipients(db),
-                "pending": len(notifications.list_outbox(db, state={"pending", "leased"}, limit=200)),
+                "pending": notifications.pending_outbox_count(db),
             }
         finally:
             db.close()

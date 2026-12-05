@@ -68,6 +68,10 @@ class WriterRunnerTest(unittest.TestCase):
     def generate(self, **kwargs):
         return writer.generate_chapter(self.project, **kwargs)
 
+    def configure_recovery_executor(self):
+        self.loader.side_effect = None
+        self.loader.return_value = (Mock(return_value=self.executor), lambda: object())
+
     def pipeline(self, events, reviews=None, polished=None):
         self.generator_patch.stop()
         executor = Mock()
@@ -86,6 +90,16 @@ class WriterRunnerTest(unittest.TestCase):
         self.generator.assert_not_called()
         self.assertEqual(list((self.project / "正文").iterdir()), [])
         self.assertFalse((self.project / ".webnovel" / "writer.lock").exists())
+
+    def test_dry_run_validates_an_empty_placeholder_without_moving_it(self):
+        path = self.project / "正文" / "第1章-空章.md"
+        original = b" \r\n\t"
+        path.write_bytes(original)
+        result = self.generate(chapter_id=1, dry_run=True)
+        self.assertEqual((result["status"], result["chapter_id"]), ("would_generate", 1))
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse((self.project / ".webnovel" / "originals").exists())
+        self.generator.assert_not_awaited()
 
     def test_nested_and_legacy_progress_and_saved_body(self):
         self.state.write_text(json.dumps({"current_chapter": 2, "progress": {"current_chapter": 5}}),
@@ -147,6 +161,493 @@ class WriterRunnerTest(unittest.TestCase):
         self.assertEqual(state["content_sha256"], digest)
         self.assertEqual(state["review_state"]["current_version_id"], meta["version_id"])
         self.assertFalse(state["review_state"]["stale"])
+
+    def test_queued_generation_retries_after_a_prerequisite_outline(self):
+        from integration import concurrent_engine, model_roles, studio
+        from manager import worker
+
+        (self.project / "大纲" / "卷一.md").unlink()
+
+        async def plan(project, *, count, start, locked):
+            concurrent_engine.commit_checkpoint()
+            (project / "大纲" / "AI规划.md").write_text(
+                "## 第1章 标题1\n故事梗概。", encoding="utf-8")
+            return {"status": "planned"}
+
+        self.generator.side_effect = [
+            TimeoutError("provider unavailable"),
+            {"content": "第1章的正文。", "review": dict(PASS),
+                                 "revision_rounds": 0, "executor": self.executor},
+        ]
+        task = concurrent_engine.submit(self.project, {"action": "generate"})
+        with patch.object(model_roles, "load_config", return_value={"provider_schema": 1}), \
+             patch.object(studio, "plan_async", side_effect=plan) as planner:
+            worker.process_one_task(self.project, "test")
+            first = concurrent_engine.get(self.project, task["task_id"])
+            self.assertEqual(first["state"], "pending")
+            self.assertIsNone(versions.chapter_path(self.project, 1))
+            worker.process_one_task(self.project, "test")
+        self.assertEqual(concurrent_engine.get(self.project, task["task_id"])["state"], "completed")
+        self.assertIsNotNone(versions.chapter_path(self.project, 1))
+        planner.assert_awaited_once()
+
+    def test_queued_generation_requires_its_own_commit_for_recovery(self):
+        self.generate(generation_op_id="writer-task-owned")
+        with self.assertRaisesRegex(FileExistsError, "其他操作提交"):
+            self.generate(chapter_id=1, generation_op_id="writer-task-other")
+        result = self.generate(chapter_id=1, generation_op_id="writer-task-owned")
+        self.assertEqual(result["status"], "recovered")
+        self.generator.assert_awaited_once()
+
+    def test_implicit_generation_can_pick_a_new_chapter_after_a_provider_failure(self):
+        from integration import concurrent_engine
+        from manager import worker
+
+        calls = []
+
+        async def generate(project, chapter, words, revisions, scenes=0):
+            calls.append(chapter)
+            if len(calls) == 1:
+                raise TimeoutError("temporary provider failure")
+            return await self.generated(project, chapter, words, revisions, scenes)
+
+        self.generator.side_effect = generate
+        first = concurrent_engine.submit(self.project, {"action": "generate"})
+        worker.process_one_task(self.project, "test")
+        pending = concurrent_engine.get(self.project, first["task_id"])
+        self.assertEqual(pending["state"], "pending")
+        self.assertIsNone(pending["resolved_chapter_id"])
+
+        urgent = concurrent_engine.submit(self.project, {"action": "generate"}, priority="P0")
+        first_commit = worker.process_one_task(self.project, "test")
+        self.assertEqual((first_commit["task_id"], first_commit["result"]["chapter_id"]),
+                         (urgent["task_id"], 1))
+        second_commit = worker.process_one_task(self.project, "test")
+        self.assertEqual((second_commit["task_id"], second_commit["result"]["chapter_id"]),
+                         (first["task_id"], 2))
+        self.assertEqual(calls, [1, 1, 2])
+
+    def test_pending_receipt_lock_contention_can_retry_before_body_commit(self):
+        from integration import concurrent_engine
+        from manager import worker
+
+        task = concurrent_engine.submit(self.project, {"action": "generate"})
+        with patch.object(writer, "_update_receipt_locked", return_value={"recorded": False, "reason": "receipts_busy"}):
+            worker.process_one_task(self.project, "test")
+        pending = concurrent_engine.get(self.project, task["task_id"])
+        self.assertEqual(pending["state"], "pending")
+        self.assertIsNone(pending["resolved_chapter_id"])
+        self.assertIsNone(versions.chapter_path(self.project, 1))
+        self.assertEqual(worker.process_one_task(self.project, "test")["status"], "completed")
+
+    def test_queued_generation_resumes_post_save_after_a_pause(self):
+        from integration import concurrent_engine, memory_library
+        from manager import worker
+
+        task = concurrent_engine.submit(self.project, {"action": "generate"})
+        scope = "task:" + task["task_id"]
+        resumed = False
+
+        async def sync(project, _chapter, _content):
+            if not resumed:
+                concurrent_engine.pause(project, scope)
+            concurrent_engine.commit_checkpoint()
+            return {"status": "synced"}
+
+        with patch.object(memory_library, "sync_chapter", side_effect=sync):
+            first = worker.process_one_task(self.project, "test", max_attempts=1)
+            self.assertEqual(first["status"], "deferred", first)
+            item = concurrent_engine.get(self.project, task["task_id"])
+            self.assertEqual((item["state"], item["attempts"], item["resolved_chapter_id"]), ("pending", 0, 1))
+            self.assertTrue(writer.reviewed_chapters(self.project)[1]["post_save_pending"])
+            self.configure_recovery_executor()
+            concurrent_engine.resume(self.project, scope)
+            resumed = True
+            second = worker.process_one_task(self.project, "test", max_attempts=1)
+        self.assertEqual(second["status"], "completed", second)
+        self.assertNotIn("post_save_pending", writer.reviewed_chapters(self.project)[1])
+        self.generator.assert_awaited_once()
+        self.executor._apply_extraction_results.assert_awaited_once()
+        self.executor.sync_post_save_artifacts.assert_awaited_once()
+
+    def test_pause_during_entity_extraction_prevents_artifact_writes(self):
+        from integration import concurrent_engine
+        from manager import worker
+
+        task = concurrent_engine.submit(self.project, {"action": "generate"})
+        scope = "task:" + task["task_id"]
+
+        async def extract(_chapter, _content):
+            concurrent_engine.pause(self.project, scope)
+            return {"extraction": {}}
+
+        self.executor._extract_chapter_entities.side_effect = extract
+        result = worker.process_one_task(self.project, "test")
+        self.assertEqual(result["status"], "deferred", result)
+        self.executor._apply_extraction_results.assert_not_awaited()
+        self.executor.sync_post_save_artifacts.assert_not_awaited()
+
+        self.configure_recovery_executor()
+        self.executor._extract_chapter_entities.side_effect = None
+        concurrent_engine.resume(self.project, scope)
+        result = worker.process_one_task(self.project, "test")
+        self.assertEqual(result["status"], "completed", result)
+        self.executor._apply_extraction_results.assert_awaited_once()
+        self.executor.sync_post_save_artifacts.assert_awaited_once()
+
+    def test_queued_review_resumes_paused_artifacts_without_repeating_the_review(self):
+        from integration import concurrent_engine
+        from manager import worker
+
+        source = self.project / "正文" / "第1章-原稿.md"
+        source.write_text("作者手稿。\n", encoding="utf-8")
+        self.executor.execute_review = AsyncMock(return_value=PASS)
+        self.configure_recovery_executor()
+        task = concurrent_engine.submit(self.project, {"action": "review"}, chapter_id=1)
+        scope = "task:" + task["task_id"]
+
+        async def extract(_chapter, _content):
+            concurrent_engine.pause(self.project, scope)
+            return {"extraction": {}}
+
+        self.executor._extract_chapter_entities.side_effect = extract
+        first = worker.process_one_task(self.project, "test", max_attempts=1)
+        self.assertEqual(first["status"], "deferred", first)
+        item = concurrent_engine.get(self.project, task["task_id"])
+        self.assertEqual((item["state"], item["attempts"]), ("pending", 0))
+        self.executor._apply_extraction_results.assert_not_awaited()
+        self.executor.sync_post_save_artifacts.assert_not_awaited()
+        self.executor._extract_chapter_entities.side_effect = None
+        concurrent_engine.resume(self.project, scope)
+        second = worker.process_one_task(self.project, "test", max_attempts=1)
+        self.assertEqual(second["status"], "completed", second)
+        self.assertEqual(source.read_text(encoding="utf-8"), "作者手稿。\n")
+        self.executor.execute_review.assert_awaited_once()
+        self.executor._apply_extraction_results.assert_awaited_once()
+        self.executor.sync_post_save_artifacts.assert_awaited_once()
+
+    def test_following_task_repairs_the_previous_paused_chapter_before_drafting(self):
+        from integration import concurrent_engine
+        from manager import worker
+
+        first = concurrent_engine.submit(self.project, {'action': 'generate'}, chapter_id=1)['task_id']
+
+        async def extract(_chapter, _content):
+            concurrent_engine.pause(self.project, 'task:' + first)
+            return {'extraction': {}}
+
+        self.executor._extract_chapter_entities.side_effect = extract
+        self.assertEqual(worker.process_one_task(self.project, 'test')['status'], 'deferred')
+        self.assertTrue(writer.reviewed_chapters(self.project)[1]['post_save_pending'])
+        self.executor._extract_chapter_entities.side_effect = None
+        self.configure_recovery_executor()
+
+        async def verify_previous(project, chapter, words, revisions, scenes=0):
+            self.assertEqual(chapter, 2)
+            previous = writer.reviewed_chapters(self.project)[1]
+            self.assertNotIn('post_save_pending', previous)
+            self.assertTrue(previous['post_save']['rag_indexed'])
+            return await self.generated(project, chapter, words, revisions, scenes)
+
+        self.generator.side_effect = verify_previous
+        concurrent_engine.submit(self.project, {'action': 'generate'}, chapter_id=2)
+        result = worker.process_one_task(self.project, 'test')
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertIsNotNone(versions.chapter_path(self.project, 2))
+
+    def test_review_of_edited_pending_chapter_rebuilds_the_old_artifacts(self):
+        from integration import publication_state
+
+        first = self.generate()
+        writer._update_receipt_locked(self.project, 1, lambda entry: entry.update(post_save_pending=True))
+        source = Path(first['destination'])
+        source.write_text('作者修订后的正文。\n', encoding='utf-8')
+        self.executor.execute_review = AsyncMock(return_value=PASS)
+        self.configure_recovery_executor()
+        result = writer.review_existing_chapter(self.project, 1)
+        self.assertEqual(result['status'], 'reviewed')
+        self.assertEqual(self.executor.sync_post_save_artifacts.await_count, 2)
+        self.assertIn('作者修订', self.executor.sync_post_save_artifacts.await_args.args[1])
+        receipt = publication_state.chapter_receipt(self.project, 1)
+        self.assertNotIn('post_save_pending', receipt)
+        self.assertEqual(receipt['sha256'], versions.file_sha256(source))
+
+    def test_pause_after_rag_write_resumes_at_continuity(self):
+        from integration import concurrent_engine
+        from manager import worker
+
+        task = concurrent_engine.submit(self.project, {"action": "generate"})
+        scope = "task:" + task["task_id"]
+
+        async def sync(_chapter, _content, *, on_rag_saved):
+            concurrent_engine.commit_checkpoint()
+            on_rag_saved()
+            concurrent_engine.pause(self.project, scope)
+            concurrent_engine.commit_checkpoint()
+
+        self.executor.sync_post_save_artifacts.side_effect = sync
+        result = worker.process_one_task(self.project, "test")
+        self.assertEqual(result["status"], "deferred", result)
+        partial = writer.reviewed_chapters(self.project)[1]["post_save"]
+        self.assertTrue(partial["rag_indexed"])
+        self.assertFalse(partial.get("continuity_written"))
+
+        self.configure_recovery_executor()
+        self.executor._generate_continuity_summary = AsyncMock(return_value="接续状态")
+        concurrent_engine.resume(self.project, scope)
+        result = worker.process_one_task(self.project, "test")
+        self.assertEqual(result["status"], "completed", result)
+        self.assertTrue(writer.reviewed_chapters(self.project)[1]["post_save"]["continuity_written"])
+        self.executor.sync_post_save_artifacts.assert_awaited_once()
+        self.executor._apply_extraction_results.assert_awaited_once()
+
+    def test_transient_review_response_retries_with_old_approval_revoked(self):
+        from integration import concurrent_engine, publication_state
+        from manager import worker
+
+        self.generate()
+        self.loader.side_effect = None
+        self.loader.return_value = (Mock(return_value=self.executor), lambda: object())
+        self.executor.execute_review = AsyncMock(side_effect=[
+            {"success": False, "retryable": True, "failure_kind": "transport", "error": "timeout"},
+            PASS,
+        ])
+        task = concurrent_engine.submit(self.project, {"action": "review"}, chapter_id=1)["task_id"]
+        dependent = concurrent_engine.submit(self.project, {"action": "noop"}, blocked_by=[task])["task_id"]
+        result = worker.process_one_task(self.project, "test")
+        self.assertEqual(result["status"], "failed", result)
+        self.assertEqual(concurrent_engine.get(self.project, task)["state"], "pending")
+        self.assertEqual(concurrent_engine.get(self.project, dependent)["state"], "pending")
+        receipt = publication_state.chapter_receipt(self.project, 1)
+        self.assertTrue(receipt["review_pending"])
+        self.assertNotIn("review", receipt)
+        result = worker.process_one_task(self.project, "test")
+        self.assertEqual(result["status"], "completed", result)
+        self.assertNotIn("review_pending", publication_state.chapter_receipt(self.project, 1))
+
+    def test_committed_review_rejection_does_not_require_manual_recovery(self):
+        from integration import concurrent_engine, publication_state
+        from manager import worker
+
+        self.generate()
+        self.executor.execute_review = AsyncMock(return_value={
+            'success': True, 'review_decision': 'needs_revision', 'needs_revision': True,
+        })
+        self.configure_recovery_executor()
+        task = concurrent_engine.submit(self.project, {'action': 'review'}, chapter_id=1)['task_id']
+        result = worker.process_one_task(self.project, 'test', max_attempts=1)
+        self.assertEqual(result['status'], 'failed', result)
+        self.assertEqual(concurrent_engine.get(self.project, task)['state'], 'failed')
+        receipt = publication_state.chapter_receipt(self.project, 1)
+        self.assertEqual(receipt['review']['review_decision'], 'needs_revision')
+        self.assertNotIn('review_pending', receipt)
+
+    def test_paused_shared_memory_repair_does_not_complete_the_recovered_task(self):
+        from integration import concurrent_engine, memory_library
+        from manager import worker
+
+        item = concurrent_engine.submit(self.project, {'action': 'generate'}, chapter_id=1)
+        task = item['task_id']
+        dependent = concurrent_engine.submit(self.project, {'action': 'noop'}, blocked_by=[task])['task_id']
+        with patch.object(concurrent_engine, 'complete', side_effect=TimeoutError('lost completion update')):
+            first = worker.process_one_task(self.project, 'test')
+        self.assertEqual(first['status'], 'failed', first)
+        self.assertEqual(concurrent_engine.get(self.project, task)['state'], 'pending')
+        writer._update_receipt_locked(self.project, 1, lambda entry: entry['post_save'].update(
+            shared_memory={'status': 'failed'}))
+
+        async def sync(project, _chapter, _content):
+            concurrent_engine.pause(project, 'project:book')
+            concurrent_engine.commit_checkpoint()
+
+        with patch.object(memory_library, 'sync_chapter', side_effect=sync):
+            result = worker.process_one_task(self.project, 'test')
+        self.assertEqual(result['status'], 'deferred', result)
+        self.assertEqual(concurrent_engine.get(self.project, task)['state'], 'pending')
+        self.assertEqual(concurrent_engine.get(self.project, dependent)['state'], 'pending')
+        self.assertEqual(writer.reviewed_chapters(self.project)[1]['post_save']['shared_memory']['status'], 'failed')
+        self.generator.assert_awaited_once()
+
+    def test_recovered_memory_result_requires_receipt_write(self):
+        from integration import concurrent_engine, memory_library
+        from manager import worker
+
+        task = concurrent_engine.submit(self.project, {'action': 'generate'}, chapter_id=1)['task_id']
+        with patch.object(concurrent_engine, 'complete', side_effect=TimeoutError('lost completion update')):
+            self.assertEqual(worker.process_one_task(self.project, 'test')['status'], 'failed')
+        self.assertTrue(writer._update_receipt_locked(
+            self.project, 1, lambda entry: entry['post_save'].update(shared_memory={'status': 'failed'}),
+        )['recorded'])
+
+        with patch.object(memory_library, 'sync_chapter', return_value={'status': 'synced'}):
+            with patch.object(writer, '_update_receipt_locked', return_value={'recorded': False, 'reason': 'receipts_busy'}):
+                failed = worker.process_one_task(self.project, 'test')
+            self.assertEqual(failed['status'], 'failed', failed)
+            self.assertIn('receipts_busy', failed['error'])
+            self.assertEqual(concurrent_engine.get(self.project, task)['state'], 'pending')
+            self.assertEqual(writer.reviewed_chapters(self.project)[1]['post_save']['shared_memory']['status'], 'failed')
+
+            completed = worker.process_one_task(self.project, 'test')
+        self.assertEqual(completed['status'], 'completed', completed)
+        self.assertEqual(writer.reviewed_chapters(self.project)[1]['post_save']['shared_memory']['status'], 'synced')
+        self.generator.assert_awaited_once()
+
+    def test_generation_keeps_cost_context_after_body_commit(self):
+        from integration import costs
+
+        seen = []
+
+        async def sync(_chapter, _content, **_options):
+            seen.append(dict(costs.META.get()))
+            return {"rag_indexed": True, "continuity_written": True}
+
+        self.executor.sync_post_save_artifacts.side_effect = sync
+        self.generate()
+        self.assertEqual([(row["role"], row["chapter"]) for row in seen], [("B", 1)])
+
+    def test_pause_during_failed_memory_repair_does_not_consume_an_attempt(self):
+        from integration import concurrent_engine, memory_library
+        from manager import worker
+
+        self.generate()
+        writer._update_receipt_locked(self.project, 1, lambda receipt: receipt["post_save"].update(
+            {"shared_memory": {"status": "failed"}}))
+        task = concurrent_engine.submit(self.project, {"action": "generate"})
+
+        async def sync(project, _chapter, _content):
+            concurrent_engine.pause(project, "project:book")
+            concurrent_engine.commit_checkpoint()
+
+        with patch.object(memory_library, "sync_chapter", side_effect=sync):
+            result = worker.process_one_task(self.project, "test", max_attempts=1)
+        self.assertEqual(result["status"], "deferred", result)
+        self.assertEqual(concurrent_engine.get(self.project, task["task_id"])["attempts"], 0)
+        self.assertIsNone(versions.chapter_path(self.project, 2))
+
+    def test_provider_timeout_after_approved_chapter_repair_can_retry(self):
+        from integration import concurrent_engine
+        from manager import worker
+
+        prior = self.generate()
+        body = Path(prior["destination"]).read_text(encoding="utf-8-sig")
+        writer._update_receipt_locked(self.project, 1, lambda receipt: receipt.update(
+            review={"review_decision": "human_approved", "human_review_approved": True,
+                    "body_sha256": writer.body_digest(body)},
+            post_save={"status": "pending_approval"}))
+        task = concurrent_engine.submit(self.project, {"action": "generate"})
+
+        async def sync(*args, **_options):
+            concurrent_engine.commit_checkpoint()
+            return {"status": "synced"}
+
+        async def generate(project, chapter, *args):
+            await writer._repair_approved_artifacts(project, chapter, self.executor)
+            raise TimeoutError("draft provider unavailable")
+
+        self.generator.side_effect = generate
+        with patch.object(writer, "_sync_committed_artifacts", side_effect=sync) as repair:
+            result = worker.process_one_task(self.project, "test")
+        repair.assert_awaited_once()
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(concurrent_engine.get(self.project, task["task_id"])["state"], "pending")
+        self.assertIsNone(versions.chapter_path(self.project, 2))
+
+    def test_pause_during_approved_chapter_repair_prevents_artifact_writes(self):
+        from integration import concurrent_engine
+        from manager import worker
+
+        first = self.generate()
+        body = Path(first['destination']).read_text(encoding='utf-8-sig')
+        writer._update_receipt_locked(self.project, 1, lambda receipt: receipt.update(
+            review={'review_decision': 'human_approved', 'human_review_approved': True,
+                    'body_sha256': writer.body_digest(body)},
+            post_save={'status': 'pending_approval'}))
+        task = concurrent_engine.submit(self.project, {'action': 'generate'}, chapter_id=2)['task_id']
+
+        async def extract(_chapter, _content):
+            concurrent_engine.pause(self.project, 'task:' + task)
+            return {'extraction': {}}
+
+        async def generate(project, chapter, words, revisions, scenes=0):
+            await writer._repair_approved_artifacts(project, chapter, self.executor)
+            return await self.generated(project, chapter, words, revisions, scenes)
+
+        self.executor._extract_chapter_entities.side_effect = extract
+        self.generator.side_effect = generate
+        result = worker.process_one_task(self.project, 'test')
+        self.assertEqual(result['status'], 'deferred', result)
+        self.assertIsNone(versions.chapter_path(self.project, 2))
+        self.executor._apply_extraction_results.assert_awaited_once()
+        self.executor.sync_post_save_artifacts.assert_awaited_once()
+
+    def test_queued_batch_retries_provider_failure_between_chapters(self):
+        from integration import concurrent_engine, scheduler
+        from manager import worker
+
+        calls = []
+
+        async def between_chapters(project, chapter, words, revisions, scenes=0):
+            calls.append(chapter)
+            if calls == [1, 2]:
+                raise TimeoutError("interrupted model call")
+            return await self.generated(project, chapter, words, revisions, scenes)
+
+        self.generator.side_effect = between_chapters
+        task = concurrent_engine.submit(self.project, {"action": "batch", "count": 2})
+        with patch.object(scheduler, "load_scheduler", return_value={"jobs": {}}):
+            worker.process_one_task(self.project, "test")
+            first = concurrent_engine.get(self.project, task["task_id"])
+            self.assertEqual(first["state"], "pending")
+            self.assertIsNotNone(versions.chapter_path(self.project, 1))
+            self.assertIsNone(versions.chapter_path(self.project, 2))
+            worker.process_one_task(self.project, "test")
+        self.assertEqual(concurrent_engine.get(self.project, task["task_id"])["state"], "completed")
+        self.assertIsNotNone(versions.chapter_path(self.project, 2))
+        self.assertEqual(calls, [1, 2, 2])
+
+    def test_batch_waits_for_the_saved_chapter_receipt_to_finalize(self):
+        from integration import scheduler, studio
+
+        identity = "a" * 32
+        original = writer._update_receipt_locked
+
+        def interrupt(project, chapter, mutate):
+            if mutate.__name__ == 'save_post_save':
+                return {"recorded": False, "reason": "receipts_busy"}
+            return original(project, chapter, mutate)
+
+        with patch.object(scheduler, "load_scheduler", return_value={"jobs": {}}):
+            with patch.object(writer, "_update_receipt_locked", side_effect=interrupt):
+                with self.assertRaisesRegex(RuntimeError, "仍待写回回执"):
+                    studio.batch(self.project, 1, 3500, 1, identity)
+            self.assertIsNotNone(versions.chapter_path(self.project, 1))
+            batch_path = studio.project_file(self.project, "batches", identity)
+            self.assertEqual(writer.strict_json(batch_path, {})["completed"], [])
+            self.assertTrue(writer.reviewed_chapters(self.project)[1]["post_save_pending"])
+            self.configure_recovery_executor()
+            result = studio.batch(self.project, 1, 3500, 1, identity)
+        self.assertEqual(result["completed"], [1])
+        self.assertNotIn("post_save_pending", writer.reviewed_chapters(self.project)[1])
+        self.generator.assert_awaited_once()
+
+    def test_queued_generation_retries_a_commit_without_saved_bytes(self):
+        from integration import concurrent_engine
+        from manager import worker
+
+        task = concurrent_engine.submit(self.project, {"action": "generate"})
+        with patch.object(versions, "_store_object", side_effect=OSError("interrupted before object")):
+            worker.process_one_task(self.project, "test")
+        first = concurrent_engine.get(self.project, task["task_id"])
+        self.assertEqual(first["state"], "recovery_required")
+        self.assertIsNone(versions.chapter_path(self.project, 1))
+
+        concurrent_engine.retry(self.project, task["task_id"])
+        worker.process_one_task(self.project, "test")
+        second = concurrent_engine.get(self.project, task["task_id"])
+        self.assertEqual(second["state"], "completed")
+        self.assertIsNotNone(versions.chapter_path(self.project, 1))
+        self.assertIsNone(versions.chapter_path(self.project, 2))
+        self.assertEqual(self.generator.await_count, 2)
 
     def test_repeated_generation_reuses_the_committed_version(self):
         first = self.generate()
@@ -235,36 +736,143 @@ class WriterRunnerTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.generate()
         self.assertIn(1, writer.reviewed_chapters(self.project))
+        self.configure_recovery_executor()
         self.assertEqual(self.generate(chapter_id=1)["status"], "recovered")
         self.assertEqual(json.loads(self.state.read_text(encoding="utf-8"))["current_chapter"], 1)
         self.generator.assert_awaited_once()
 
-    def test_receipt_failure_never_points_at_an_uncommitted_body(self):
-        """版本提交成功后回执写入失败：不留回执，但正文与版本必须自洽。"""
+    def test_receipt_failure_before_body_does_not_leave_formal_chapter(self):
         with patch.object(writer, "atomic_json", side_effect=OSError("模拟审查记录写入失败")):
             with self.assertRaises(OSError):
                 self.generate()
-        bodies = list((self.project / "正文").glob("*.md"))
-        self.assertEqual(len(bodies), 1)
-        meta = versions.current_version(self.project, 1)
-        self.assertIsNotNone(meta)
-        self.assertEqual(meta["sha256"], versions.file_sha256(bodies[0]))
-        self.assertEqual(versions.load_index(self.project)["chapters"]["1"]["current"], meta["sha256"])
-        receipts_path = self.project / ".webnovel" / "writer_receipts.json"
-        self.assertFalse(receipts_path.exists())
+        self.assertEqual(list((self.project / "正文").glob("*.md")), [])
         self.assertEqual(writer.reviewed_chapters(self.project), {})
 
-    def test_version_commit_failure_leaves_no_body_or_receipt(self):
-        """版本层提交失败时，正文与回执都不得出现，回执不能指向临时稿。"""
+    def test_receipt_failure_after_body_recovers_without_regenerating(self):
+        original = writer._update_receipt_locked
+        updates = 0
+
+        def interrupt_finalization(*args):
+            nonlocal updates
+            updates += 1
+            if updates == 2:
+                return {"recorded": False, "reason": "receipts_busy"}
+            return original(*args)
+
+        with patch.object(writer, "_update_receipt_locked", side_effect=interrupt_finalization):
+            with self.assertRaisesRegex(RuntimeError, "receipts_busy"):
+                self.generate()
+        body = versions.chapter_path(self.project, 1)
+        self.assertEqual(versions.current_version(self.project, 1)["sha256"], versions.file_sha256(body))
+        self.assertEqual(writer.reviewed_chapters(self.project), {})
+        self.configure_recovery_executor()
+        result = self.generate()
+        self.assertEqual((result["status"], result["chapter_id"]), ("recovered", 1))
+        self.generator.assert_awaited_once()
+        self.executor._extract_chapter_entities.assert_awaited_once()
+        self.executor.sync_post_save_artifacts.assert_awaited_once()
+        receipt = writer.reviewed_chapters(self.project)[1]
+        self.assertIn("candidates", receipt)
+        self.assertNotIn("post_save_pending", receipt)
+        self.assertTrue(receipt["post_save"]["rag_indexed"])
+        self.assertTrue(receipt["post_save"]["continuity_written"])
+
+    def test_contract_change_abandons_an_unwritten_draft_before_replaying(self):
+        chapter = 1
+        operation = "retry-under-new-contract"
+        with patch.object(versions, "_write_chapter_bytes", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.generate(chapter_id=chapter, generation_op_id=operation)
+        commit = versions._load_commit(self.project, operation)
+        self.assertEqual(commit["done"], ["object"])
+        # Exercise the older on-disk shape during service recovery.
+        commit.pop("creative_contract_hash")
+        versions.atomic_json(versions._commit_path(self.project, operation), commit)
+        (self.project / ".webnovel" / "creative_brief.json").write_text(
+            json.dumps({"brief": {"premise": "采用新设定"}}), encoding="utf-8")
+        recovered = versions.recover_pending(self.project)
+        self.assertEqual(recovered[0]["reason"], "creative_contract_changed")
+        self.assertIsNone(versions.chapter_path(self.project, chapter))
+        result = self.generate(chapter_id=chapter, generation_op_id=operation)
+        self.assertEqual(result["status"], "generated")
+        self.assertEqual(self.generator.await_count, 2)
+        self.assertNotEqual(writer.reviewed_chapters(self.project)[chapter]["creative_contract_hash"], "")
+
+    def test_generating_the_next_chapter_does_not_recover_interrupted_polish(self):
+        from integration import publication_state
+
+        first = self.generate(chapter_id=1)
+        source = Path(first["destination"])
+        op_id = "polish-task-legacy"
+        text = "已润色的第一章正文，等待原任务补写回执。\n"
+        body = text.encode("utf-8")
+        pending = {"op_id": op_id, "sha256": versions.raw_sha256(body), "destination": str(source),
+                   "creative_contract_hash": writer.creative_contract_hash(self.project),
+                   "review": {**PASS, "body_sha256": writer.body_digest(text)}}
+        writer._require_receipt_update(self.project, 1, lambda entry: entry.update(pending_writer_commit=pending))
+        versions.commit_raw_bytes(self.project, 1, body, op_id=op_id, source="studio_polish")
+        self.configure_recovery_executor()
+        generated = self.generate()
+        self.assertEqual((generated["status"], generated["chapter_id"]), ("generated", 2))
+        self.assertEqual(publication_state.chapter_receipt(self.project, 1)["pending_writer_commit"], pending)
+        self.assertEqual(source.read_bytes(), body)
+        self.assertEqual(writer._recover_writer_commit(self.project, 1, op_id, commit_kind="polish"), 1)
+
+    def test_queue_retry_finishes_a_receipt_that_failed_after_artifacts(self):
+        from integration import concurrent_engine
+        from manager import worker
+
+        task = concurrent_engine.submit(self.project, {"action": "generate"})
+        original = writer._update_receipt_locked
+
+        def interrupt(project, chapter, mutate):
+            if mutate.__name__ == 'save_post_save':
+                return {"recorded": False, "reason": "receipts_busy"}
+            return original(project, chapter, mutate)
+
+        with patch.object(writer, "_update_receipt_locked", side_effect=interrupt):
+            result = worker.process_one_task(self.project, "test")
+        self.assertEqual(result["status"], "failed", result)
+        self.assertEqual(concurrent_engine.get(self.project, task["task_id"])["state"], "pending")
+        self.assertTrue(writer.reviewed_chapters(self.project)[1]["post_save_pending"])
+
+        self.configure_recovery_executor()
+        result = worker.process_one_task(self.project, "test")
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["result"]["chapter_id"], 1)
+        self.assertNotIn("post_save_pending", writer.reviewed_chapters(self.project)[1])
+        self.generator.assert_awaited_once()
+
+    def test_metadata_repair_finalizes_a_pending_generated_receipt(self):
+        from integration import studio
+
+        original = writer._update_receipt_locked
+
+        def fail_final_write(project, chapter, mutate):
+            if mutate.__name__ == 'save_post_save':
+                return {'recorded': False, 'reason': 'receipts_busy'}
+            return original(project, chapter, mutate)
+
+        with patch.object(writer, '_update_receipt_locked', side_effect=fail_final_write):
+            result = self.generate()
+        self.assertEqual(result['post_save']['status'], 'receipt_update_failed')
+        self.assertTrue(writer.reviewed_chapters(self.project)[1]['post_save_pending'])
+
+        self.configure_recovery_executor()
+        repaired = studio.sync_existing_artifacts(self.project, 1)
+        self.assertTrue(repaired['continuity_written'])
+        self.assertNotIn('post_save_pending', writer.reviewed_chapters(self.project)[1])
+        self.generator.assert_awaited_once()
+        self.executor._apply_extraction_results.assert_awaited_once()
+
+    def test_version_commit_failure_leaves_no_body_or_eligible_receipt(self):
         with patch.object(versions, "commit_raw_bytes",
                           side_effect=versions.VersionConflict("simulated_commit_failure")):
             with self.assertRaises(versions.VersionConflict):
                 self.generate()
         self.assertEqual(list((self.project / "正文").glob("*.md")), [])
         self.assertEqual(versions.list_versions(self.project, 1), [])
-        self.assertIsNone(versions.current_version(self.project, 1))
-        receipts_path = self.project / ".webnovel" / "writer_receipts.json"
-        self.assertFalse(receipts_path.exists())
+        self.assertEqual(writer.reviewed_chapters(self.project), {})
 
     def test_body_created_during_generation_is_not_overwritten(self):
         async def concurrent_write(*args):
@@ -300,7 +908,7 @@ class WriterRunnerTest(unittest.TestCase):
         self.assertEqual([path.name for path in (self.project / "正文").glob("*.md")],
                          ["第1章-并发保存.md"])
         self.assertEqual(versions.list_versions(self.project, 1), [])
-        self.assertFalse((self.project / ".webnovel" / "writer_receipts.json").exists())
+        self.assertEqual(writer.reviewed_chapters(self.project), {})
 
     def test_chapter_editor_lock_blocks_generated_body_publication(self):
         """发布点必须与工作台共用 chapter_editor 的章锁，而不是只持有 writer.lock。"""
@@ -469,19 +1077,19 @@ class WriterRunnerTest(unittest.TestCase):
         started, release = threading.Event(), threading.Event()
         async def slow(*args):
             started.set()
-            if not release.wait(5):
+            if not release.wait(30):
                 raise AssertionError("测试超时")
             return await self.generated(*args)
         self.generator.side_effect = slow
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(self.generate)
             try:
-                self.assertTrue(started.wait(5))
+                self.assertTrue(started.wait(30))
                 with self.assertRaisesRegex(RuntimeError, "已有任务"):
                     self.generate()
             finally:
                 release.set()
-            self.assertEqual(future.result(timeout=5)["chapter_id"], 1)
+            self.assertEqual(future.result(timeout=30)["chapter_id"], 1)
         self.generator.assert_awaited_once()
 
     def configure_existing_review(self, review=None):
@@ -503,6 +1111,51 @@ class WriterRunnerTest(unittest.TestCase):
         self.executor._apply_extraction_results.assert_awaited_once()
         self.assertEqual(json.loads(self.state.read_text(encoding="utf-8"))["progress"]["current_chapter"], 1)
 
+    def test_retry_saved_review_finishes_progress_without_another_review(self):
+        body = self.configure_existing_review()
+        before = body.read_bytes()
+        task_id = "fixture-review"
+        with patch.object(writer, "_save_progress", side_effect=TimeoutError("progress write interrupted")):
+            with self.assertRaisesRegex(TimeoutError, "progress write interrupted"):
+                writer.review_existing_chapter(self.project, 1, task_id=task_id)
+        self.assertEqual(json.loads(self.state.read_text(encoding="utf-8"))["progress"]["current_chapter"], 0)
+        self.assertIn(1, writer.reviewed_chapters(self.project))
+
+        result = writer.review_existing_chapter(self.project, 1, task_id=task_id)
+
+        self.assertEqual(result["status"], "reviewed")
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(state["current_chapter"], 1)
+        self.assertEqual(state["progress"]["current_chapter"], 1)
+        self.assertEqual(body.read_bytes(), before)
+        self.executor.execute_review.assert_awaited_once()
+
+    def test_retry_saved_review_finishes_candidates_for_the_new_receipt(self):
+        self.configure_existing_review()
+        writer.review_existing_chapter(self.project, 1)
+        prior = writer.publication_state.chapter_receipt(self.project, 1)
+        self.assertIn("candidates", prior)
+        self.executor.execute_review.reset_mock()
+        task_id = "fixture-candidates"
+
+        with patch.object(writer, "_commit_review_candidates", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                writer.review_existing_chapter(self.project, 1, task_id=task_id)
+        interrupted = writer.publication_state.chapter_receipt(self.project, 1)
+        self.assertEqual(interrupted["review_task_id"], task_id)
+        self.assertNotIn("candidates", interrupted)
+        original = writer._commit_review_candidates
+
+        with patch.object(writer, "_commit_review_candidates", wraps=original) as resume:
+            result = writer.review_existing_chapter(self.project, 1, task_id=task_id)
+            resume.assert_called_once()
+
+        self.assertEqual(result["status"], "reviewed")
+        receipt = writer.publication_state.chapter_receipt(self.project, 1)
+        self.assertEqual(set(receipt["candidates"]), {"memory_library", "character_state"})
+        self.assertNotIn("review_candidates_pending", receipt)
+        self.executor.execute_review.assert_awaited_once()
+
     def test_failed_existing_review_revokes_previous_pass_without_body_changes(self):
         body = self.configure_existing_review()
         writer.review_existing_chapter(self.project, 1)
@@ -513,6 +1166,26 @@ class WriterRunnerTest(unittest.TestCase):
         self.assertNotIn(1, writer.reviewed_chapters(self.project))
         self.assertEqual(body.read_bytes(), before)
         self.assertEqual(self.executor._apply_extraction_results.await_count, 1)
+
+    def test_failed_recheck_write_never_leaves_old_approval_eligible(self):
+        self.configure_existing_review()
+        writer.review_existing_chapter(self.project, 1)
+        self.executor.execute_review.return_value = dict(REVISE)
+        original = writer._update_receipt_locked
+        updates = 0
+
+        def interrupt_finalization(*args):
+            nonlocal updates
+            updates += 1
+            if updates == 2:
+                return {"recorded": False, "reason": "receipts_busy"}
+            return original(*args)
+
+        with patch.object(writer, "_update_receipt_locked", side_effect=interrupt_finalization):
+            with self.assertRaisesRegex(RuntimeError, "receipts_busy"):
+                writer.review_existing_chapter(self.project, 1)
+        self.assertNotIn(1, writer.reviewed_chapters(self.project))
+        self.assertEqual(writer.review_existing_chapter(self.project, 1)["status"], "review_failed")
 
     def test_existing_review_detects_edit_during_review(self):
         body = self.configure_existing_review()

@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-from . import chapter_versions
+from . import chapter_versions, text_merge
 from fanqie_auto_publish.publication_safety import (
     PublicationBlocked,
     atomic_json,
@@ -84,7 +84,7 @@ def locate(text: str, original: str) -> Dict[str, Any]:
     piece = original if isinstance(original, str) else ""
     if not piece.strip():
         raise AnchorRefused("anchor_empty")
-    count = text.count(piece)
+    count = sum(1 for _ in text_merge.quote_occurrences(text, piece))
     if count == 0:
         raise AnchorRefused("anchor_not_found", {"original": piece[:80]})
     if count > 1:
@@ -128,7 +128,7 @@ def apply_edits(text: str, edits: Iterable[Dict[str, Any]]) -> tuple[str, Dict[s
         if original == replacement:
             skipped.append({"reason": "replacement_unchanged", "original": original[:80]})
             continue
-        occurrences = updated.count(original)
+        occurrences = sum(1 for _ in text_merge.quote_occurrences(updated, original))
         if occurrences != 1:
             skipped.append({"reason": f"occurrences:{occurrences}", "original": original[:80]})
             continue
@@ -139,40 +139,33 @@ def apply_edits(text: str, edits: Iterable[Dict[str, Any]]) -> tuple[str, Dict[s
 
 def check_scope(before: str, after: str, patch_report: Optional[Dict[str, Any]],
                 edits: Optional[Iterable[Dict[str, Any]]] = None) -> Dict[str, Any]:
-    """Reject anything the declared edits do not explain.
-
-    The executor's report truncates text for display, so the check works on
-    paragraph-level blocks: every changed block must be covered by one of the
-    applied edit prefixes, and the number of changed blocks may not exceed the
-    number of applied edits.
-    """
+    """Check the exact candidate text produced by the declared local patch."""
     report = patch_report if isinstance(patch_report, dict) else {}
     applied = report.get("applied") if isinstance(report.get("applied"), list) else []
+    expected = None
     if edits is not None:
-        _, edit_report = apply_edits(before, edits)
-        applied = edit_report.get("applied") if isinstance(edit_report, dict) and isinstance(edit_report.get("applied"), list) else []
+        expected, edit_report = apply_edits(before, edits)
+        applied = edit_report["applied"]
     if not applied:
         return {"ok": False, "reason": "no_applicable_edit"}
     if body_digest(before) == body_digest(after):
         return {"ok": False, "reason": "no_change"}
 
-    left = [row["text"] for row in paragraphs(before)]
-    right = [row["text"] for row in paragraphs(after)]
-    matcher = difflib.SequenceMatcher(a=left, b=right, autojunk=False)
-    touched = [(tag, left[i1:i2], right[j1:j2]) for tag, i1, i2, j1, j2 in matcher.get_opcodes() if tag != "equal"]
-    if len(touched) > len(applied):
-        return {"ok": False, "reason": "outside_patch", "blocks": len(touched), "edits": len(applied)}
-    originals = [str(row.get("original") or "") for row in applied]
-    replacements = [str(row.get("replacement") or "") for row in applied]
-    for tag, old_block, new_block in touched:
-        old_text = "\n".join(old_block)
-        new_text = "\n".join(new_block)
-        if old_text:
-            if not any(piece and piece in old_text for piece in originals):
-                return {"ok": False, "reason": "outside_patch", "block": _clip(old_text)}
-        elif not any(piece and piece in new_text for piece in replacements):
-            return {"ok": False, "reason": "outside_patch", "block": _clip(new_text)}
-    return {"ok": True, "applied": len(applied), "blocks": len(touched)}
+    if expected is not None:
+        matches = expected.strip() == after.strip()
+    elif "scope" in report:
+        # The executor records these digests after applying the full edits and
+        # running the same local reader-facing cleanup it uses for this output.
+        matches = report["scope"] == {"input_sha256": _sha(before.strip()),
+                                      "output_sha256": _sha(after.strip())}
+    else:
+        # Older callers provide full original/replacement text for short edits.
+        # A truncated or ambiguous report cannot authorize other prose changes.
+        expected, replay = apply_edits(before, applied)
+        matches = len(replay["applied"]) == len(applied) and expected.strip() == after.strip()
+    if not matches:
+        return {"ok": False, "reason": "outside_patch"}
+    return {"ok": True, "applied": len(applied), "blocks": diff(before, after)["changes"]}
 
 
 # ------------------------------------------------------------------ 问题分类
@@ -423,58 +416,92 @@ def _mark(project, chapter: int, preview_id: str, state: str, **extra) -> Dict[s
     return record
 
 
+def _preview_commit(project, chapter: int, preview: Dict[str, Any], op_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not op_id:
+        return None
+    commit = chapter_versions._load_commit(project, op_id)
+    if (not isinstance(commit, dict) or commit.get("op_id") != op_id or commit.get("chapter_id") != int(chapter)
+            or not preview.get("candidate_id") or commit.get("candidate_id") != preview["candidate_id"]
+            or commit.get("content_sha256") != preview.get("candidate_sha256")):
+        return None
+    return commit
+
+
 def accept(project, chapter: int, preview_id: str, *, expected_sha256: Optional[str] = None,
            op_id: Optional[str] = None) -> Dict[str, Any]:
     """Commit the candidate, refusing if the body moved since the preview."""
-    record = load_preview(project, chapter, preview_id)
     from . import invalidation
-    state = record.get("state")
-    commit_op = op_id or f"preview-{preview_id}"
-    invalidate_op = op_id or f"accept-{preview_id}"
-    current = chapter_versions.file_sha256(chapter_versions.chapter_path(project, chapter))
-    if state != "pending":
-        raise chapter_versions.VersionConflict("preview_already_closed")
-    if record.get("mode") == "annotation":
-        raise chapter_versions.VersionConflict("annotation_preview_requires_hunk_apply")
-    candidate_sha = record.get("candidate_sha256")
-    if candidate_sha and current == candidate_sha:
-        # The commit landed but the preview marker or invalidation did not;
-        # finish the state machine instead of failing with source_changed
-        # (A-P2-9).
-        commit = chapter_versions._load_commit(project, commit_op) or {
-            "state": "committed", "content_sha256": current,
-            "version_id": (chapter_versions.current_version(project, chapter) or {}).get("version_id")}
-        _mark(project, chapter, preview_id, "accepted", accepted_at=chapter_versions._now())
+
+    path = _preview_path(project, chapter, preview_id)
+    if not path.is_file():
+        raise chapter_versions.VersionNotFound("preview_missing")
+    with file_lock(path.parent / ".lock"):
+        record = load_preview(project, chapter, preview_id)
+        if record.get("state") != "pending":
+            raise chapter_versions.VersionConflict("preview_already_closed")
+        if record.get("mode") == "annotation":
+            raise chapter_versions.VersionConflict("annotation_preview_requires_hunk_apply")
+        default_op = f"preview-{preview_id}"
+        saved_op = record.get("commit_op_id")
+        if saved_op and op_id and op_id != saved_op:
+            raise chapter_versions.VersionConflict("operation_id_reused")
+        commit_op = chapter_versions._require_id(saved_op or op_id or default_op)
+        invalidate_op = record.get("invalidation_op_id") or op_id or f"accept-{preview_id}"
+        current = chapter_versions.file_sha256(chapter_versions.chapter_path(project, chapter))
+        candidate_sha = record.get("candidate_sha256")
+        base = expected_sha256 if expected_sha256 is not None else record.get("base_sha256")
+        commit = _preview_commit(project, chapter, record, commit_op)
+        reused = commit is not None
+        if commit is None:
+            if (candidate_sha and current == candidate_sha) or (base is not None and current != base):
+                raise chapter_versions.VersionConflict("source_changed")
+            if not saved_op:
+                record.update(commit_op_id=commit_op, invalidation_op_id=invalidate_op,
+                              updated_at=chapter_versions._now())
+                atomic_json(path, record)
+            commit = chapter_versions.commit_candidate(
+                project, chapter, record["candidate_id"], op_id=commit_op,
+                expected_sha256=current, allow_new=current is None, preserve_current_title=True)
+            if commit.get("candidate_id") != record["candidate_id"]:
+                raise chapter_versions.VersionConflict("operation_id_reused")
+        else:
+            if current != candidate_sha and (base is None or current != base):
+                raise chapter_versions.VersionConflict("source_changed")
+            if commit.get("state") in {"prepared", "chapter_written"}:
+                chapter_versions.recover_pending(project, op_id=commit_op)
+                commit = _preview_commit(project, chapter, record, commit_op) or {}
+            active = chapter_versions.current_version(project, chapter) or {}
+            body = chapter_versions.file_sha256(chapter_versions.chapter_path(project, chapter))
+            if (commit.get("state") != "committed" or active.get("op_id") != commit_op
+                    or not active.get("version_id") or active["version_id"] != commit.get("version_id")
+                    or body != candidate_sha):
+                raise chapter_versions.VersionConflict("source_changed")
         impact = invalidation.invalidate(project, chapters=[chapter], reason="revision_accepted",
                                          source=f"preview:{preview_id}", actor="author",
                                          op_id=invalidate_op)
-        return {"status": "accepted", "chapter_id": int(chapter), "preview_id": preview_id,
-                "sha256": commit.get("content_sha256") or current, "commit": commit,
-                "invalidated": impact.get("marked", []), "index_rebuilt": bool(impact.get("rebuilt")),
-                "reused": True}
-    base = expected_sha256 if expected_sha256 is not None else record.get("base_sha256")
-    if base is not None and current != base:
-        raise chapter_versions.VersionConflict("source_changed")
-    commit = chapter_versions.commit_candidate(
-        project, chapter, record["candidate_id"], op_id=commit_op,
-        expected_sha256=current, allow_new=current is None)
-    _mark(project, chapter, preview_id, "accepted", accepted_at=chapter_versions._now())
-    from . import invalidation
-    impact = invalidation.invalidate(project, chapters=[chapter], reason="revision_accepted",
-                                     source=f"preview:{preview_id}", actor="author",
-                                     op_id=invalidate_op)
-    return {"status": "accepted", "chapter_id": int(chapter), "preview_id": preview_id,
-            "sha256": commit.get("content_sha256") or commit.get("sha256"), "commit": commit,
-            "invalidated": impact.get("marked", []), "index_rebuilt": bool(impact.get("rebuilt"))}
+        _mark(project, chapter, preview_id, "accepted", accepted_at=chapter_versions._now())
+        result = {"status": "accepted", "chapter_id": int(chapter), "preview_id": preview_id,
+                  "sha256": commit.get("content_sha256") or commit.get("sha256"), "commit": commit,
+                  "invalidated": impact.get("marked", []), "index_rebuilt": bool(impact.get("rebuilt"))}
+        if reused:
+            result["reused"] = True
+        return result
 
 
 def reject(project, chapter: int, preview_id: str, reason: str = "") -> Dict[str, Any]:
-    record = load_preview(project, chapter, preview_id)
-    if record.get("state") != "pending":
-        raise chapter_versions.VersionConflict("preview_already_closed")
-    current = chapter_versions.file_sha256(chapter_versions.chapter_path(project, chapter))
-    if record.get("candidate_sha256") and current == record.get("candidate_sha256"):
-        # The body already carries this candidate: never relabel it rejected.
-        raise chapter_versions.VersionConflict("preview_already_committed")
-    _mark(project, chapter, preview_id, "rejected", reject_reason=str(reason or "")[:200])
-    return {"status": "rejected", "chapter_id": int(chapter), "preview_id": preview_id}
+    path = _preview_path(project, chapter, preview_id)
+    if not path.is_file():
+        raise chapter_versions.VersionNotFound("preview_missing")
+    with file_lock(path.parent / ".lock"):
+        record = load_preview(project, chapter, preview_id)
+        if record.get("state") != "pending":
+            raise chapter_versions.VersionConflict("preview_already_closed")
+        op = record.get("commit_op_id") or f"preview-{preview_id}"
+        commit = _preview_commit(project, chapter, record, op)
+        if commit is None and not record.get("commit_op_id"):
+            current = chapter_versions.current_version(project, chapter) or {}
+            commit = _preview_commit(project, chapter, record, current.get("op_id"))
+        if commit and commit.get("state") in {"prepared", "chapter_written", "committed"}:
+            raise chapter_versions.VersionConflict("preview_already_committed")
+        _mark(project, chapter, preview_id, "rejected", reject_reason=str(reason or "")[:200])
+        return {"status": "rejected", "chapter_id": int(chapter), "preview_id": preview_id}
