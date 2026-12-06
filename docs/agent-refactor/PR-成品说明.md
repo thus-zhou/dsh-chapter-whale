@@ -1,7 +1,7 @@
 # 码章鲸对话式 Agent 重构 · 六阶段成品（候选）
 
 分支：`feat/conversational-novel-agent`（基于 `main@f029f58` + 方案 PR #5 `7009d58`）
-代码提交：`312b337`（本 PR 唯一代码提交；另有一次仅文档提交）
+代码提交：`312b337`（主体实现）、`4424259`（打包/CI 修复）、`549c5b2`（工作台脚本可移植性）；随后为文档提交。
 状态：**Draft**。原因见最后一节：真实 DSH 宿主、真实番茄账号/测试书、Windows/macOS 物理机与真实付费账单尚未取得证据。
 
 ## 一、六阶段实现对照
@@ -56,6 +56,7 @@
 - SHA-256：`a801289f8344afc2192825e1d796bbb5b561b5baf8ba960cfa374de04e07cd0c`
 - 受管清单：`buildId=71082ad06e3bdbe04673b44aa3c8553d391678b24105089f4f17f8ec8aeb4d2b`，`check-release --local` 1296 个文件一致。
 - 复现：`npm pack`（前置 `check-release --local`）；包内 `contracts/`、`packages/workbench/dist/`、`packages/host-dsh/dist/` 与五个 `backend/cw_*` 均已包含。运行时仍复用已发布的 v0.7.0 归档，未重建 Windows 运行时。
+- CI：`Agent candidate` 工作流在 ubuntu-latest 重新构建同一包、跑工作台矩阵、解包复验并上传 artifact（`dsh-chapter-whale-agent-candidate`，约 15 MB），SHA-256 由 `candidate.sha256` 随包提供。
 
 ## 六、升级与回滚
 
