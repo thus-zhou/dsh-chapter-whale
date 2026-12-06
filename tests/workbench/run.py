@@ -1204,7 +1204,8 @@ def bundle_hygiene(report: Report) -> dict:
 
 
 def node_tests(report: Report) -> dict:
-    command = ["node", "--test", "tests/workbench/node"]
+    command = ["node", "--test", "tests/workbench/node/core.test.mjs",
+               "tests/workbench/node/host-dsh.test.mjs", "tests/workbench/node/http-contract.test.mjs"]
     completed = subprocess.run(command, cwd=str(ROOT), capture_output=True, text=True, timeout=120)
     output = (completed.stdout + completed.stderr).strip()
     match = re.search(r"ℹ pass (\d+)", output)
@@ -1219,7 +1220,7 @@ def node_tests(report: Report) -> dict:
     report.record(
         "node-unit-tests",
         "unit",
-        "reducer、宿主通道与 HTTP 契约 24 项通过",
+        "reducer、宿主通道与 HTTP 契约 25 项通过",
         {"passed": passed, "failed": failed, "exit": completed.returncode},
         ok,
         f"pass {passed} · fail {failed} · exit {completed.returncode}",
