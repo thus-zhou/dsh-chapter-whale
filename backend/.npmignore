@@ -10,3 +10,7 @@ tmp*/
 **/test_*.py
 **/*.dpapi
 **/.webnovel/
+
+# 用户数据目录只在 backend 根：不要吞掉源码包里的同名目录（cw_domain/books）。
+!cw_domain/books/
+!cw_domain/books/**

@@ -306,7 +306,7 @@ for (const name of ['accounts', 'books', 'integration_data', 'playwright-browser
 }
 
 const residue = [/\/__pycache__\//, /\.py[co]$/, /(^|\/)\.webnovel\//, /(^|\/)正文\//,
-  /integration_data\//, /(^|\/)accounts\//, /(^|\/)books\//, /\.dpapi(\.bak)?$/, /\.publish\.json$/,
+  /integration_data\//, /(^|\/)accounts\//, /^backend\/books\//, /\.dpapi(\.bak)?$/, /\.publish\.json$/,
   /scheduler\.json/, /(^|\/)\.install-lock\//, /(^|\/)\.chapter-whale-release\.json$/,
   /(^|\/)test_[^/]*\.py$/];
 for (const name of Object.keys(manifest.files || {})) {

@@ -1361,6 +1361,20 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
         ops.shutdown()
 
     app = FastAPI(title="番茄小说发布助手", lifespan=lifespan)
+    if os.environ.get("CW_AGENT_V1", "").strip().lower() in ("1", "true", "yes"):
+        try:
+            from manager import agent_v1
+            gateway = None
+            try:
+                from integration.model_gateway import ModelGateway
+                gateway = ModelGateway()
+            except Exception:  # noqa: BLE001 - a missing gateway degrades to the fake model
+                gateway = None
+            app.state.agent_v1 = agent_v1.mount(
+                app, workspace=Path(db_path or DB_PATH).resolve().parent.parent, gateway=gateway,
+            )
+        except Exception as exc:  # noqa: BLE001 - the candidate switch must never break startup
+            logging.getLogger(__name__).warning("CW_AGENT_V1 mount failed: %s", exc)
     from manager.runtime_health import BodyLimitMiddleware, release_id, STARTUP_ID, STARTED_AT
     loaded_release = release_id()
     app.add_middleware(BodyLimitMiddleware)

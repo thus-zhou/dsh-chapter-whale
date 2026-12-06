@@ -81,6 +81,9 @@ export const Config = Schema.object({
   ),
   upstreamTimeoutMs: Schema.natural().min(1_000).max(600_000).default(DEFAULT_UPSTREAM_TIMEOUT_MS),
   maxBodyBytes: Schema.natural().min(1_024).default(DEFAULT_MAX_BODY_BYTES),
+  agentV1: Schema.boolean().default(false).description(
+    '候选开关：注册对话式 Agent v1 语义工具（chapter_whale_run）。默认关闭，失败可回退旧工具。',
+  ),
 });
 
 /* ------------------------------------------------------------------ config */
@@ -1412,6 +1415,63 @@ function assertToolPath(path, method) {
   return segments;
 }
 
+/**
+ * P3/P5 candidate entry: a semantic tool that speaks the v1 turn protocol.
+ * It never invents paths; the backend decides what the turn may do, and every
+ * side effect still goes through the Python policy engine.
+ */
+export function makeAgentTool(ctx, config) {
+  const sessions = new Map();
+  const postJson = async (path, body, signal) => {
+    const { response, parsed } = await requestUpstream(config, 'POST', path, body, signal);
+    if (!response.ok) {
+      const detail = parsed && typeof parsed === 'object'
+        ? (parsed.detail || parsed.message || parsed.code || '')
+        : '';
+      throw new Error(`${response.status} ${detail || '请求失败'}`);
+    }
+    return parsed;
+  };
+  return {
+    name: 'chapter_whale_run',
+    description:
+      '码章鲸对话式 Agent：用一句自然语言让 Agent 读写当前作品。首次修改需要作者在面板授权；'
+      + '结果不确定的对外发布必须先对账。',
+    parameters: {
+      type: 'object',
+      properties: {
+        bookId: { type: 'string', description: '作品 ID；缺省使用最近一次会话的作品' },
+        text: { type: 'string', description: '作者原话' },
+        sessionId: { type: 'string', description: '已有会话 ID（可选）' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'object', additionalProperties: true }, render: textRender },
+    async execute(args, exec) {
+      const signal = exec?.signal;
+      let sessionId = args?.sessionId || (args?.bookId ? sessions.get(args.bookId) : undefined);
+      if (!sessionId) {
+        const created = await postJson('/api/v1/sessions', { bookId: args?.bookId || '' }, signal);
+        sessionId = created.sessionId;
+        if (created.bookId || args?.bookId) sessions.set(created.bookId || args.bookId, sessionId);
+      }
+      const turn = await postJson(`/api/v1/sessions/${encodeURIComponent(sessionId)}/turns`, {
+        clientMessageId: `dsh-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        text: String(args?.text || ''),
+      }, signal);
+      return {
+        ok: true,
+        sessionId,
+        runId: turn.runId,
+        state: turn.state,
+        finalText: turn.finalText || '',
+        approval: turn.approval || null,
+      };
+    },
+  };
+}
+
 function makeTool(ctx, config) {
   return {
     name: 'chapter_whale',
@@ -1581,6 +1641,12 @@ export function apply(ctx, config = {}) {
     const dispose = ctx.tools.register(makeTool(ctx, resolved));
     return typeof dispose === 'function' ? dispose : () => {};
   }, 'novel-helper: tool');
+  if (resolved.agentV1) {
+    ctx.effect(() => {
+      const dispose = ctx.tools.register(makeAgentTool(ctx, resolved));
+      return typeof dispose === 'function' ? dispose : () => {};
+    }, 'novel-helper: agent v1 tool');
+  }
   if (resolved.stopOnDispose) {
     // Opt-in: a plugin reload during a publish run must not SIGTERM the worker.
     ctx.effect(
@@ -1606,6 +1672,7 @@ export const __internals = {
   allowsRead,
   assertToolPath,
   makeTool,
+  makeAgentTool,
   parseTarget,
   originProblem,
   isLoopbackAuthority,

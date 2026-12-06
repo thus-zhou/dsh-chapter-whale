@@ -12,8 +12,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
@@ -101,23 +103,58 @@ def is_sqlite_name(name: str) -> bool:
     return lower.endswith((".sqlite3", ".sqlite", ".db", ".db3"))
 
 
+class SnapshotConnection(sqlite3.Connection):
+    """A read-only connection backed by a private copy of a WAL database.
+
+    SQLite must write reader marks into ``-shm`` when it opens a WAL database
+    in place.  Inventory/backup/verify promise not to change a single source
+    byte, so a WAL family is copied to a temporary directory first and the copy
+    is opened instead.  Closing the connection removes the private copy.
+    """
+
+    _cw_tmpdir: Optional[str] = None
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            temporary = self._cw_tmpdir
+            self._cw_tmpdir = None
+            if temporary:
+                shutil.rmtree(temporary, ignore_errors=True)
+
+
 def connect_ro(path: os.PathLike[str] | str) -> sqlite3.Connection:
     """Open a legacy database strictly read-only.
 
-    ``immutable=1`` is used when there is no WAL sidecar: it guarantees SQLite
-    will not create ``-shm``/``-wal`` files merely to answer a query.  When a
-    WAL sidecar exists we need the normal read-only path so committed rows in
-    the WAL remain visible; SQLite may then create a shared-memory file, but it
-    never writes the database itself.
+    Without a WAL sidecar ``immutable=1`` guarantees no file is created or
+    touched.  With a WAL sidecar the database family is copied to a private
+    temp directory first, so committed WAL rows remain visible without writing
+    a reader mark into the author's ``-shm`` file.
     """
     database = Path(path)
     if not database.is_file():
         raise LegacyReadError("database_missing", f"database not found: {database}", path=database)
     wal = database.with_name(database.name + "-wal")
-    query = "mode=ro" if wal.exists() else "mode=ro&immutable=1"
-    uri = f"file:{quote(database.as_posix(), safe='/:')}?{query}"
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        if wal.exists():
+            temporary = tempfile.mkdtemp(prefix="cw-ro-")
+            try:
+                copy = Path(temporary) / database.name
+                shutil.copy2(database, copy)
+                shutil.copy2(wal, Path(temporary) / (database.name + "-wal"))
+                shm = database.with_name(database.name + "-shm")
+                if shm.exists():
+                    shutil.copy2(shm, Path(temporary) / (database.name + "-shm"))
+                uri = f"file:{quote(copy.as_posix(), safe='/:')}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None, factory=SnapshotConnection)
+                conn._cw_tmpdir = temporary
+            except BaseException:
+                shutil.rmtree(temporary, ignore_errors=True)
+                raise
+        else:
+            uri = f"file:{quote(database.as_posix(), safe='/:')}?mode=ro&immutable=1"
+            conn = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
     except sqlite3.Error as exc:
         raise LegacyReadError("database_unreadable", str(exc), path=database) from exc
     try:

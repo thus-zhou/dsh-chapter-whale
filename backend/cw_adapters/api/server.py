@@ -67,8 +67,9 @@ def _error(exc: CwError) -> JSONResponse:
     return JSONResponse(status_code=exc.status, content=exc.to_dict())
 
 
-def create_app(application, author_token: Optional[str] = None) -> FastAPI:
+def create_app(application, author_token: Optional[str] = None, prefix: str = "/api/v1") -> FastAPI:
     app = FastAPI(title="ChapterWhale Agent v1", version="1.0.0")
+    PREFIX = prefix.rstrip("/")
     token = author_token or secrets.token_urlsafe(24)
     app.state.application = application
     app.state.author_token = token
@@ -81,40 +82,40 @@ def create_app(application, author_token: Optional[str] = None) -> FastAPI:
         if not channel or not secrets.compare_digest(channel, token):
             raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
 
-    @app.get("/api/v1/capabilities")
+    @app.get(PREFIX + "/capabilities")
     def capabilities():
         return application.capabilities()
 
-    @app.get("/api/v1/books")
+    @app.get(PREFIX + "/books")
     def books():
         return {"books": application.list_titles()}
 
-    @app.post("/api/v1/books")
+    @app.post(PREFIX + "/books")
     def create_book(body: Dict[str, Any]):
         return application.create_book(body.get("title") or "未命名")
 
-    @app.get("/api/v1/models")
+    @app.get(PREFIX + "/models")
     def models():
         return {"models": application.model.list_models()}
 
-    @app.post("/api/v1/sessions")
+    @app.post(PREFIX + "/sessions")
     def create_session(body: SessionBody):
         return application.create_session(book_id=body.bookId, label=body.label)
 
-    @app.post("/api/v1/books/{book_id}/sessions")
+    @app.post(PREFIX + "/books/{book_id}/sessions")
     def create_book_session(book_id: str, body: SessionBody):
         return application.create_session(book_id=book_id, label=body.label)
 
-    @app.get("/api/v1/sessions/{session_id}/snapshot")
+    @app.get(PREFIX + "/sessions/{session_id}/snapshot")
     def snapshot(session_id: str):
         return application.journal.snapshot(session_id)
 
-    @app.post("/api/v1/sessions/{session_id}/turns", status_code=202)
+    @app.post(PREFIX + "/sessions/{session_id}/turns", status_code=202)
     def submit_turn(session_id: str, body: TurnBody):
         return application.submit_turn(session_id, body.text, client_message_id=body.clientMessageId,
                                        attachments=body.attachmentRefs)
 
-    @app.get("/api/v1/sessions/{session_id}/events")
+    @app.get(PREFIX + "/sessions/{session_id}/events")
     async def events(session_id: str, after: int = Query(0, ge=0),
                      last_event_id: Optional[str] = Header(None, alias="Last-Event-ID")):
         cursor = int(last_event_id) if last_event_id and last_event_id.isdigit() else after
@@ -137,7 +138,7 @@ def create_app(application, author_token: Optional[str] = None) -> FastAPI:
 
         return StreamingResponse(stream(), media_type="text/event-stream")
 
-    @app.post("/api/v1/runs/{run_id}/controls")
+    @app.post(PREFIX + "/runs/{run_id}/controls")
     def controls(run_id: str, body: ControlBody, channel: Optional[str] = Header(None, alias="X-Author-Channel")):
         _require_author(channel)
         from cw_core.agent.controls import RunControls
@@ -145,7 +146,7 @@ def create_app(application, author_token: Optional[str] = None) -> FastAPI:
         return RunControls(application.store).apply(run_id, action=body.action, op_id=body.opId,
                                                     expected_rev=body.expectedRev, amendment=body.amendment)
 
-    @app.post("/api/v1/approvals/{approval_id}/decision")
+    @app.post(PREFIX + "/approvals/{approval_id}/decision")
     def decide(approval_id: str, body: DecisionBody,
                channel: Optional[str] = Header(None, alias="X-Author-Channel")):
         _require_author(channel)
@@ -153,14 +154,14 @@ def create_app(application, author_token: Optional[str] = None) -> FastAPI:
                                            scope_choice=body.scopeChoice,
                                            expected_policy_rev=body.expectedPolicyRev)
 
-    @app.get("/api/v1/costs")
+    @app.get(PREFIX + "/costs")
     def costs(bookId: Optional[str] = None, chapterId: Optional[str] = None,
               fromUtc: Optional[str] = None, toUtc: Optional[str] = None,
               groupBy: str = "day"):
         return application.costs(book_id=bookId, chapter_id=chapterId,
                                  from_utc=fromUtc, to_utc=toUtc, group_by=groupBy)
 
-    @app.put("/api/v1/providers/{provider_id}/prices")
+    @app.put(PREFIX + "/providers/{provider_id}/prices")
     def price(provider_id: str, body: PriceBody):
         return application.prices.upsert(
             provider_id, body.modelId, expected_rev=body.expectedRev,
@@ -170,7 +171,7 @@ def create_app(application, author_token: Optional[str] = None) -> FastAPI:
             op_id=body.opId,
         )
 
-    @app.post("/api/v1/books/{book_id}/chapters/{chapter_id}/commits")
+    @app.post(PREFIX + "/books/{book_id}/chapters/{chapter_id}/commits")
     def commit(book_id: str, chapter_id: str, body: CommitBody):
         store = application.open_book(book_id)
         patch = body.patch
@@ -182,28 +183,28 @@ def create_app(application, author_token: Optional[str] = None) -> FastAPI:
         return store.commit(chapter_id, expected_version_id=body.expectedVersionId, draft_epoch=body.draftEpoch,
                             text=body.text, patch=patch, op_id=body.opId)
 
-    @app.post("/api/v1/books/{book_id}/jobs")
+    @app.post(PREFIX + "/books/{book_id}/jobs")
     def create_job(book_id: str, body: Dict[str, Any]):
         spec = dict(body)
         spec["bookId"] = book_id
         return application.jobs.create(spec)
 
-    @app.get("/api/v1/books/{book_id}/briefs")
+    @app.get(PREFIX + "/books/{book_id}/briefs")
     def briefs(book_id: str):
         rows = application.db.query("SELECT brief_id FROM briefs WHERE book_id=? ORDER BY created_utc DESC",
                                     (book_id,))
         return {"briefs": [application.readers.brief(row["brief_id"]) for row in rows]}
 
-    @app.post("/api/v1/briefs/{brief_id}/adoptions")
+    @app.post(PREFIX + "/briefs/{brief_id}/adoptions")
     def adopt(brief_id: str, body: Dict[str, Any]):
         return application.readers.adopt(body["suggestionId"], op_id=body["opId"],
                                          expected_version_id=body.get("expectedVersionId"))
 
-    @app.get("/api/v1/grants")
+    @app.get(PREFIX + "/grants")
     def grants(subject: str = "author:local"):
         return {"grants": application.grants.for_subject(subject)}
 
-    @app.post("/api/v1/grants/{grant_id}/revoke")
+    @app.post(PREFIX + "/grants/{grant_id}/revoke")
     def revoke(grant_id: str, channel: Optional[str] = Header(None, alias="X-Author-Channel")):
         _require_author(channel)
         application.grants.revoke(grant_id)

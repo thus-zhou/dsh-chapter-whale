@@ -93,7 +93,7 @@ class SessionJournal:
 
     def events_after(self, session_id: str, after_seq: int, limit: int = 500) -> List[Dict[str, Any]]:
         lowest = self.db.scalar("SELECT MIN(seq) FROM events WHERE session_id=?", (session_id,))
-        if lowest is not None and after_seq and int(after_seq) + 1 < int(lowest):
+        if lowest is not None and int(after_seq) + 1 < int(lowest):
             raise ResyncRequired("event cursor is outside the retained window")
         rows = self.db.query(
             "SELECT * FROM events WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?",

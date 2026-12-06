@@ -50,13 +50,75 @@ def _app(tmp: str, script=None, transport=None) -> Application:
                        fanqie=transport or FixtureTransport({}, auto_publish=True))
 
 
+def _legacy_workspace(base: Path) -> Path:
+    import sqlite3
+
+    ws = base / "legacy-ws"
+    book = ws / "books" / "甲"
+    (book / "正文").mkdir(parents=True)
+    (book / "大纲").mkdir()
+    (book / "设定").mkdir()
+    (book / "设定集").mkdir()
+    (book / "正文" / "0001.md").write_bytes("\ufeff第一章\r\n第二行".encode("utf-8"))
+    (book / "大纲" / "总纲.md").write_text("# 总纲", encoding="utf-8")
+    (book / "设定" / "人物.md").write_text("林晚", encoding="utf-8")
+    (book / "设定集" / "资料.md").write_text("资料", encoding="utf-8")
+    (book / ".webnovel").mkdir()
+    (book / ".webnovel" / "shared_memory.json").write_text('{"facts": []}', encoding="utf-8")
+    (ws / "integration_data").mkdir()
+    conn = sqlite3.connect(ws / "integration_data" / "manager.sqlite3")
+    conn.execute("CREATE TABLE projects (id TEXT, title TEXT, path TEXT, created TEXT)")
+    conn.execute("INSERT INTO projects VALUES (?,?,?,?)", ("p1", "甲", str(book), "2026-01-01"))
+    conn.commit()
+    conn.close()
+    (ws / "integration_data" / "scheduler.json").write_text('{"jobs": []}', encoding="utf-8")
+    return ws
+
+
+def _migrate_cli(*args: str) -> Dict[str, Any]:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    completed = subprocess.run([sys.executable, "-B", "-m", "cw_migrate", *args],
+                               capture_output=True, text=True, env=env, timeout=300)
+    line = completed.stdout.strip().splitlines()[-1] if completed.stdout.strip() else "{}"
+    return {"exit": completed.returncode, "result": json.loads(line), "stderr": completed.stderr[-400:]}
+
+
 def phase1(tmp: str) -> List[Dict[str, Any]]:
     checks: List[Dict[str, Any]] = []
-    try:
-        from cw_migrate import inventory as inventory_module  # type: ignore
-    except Exception as exc:  # noqa: BLE001
-        checks.append({"name": "migration module import", "status": "skipped", "expected": "present",
-                       "actual": f"{type(exc).__name__}: {exc}", "evidence": "fixture"})
+    base = Path(tmp) / "p1"
+    base.mkdir(parents=True, exist_ok=True)
+    ws = _legacy_workspace(base)
+    backup_dir = base / "backup"
+    shadow_dir = base / "shadow"
+    restore_dir = base / "restored"
+    inventory = _migrate_cli("inventory", "--workspace", str(ws))
+    _record(checks, "inventory reads legacy workspace",
+            lambda: inventory["exit"] == 0 and inventory["result"]["state"] == "inventory",
+            expected="state=inventory")
+    backup = _migrate_cli("backup", "--workspace", str(ws), "--destination", str(backup_dir))
+    _record(checks, "backup completes with manifest",
+            lambda: backup["exit"] == 0 and (backup_dir / "backup-manifest.json").exists(),
+            expected="backup-manifest.json")
+    shadow = _migrate_cli("shadow", "--workspace", str(ws), "--destination", str(shadow_dir))
+    _record(checks, "shadow migration completes",
+            lambda: shadow["exit"] == 0 and shadow["result"]["state"] == "shadow-complete",
+            expected="shadow-complete")
+    verify = _migrate_cli("verify", "--workspace", str(ws), "--destination", str(shadow_dir),
+                          "--backup", str(backup_dir))
+    _record(checks, "shadow verify checks bytes and closure",
+            lambda: verify["exit"] == 0, expected="exit=0")
+    restore = _migrate_cli("restore-drill", "--workspace", str(ws), "--destination", str(restore_dir),
+                           "--backup", str(backup_dir))
+    def _restored_bytes_match() -> bool:
+        source_bytes = (ws / "books" / "甲" / "正文" / "0001.md").read_bytes()
+        candidates = list(restore_dir.glob("books/*/正文/0001.md"))
+        return restore["exit"] == 0 and bool(candidates) and candidates[0].read_bytes() == source_bytes
+
+    _record(checks, "restore drill reproduces bytes", _restored_bytes_match, expected="byte-identical chapter")
+    nested = _migrate_cli("backup", "--workspace", str(ws), "--destination", str(ws / "nested"))
+    _record(checks, "nested destination is refused",
+            lambda: nested["exit"] != 0, expected="non-zero exit")
     return checks
 
 

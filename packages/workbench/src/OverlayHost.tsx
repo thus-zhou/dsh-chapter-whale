@@ -2,7 +2,7 @@
 import React, { useEffect, useRef } from 'react';
 import type { WorkbenchStore } from './store';
 import type { OverlayState, WorkbenchState } from './reducer';
-import { announce, createFocusTrap, focusFirst } from './accessibility';
+import { announce, createFocusTrap, focusFirst, focusableWithin } from './accessibility';
 import { ModelsPricing } from './settings/ModelsPricing';
 import { Permissions } from './settings/Permissions';
 
@@ -17,13 +17,18 @@ export function OverlayHost({
 }): React.ReactElement {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const focusStack = useRef<HTMLElement[]>([]);
+  const lastFocused = useRef<HTMLElement | null>(null);
   const depthRef = useRef(0);
   const depth = state.overlays.length;
 
   useEffect(() => {
     if (depth > depthRef.current) {
       const active = document.activeElement;
-      if (active instanceof HTMLElement) focusStack.current.push(active);
+      const candidate =
+        active instanceof HTMLElement && active !== document.body
+          ? active
+          : lastFocused.current;
+      if (candidate) focusStack.current.push(candidate);
       if (dialogRef.current) {
         focusFirst(dialogRef.current);
         announce(
@@ -36,17 +41,31 @@ export function OverlayHost({
       }
     } else if (depth < depthRef.current) {
       const previous = focusStack.current.pop();
-      if (previous && previous.isConnected) {
-        previous.focus();
-      } else if (dialogRef.current) {
-        focusFirst(dialogRef.current);
-      }
+      // 父组件的 inert 清理在子 effect 之后执行；延后一帧再归还焦点，
+      // 否则浏览器会拒绝聚焦仍在 inert 子树里的按钮。
+      window.setTimeout(() => {
+        const action = previous?.getAttribute('data-action') ?? null;
+        let target: HTMLElement | null = previous && previous.isConnected ? previous : null;
+        if (!target && action && dialogRef.current) {
+          target = dialogRef.current.querySelector<HTMLElement>(`[data-action="${action}"]`);
+        }
+        if (!target && dialogRef.current) {
+          target = focusableWithin(dialogRef.current)[0] ?? null;
+        }
+        target?.focus();
+      }, 0);
     }
     depthRef.current = depth;
   }, [depth, overlay]);
 
   useEffect(() => {
     if (!overlay) return undefined;
+    const focusHandler = (event: FocusEvent): void => {
+      if (event.target instanceof HTMLElement && dialogRef.current?.contains(event.target)) {
+        lastFocused.current = event.target;
+      }
+    };
+    document.addEventListener('focusin', focusHandler);
     const handler = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -59,7 +78,10 @@ export function OverlayHost({
       }
     };
     document.addEventListener('keydown', handler, true);
-    return () => document.removeEventListener('keydown', handler, true);
+    return () => {
+      document.removeEventListener('keydown', handler, true);
+      document.removeEventListener('focusin', focusHandler);
+    };
   }, [overlay, store]);
 
   return (

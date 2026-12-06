@@ -289,6 +289,10 @@
   display: none;
 }
 
+.wb-root[data-layout="narrow"][data-mobile-canvas="true"] .wb-header {
+  display: none;
+}
+
 .wb-root[data-layout="narrow"] .wb-header {
   gap: 0.35rem;
   padding: 0.4rem 0.5rem;
@@ -1273,10 +1277,6 @@
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;
-}
-
-@media (max-width: 0px) {
-  /* 占位：断点由容器测量控制，故意不写视口媒体查询。 */
 }
 
 @media (prefers-reduced-motion: reduce) {

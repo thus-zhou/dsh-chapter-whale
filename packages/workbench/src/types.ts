@@ -138,6 +138,8 @@ export interface ApprovalDecisionInput {
   decision: ApprovalDecision;
   scopeChoice: ApprovalScopeChoice;
   expectedPolicyRev: number;
+  /** 宿主扩展：由受信作者通道在提交瞬间签发的挑战，UI 组件不接触。 */
+  challenge?: string;
 }
 
 export interface ApprovalReceiptDTO {

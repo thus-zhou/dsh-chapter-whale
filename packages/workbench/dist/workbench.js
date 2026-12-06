@@ -9348,12 +9348,14 @@ function OverlayHost({
 }) {
   const dialogRef = (0, import_react8.useRef)(null);
   const focusStack = (0, import_react8.useRef)([]);
+  const lastFocused = (0, import_react8.useRef)(null);
   const depthRef = (0, import_react8.useRef)(0);
   const depth = state.overlays.length;
   (0, import_react8.useEffect)(() => {
     if (depth > depthRef.current) {
       const active = document.activeElement;
-      if (active instanceof HTMLElement) focusStack.current.push(active);
+      const candidate = active instanceof HTMLElement && active !== document.body ? active : lastFocused.current;
+      if (candidate) focusStack.current.push(candidate);
       if (dialogRef.current) {
         focusFirst(dialogRef.current);
         announce(
@@ -9362,16 +9364,28 @@ function OverlayHost({
       }
     } else if (depth < depthRef.current) {
       const previous = focusStack.current.pop();
-      if (previous && previous.isConnected) {
-        previous.focus();
-      } else if (dialogRef.current) {
-        focusFirst(dialogRef.current);
-      }
+      window.setTimeout(() => {
+        const action = previous?.getAttribute("data-action") ?? null;
+        let target = previous && previous.isConnected ? previous : null;
+        if (!target && action && dialogRef.current) {
+          target = dialogRef.current.querySelector(`[data-action="${action}"]`);
+        }
+        if (!target && dialogRef.current) {
+          target = focusableWithin(dialogRef.current)[0] ?? null;
+        }
+        target?.focus();
+      }, 0);
     }
     depthRef.current = depth;
   }, [depth, overlay]);
   (0, import_react8.useEffect)(() => {
     if (!overlay) return void 0;
+    const focusHandler = (event) => {
+      if (event.target instanceof HTMLElement && dialogRef.current?.contains(event.target)) {
+        lastFocused.current = event.target;
+      }
+    };
+    document.addEventListener("focusin", focusHandler);
     const handler = (event) => {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -9384,7 +9398,10 @@ function OverlayHost({
       }
     };
     document.addEventListener("keydown", handler, true);
-    return () => document.removeEventListener("keydown", handler, true);
+    return () => {
+      document.removeEventListener("keydown", handler, true);
+      document.removeEventListener("focusin", focusHandler);
+    };
   }, [overlay, store]);
   return /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("div", { className: "wb-overlay-host", "data-overlay-host": true, children: overlay ? /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
     "div",

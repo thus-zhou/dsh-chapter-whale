@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>码章鲸 · 离线桌面宿主替身</title>
+    <link rel="stylesheet" href="../workbench/dist/workbench.css" />
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: #0b0e13;
+        color: #c9d4e0;
+        font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        font-size: 13px;
+      }
+      .harness {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+        padding: 6px 10px;
+        border-bottom: 1px solid #26303c;
+        background: #10151c;
+      }
+      .harness strong {
+        font-weight: 600;
+      }
+      .harness label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .harness input[type="number"] {
+        width: 80px;
+        padding: 2px 4px;
+        background: #1a2230;
+        border: 1px solid #2a3442;
+        border-radius: 4px;
+        color: inherit;
+      }
+      .harness button {
+        padding: 2px 8px;
+        background: #1a2230;
+        border: 1px solid #2a3442;
+        border-radius: 4px;
+        color: inherit;
+        cursor: pointer;
+      }
+      .panel-wrap {
+        padding: 0;
+        width: 100%;
+        overflow: hidden;
+      }
+      #panel {
+        width: 1280px;
+        height: 720px;
+        max-width: 100vw;
+        border: 0;
+        background: #0f1319;
+        overflow: hidden;
+      }
+      .harness-note {
+        color: #7f8d9e;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="harness" data-harness-ui>
+      <strong>离线桌面宿主替身</strong>
+      <span class="harness-note">同一份 dist 构建 · FakeTransport · 仅测试</span>
+      <label>面板宽度 <input id="harness-width" type="number" min="280" step="1" value="1280" /></label>
+      <button id="harness-unmount" type="button">卸载</button>
+      <button id="harness-mount" type="button">挂载</button>
+    </header>
+    <div class="panel-wrap">
+      <div id="panel"></div>
+    </div>
+    <script type="module" src="./host.js"></script>
+  </body>
+</html>

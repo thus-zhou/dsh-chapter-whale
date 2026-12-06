@@ -255,6 +255,9 @@
 .wb-root[data-layout=narrow] .wb-brand-name {
   display: none;
 }
+.wb-root[data-layout=narrow][data-mobile-canvas=true] .wb-header {
+  display: none;
+}
 .wb-root[data-layout=narrow] .wb-header {
   gap: 0.35rem;
   padding: 0.4rem 0.5rem;
@@ -1095,8 +1098,6 @@
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;
-}
-@media (max-width: 0px) {
 }
 @media (prefers-reduced-motion: reduce) {
   .wb-root *,

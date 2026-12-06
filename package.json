@@ -68,7 +68,8 @@
     "screenshots.json",
     "scripts/check-release.mjs",
     "contracts/",
-    "packages/workbench/dist/"
+    "packages/workbench/dist/",
+    "packages/host-dsh/dist/"
   ],
   "publishConfig": {
     "access": "public",

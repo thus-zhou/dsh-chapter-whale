@@ -12,10 +12,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from urllib.parse import quote
 
 from cw_core.errors import CwError
 from cw_core.paths import is_within, real
@@ -201,10 +204,25 @@ class WorkspaceLocator:
         path = self.manager_database()
         if path is None:
             return rows, unresolved
-        uri = f"file:{path.as_posix()}?mode=ro"
+        wal = path.with_name(path.name + "-wal")
+        temporary: Optional[str] = None
+        conn: Optional[sqlite3.Connection] = None
         try:
+            if wal.exists():
+                # Copy the WAL family so opening it cannot write a reader mark
+                # into the author's -shm file.  The locator is read-only.
+                temporary = tempfile.mkdtemp(prefix="cw-locator-")
+                copy = Path(temporary) / path.name
+                shutil.copy2(path, copy)
+                shutil.copy2(wal, Path(temporary) / (path.name + "-wal"))
+                shm = path.with_name(path.name + "-shm")
+                if shm.exists():
+                    shutil.copy2(shm, Path(temporary) / (path.name + "-shm"))
+                uri = f"file:{quote(copy.as_posix(), safe='/:')}?mode=ro"
+            else:
+                uri = f"file:{quote(path.as_posix(), safe='/:')}?mode=ro&immutable=1"
             conn = sqlite3.connect(uri, uri=True, timeout=5)
-        except sqlite3.Error as exc:  # pragma: no cover - platform dependent
+        except (sqlite3.Error, OSError) as exc:  # pragma: no cover - platform dependent
             return rows, [{"code": "manager_unreadable", "path": str(path), "detail": str(exc)}]
         try:
             conn.row_factory = sqlite3.Row
@@ -233,7 +251,10 @@ class WorkspaceLocator:
         except sqlite3.Error as exc:
             unresolved.append({"code": "manager_unreadable", "path": str(path), "detail": str(exc)})
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
+            if temporary:
+                shutil.rmtree(temporary, ignore_errors=True)
         return rows, unresolved
 
     def _scan_books_dir(self) -> List[Path]:
