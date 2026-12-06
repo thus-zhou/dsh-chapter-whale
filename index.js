@@ -455,6 +455,7 @@ const SAFE_METHODS = new Set(['GET', 'HEAD']);
 export function parseTarget(rawTarget) {
   const raw = String(rawTarget || '/');
   if (!raw.startsWith(`${ROUTE}/`) && raw !== ROUTE) return { error: 'outside-route' };
+  if (raw.includes('#') || /[\r\n\0]/.test(raw)) return { error: 'invalid-target' };
   const queryAt = raw.indexOf('?');
   const pathname = queryAt === -1 ? raw : raw.slice(0, queryAt);
   const search = queryAt === -1 ? '' : raw.slice(queryAt);
@@ -475,7 +476,7 @@ export function parseTarget(rawTarget) {
   if (segments.some((part) => part === '' || part === '.' || part === '..')) {
     return { error: 'dot-segment' };
   }
-  if (segments.some((part) => part.includes('%') || part.includes('?'))) {
+  if (segments.some((part) => part.includes('%') || part.includes('?') || part.includes('#'))) {
     return { error: 'encoded-separator' };
   }
   return { segments, search, suffix };
@@ -743,6 +744,10 @@ async function ensureStarted(config, signal) {
       // Do not leave a half-started detached worker behind: an aborted tool call
       // must not keep occupying the port until the full start timeout expires.
       terminateSpawnedTree(child, null);
+      if (spawnedChild === child) {
+        spawnedChild = null;
+        spawnedMeta = null;
+      }
       return { started: false, aborted: true, pid: child.pid };
     };
     while (Date.now() < deadline) {
@@ -821,6 +826,15 @@ async function ensureStarted(config, signal) {
  */
 async function stopService(config, signal) {
   const state = await probe(config, signal);
+  if (state.foreign) {
+    return {
+      stopped: false,
+      running: true,
+      code: 'foreign-process',
+      pid: Number.isInteger(state.health?.pid) ? state.health.pid : null,
+      detail: state.error || '端口上的服务不属于当前工作区；插件不会停止其他工作区的服务',
+    };
+  }
   if (!state.running && !state.backendAlive) return { stopped: false, running: false, detail: '服务未在运行' };
   const pid = state.health?.pid;
   if (!Number.isInteger(pid)) {
@@ -893,7 +907,13 @@ function readBody(request, limit) {
     const chunks = [];
     let size = 0;
     let tooLarge = false;
+    let ended = false;
     let failed = false;
+    const abortRead = () => {
+      if (ended || failed) return;
+      failed = true;
+      fail(Object.assign(new Error('请求连接已中断'), { name: 'AbortError' }));
+    };
     request.on('data', (chunk) => {
       if (failed) return;
       size += chunk.length;
@@ -909,6 +929,7 @@ function readBody(request, limit) {
       chunks.push(chunk);
     });
     request.on('end', () => {
+      ended = true;
       if (failed) return;
       if (tooLarge) {
         failed = true;
@@ -917,6 +938,8 @@ function readBody(request, limit) {
         done(Buffer.concat(chunks));
       }
     });
+    request.on('aborted', abortRead);
+    request.on('close', abortRead);
     request.on('error', (error) => {
       if (failed) return;
       failed = true;
@@ -1088,15 +1111,20 @@ async function forward(request, response, config, context, targetPath, search) {
       return;
     }
     const buffer = Buffer.from(await upstream.arrayBuffer());
-    response.writeHead(upstream.status, {
-      'content-type': upstream.headers.get('content-type') || 'application/json; charset=utf-8',
-      'content-length': buffer.length,
+    const noBodyStatus = [204, 205, 304].includes(upstream.status);
+    const headersOut = {
       'cache-control': 'no-store',
       'x-content-type-options': 'nosniff',
       'cross-origin-resource-policy': 'same-origin',
       vary: 'origin',
-    });
-    response.end(method === 'HEAD' ? undefined : buffer);
+    };
+    if (!noBodyStatus) {
+      headersOut['content-type'] = upstream.headers.get('content-type') || 'application/json; charset=utf-8';
+      const upstreamLength = method === 'HEAD' ? upstream.headers.get('content-length') : null;
+      headersOut['content-length'] = upstreamLength ?? buffer.length;
+    }
+    response.writeHead(upstream.status, headersOut);
+    response.end(method === 'HEAD' || noBodyStatus ? undefined : buffer);
   } catch (error) {
     const aborted = error?.name === 'AbortError';
     sendJson(response, aborted ? 504 : 502, {
@@ -1253,7 +1281,7 @@ export function createHandler(config, token) {
       try { await config.hostModels.sync((...args) => requestUpstream(config, ...args)); }
       catch { /* Manual providers remain accessible when the host catalog is unavailable. */ }
     } else if (method === 'POST' && config.hostModels && !config.hostModels.syncedProvider
-        && (/^\/api\/ai\/(test|roles\/)/.test(suffix) || /^\/api\/projects\/[^/]+\/(plan|generate|chapters\/\d+\/(polish|review|revision|annotations\/run|annotations\/[^/]+\/followup|sync-memory)|chief\/messages|book-directives\/.*|tasks\/[^/]+\/retry|directives\/[^/]+\/amend|world-state\/facts)/.test(suffix) || /^\/api\/chief\/messages$/.test(suffix) || /^\/api\/jobs\/[^/]+\/run$/.test(suffix))) {
+        && (/^\/api\/ai\/(test|roles\/)/.test(suffix) || /^\/api\/projects\/[^/]+\/(plan|generate|stage|batches\/[^/]+\/resume|creative\/(chat|expand)|samples\/[^/]+\/learn|(style-profile|memory|continuity)\/rebuild|quality\/\d+\/review|chapters\/\d+\/(polish|review|revision|annotations\/run|annotations\/[^/]+\/followup|sync-memory)|chief\/messages|book-directives\/.*|tasks\/[^/]+\/retry|directives\/[^/]+\/amend|world-state\/facts)/.test(suffix) || /^\/api\/chief\/messages$/.test(suffix) || /^\/api\/jobs\/[^/]+\/(run|recover|approve)$/.test(suffix))) {
       try { await config.hostModels.sync((...args) => requestUpstream(config, ...args)); }
       catch { /* Keep explicit provider errors visible if host catalog is absent. */ }
     }
@@ -1347,23 +1375,31 @@ async function requestUpstream(config, method, path, body, signal) {
 }
 
 function assertToolPath(path, method) {
-  if (!path.startsWith('/api/')) throw new Error('path 必须以 /api/ 开头');
-  // Decode before judging, exactly like the HTTP bridge: `%2e%2e%2f` must not
-  // travel one segment deeper through the tool than it does through the panel.
-  let decoded = path;
+  if (typeof path !== 'string' || !path.startsWith('/api/')) throw new Error('path 必须以 /api/ 开头');
+  if (path.includes('#') || /[\r\n\0]/.test(path)) {
+    throw new Error('path 不允许包含片段标识、换行或空字节');
+  }
+  const queryAt = path.indexOf('?');
+  const pathname = queryAt === -1 ? path : path.slice(0, queryAt);
+  // Decode pathname only (never split '?' after decodeURIComponent, or `%3f`
+  // would truncate `/../` segments before validation while fetch still sends them).
+  let decoded;
   try {
-    decoded = decodeURIComponent(path);
+    decoded = decodeURIComponent(pathname);
   } catch {
     throw new Error('path 不是合法的 URL 编码');
   }
   if (decoded.includes('\\') || decoded.includes('\0')) {
     throw new Error('path 不允许包含反斜杠或空字节');
   }
-  const segments = decoded.split('?')[0].split('/').filter(Boolean);
+  if (!decoded.startsWith('/')) {
+    throw new Error('path 必须以 /api/ 开头');
+  }
+  const segments = decoded.split('/').slice(1);
   if (segments.some((part) => part === '.' || part === '..' || part === '')) {
     throw new Error('path 不允许包含上级目录引用或空段');
   }
-  if (segments.some((part) => part.includes('%') || part.includes('?'))) {
+  if (segments.some((part) => part.includes('%') || part.includes('?') || part.includes('#'))) {
     throw new Error('path 不允许包含二次编码或查询分隔符');
   }
   if (method === 'GET') {

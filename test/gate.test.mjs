@@ -604,3 +604,64 @@ test('C-41 客户端断开后中止上游 POST', async (t) => {
   request.destroy();
   assert.equal(await waitFor(() => closed), true, '客户端断开后上游仍在运行');
 });
+
+test('工具：拒绝 %3f 截断绕过、空段与片段标识 #', async () => {
+  const { assertToolPath } = __internals;
+  assert.deepEqual(assertToolPath('/api/projects/demo/chapters?limit=10', 'GET'), [
+    'api', 'projects', 'demo', 'chapters',
+  ]);
+  for (const [badPath, method] of [
+    ['/api/projects/create%3f/../../secrets', 'POST'],
+    ['/api/overview%3f/../../_service', 'GET'],
+    ['/api/projects/create%3f', 'POST'],
+    ['/api//overview', 'GET'],
+    ['/api/projects/create/', 'POST'],
+    ['/api/projects/create#fragment', 'POST'],
+    ['/api/projects/create%23', 'POST'],
+  ]) {
+    assert.throws(() => assertToolPath(badPath, method), /上级目录|空段|分隔符|片段/);
+  }
+});
+
+test('代理透传 204 无响应体状态码且请求体中途断开能及时中止', async (t) => {
+  const upstream = createServer((req, res) => {
+    req.resume();
+    if (req.url === '/api/empty') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  const upstreamPort = await listen(upstream);
+  t.after(() => closeServer(upstream));
+  const cfg = resolveConfig({ rootDir: fixture, port: upstreamPort, autoStart: false });
+  const host = createServer(createHandler(cfg, TOKEN));
+  const hostPort = await listen(host);
+  t.after(() => closeServer(host));
+
+  const emptyRes = await fetch(`http://127.0.0.1:${hostPort}/novel-helper/api/empty`, {
+    headers: { 'x-novel-helper-token': TOKEN },
+  });
+  assert.equal(emptyRes.status, 204);
+  assert.equal(emptyRes.headers.get('content-length'), null);
+
+  // 客户端在分块上传未结束前断开，服务端不得无限挂起 readBody
+  const aborted = await new Promise((resolve) => {
+    const req = httpRequest({
+      host: '127.0.0.1', port: hostPort, path: `${__internals.ROUTE}/api/projects`,
+      method: 'POST',
+      headers: {
+        host: `127.0.0.1:${hostPort}`,
+        'x-novel-helper-token': TOKEN,
+        'transfer-encoding': 'chunked',
+        'content-type': 'application/json',
+      },
+    }, () => resolve('responded'));
+    req.on('error', () => resolve('aborted'));
+    req.write('{"partial":');
+    setTimeout(() => req.destroy(), 30);
+  });
+  assert.equal(aborted, 'aborted');
+});
