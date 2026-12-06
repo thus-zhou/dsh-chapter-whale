@@ -546,6 +546,7 @@ export interface WorkbenchTransport {
   readonly kind: string;
   createSession(input: CreateSessionInput): Promise<SessionDTO>;
   listBooks(): Promise<BookDTO[]>;
+  createBook?(input: { title: string }): Promise<BookDTO>;
   submitTurn(sessionId: string, input: SubmitTurnInput): Promise<TurnAcceptedDTO>;
   controlRun(runId: string, input: RunControlInput): Promise<RunControlReceiptDTO>;
   decideApproval(approvalId: string, input: ApprovalDecisionInput): Promise<ApprovalReceiptDTO>;

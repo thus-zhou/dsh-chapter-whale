@@ -108,6 +108,19 @@ export function App({ store }: AppProps): React.ReactElement {
               ))}
             </select>
           </label>
+          {project.books.length === 0 ? (
+            <button
+              type="button"
+              className="wb-btn wb-btn-small"
+              data-testid="create-first-book"
+              onClick={() => {
+                const title = window.prompt('给新作品起个名字');
+                if (title && title.trim()) void store.createBook(title);
+              }}
+            >
+              新建作品
+            </button>
+          ) : null}
           {state.unreadBriefs > 0 ? (
             <span className="wb-badge" data-testid="unread-briefs">
               {`${state.unreadBriefs} 条未读简报`}

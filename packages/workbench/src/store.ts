@@ -5,6 +5,7 @@
  * reducer 拒收旧代次，避免切书后旧回包渲染到新书。
  */
 import {
+  EMPTY_CAPABILITIES,
   type ApprovalDecision,
   type ApprovalScopeChoice,
   type CanvasResourceDTO,
@@ -134,6 +135,20 @@ export class WorkbenchStore {
       this.options.onError?.(api);
       this.dispatch({ type: 'BOOT_FAILED', error: errorText(api) });
     }
+  }
+
+  /** First-run path: create a book from the empty workbench and activate it. */
+  async createBook(title: string): Promise<void> {
+    const name = title.trim();
+    if (!name) throw new Error('作品名不能为空');
+    if (!this.transport.createBook) throw new Error('当前宿主不支持新建作品');
+    const book = await this.transport.createBook({ title: name });
+    this.dispatch({
+      type: 'BOOKS_LOADED',
+      books: [...this.state.project.books.filter((item) => item.bookId !== book.bookId), book],
+      capabilities: this.state.project.capabilities ?? EMPTY_CAPABILITIES,
+    });
+    await this.activateBook(book.bookId);
   }
 
   async selectBook(bookId: string): Promise<void> {

@@ -9671,6 +9671,19 @@ function App({ store }) {
                 }
               )
             ] }),
+            project.books.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "wb-btn wb-btn-small",
+                "data-testid": "create-first-book",
+                onClick: () => {
+                  const title = window.prompt("给新作品起个名字");
+                  if (title && title.trim()) void store.createBook(title);
+                },
+                children: "新建作品"
+              }
+            ) : null,
             state.unreadBriefs > 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "wb-badge", "data-testid": "unread-briefs", children: `${state.unreadBriefs} 条未读简报` }) : null,
             /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("div", { className: "wb-header-spacer" }),
             canvas.deferred ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
@@ -10150,7 +10163,25 @@ var HttpTransport = class {
       };
     });
   }
-  submitTurn(sessionId, input) {
+  async createBook(input) {
+    const raw = await this.request("/api/v1/books", {
+      method: "POST",
+      body: JSON.stringify({ title: input.title })
+    });
+    if (!isRecord(raw) || typeof raw.bookId !== "string" || typeof raw.title !== "string") {
+      throw contractMismatch("POST /books 必须返回 {bookId,title}", {
+        received: isRecord(raw) ? Object.keys(raw) : typeof raw
+      });
+    }
+    return {
+      bookId: raw.bookId,
+      title: raw.title,
+      updatedAt: asString(raw.updatedAt),
+      chapterCount: asNumber(raw.chapterCount),
+      legacyAlias: typeof raw.legacyAlias === "string" ? raw.legacyAlias : null
+    };
+  }
+  async submitTurn(sessionId, input) {
     return this.request(`/api/v1/sessions/${encodeURIComponent(sessionId)}/turns`, {
       method: "POST",
       body: JSON.stringify(input)
@@ -10438,6 +10469,19 @@ var WorkbenchStore = class {
       this.options.onError?.(api);
       this.dispatch({ type: "BOOT_FAILED", error: errorText(api) });
     }
+  }
+  /** First-run path: create a book from the empty workbench and activate it. */
+  async createBook(title) {
+    const name = title.trim();
+    if (!name) throw new Error("作品名不能为空");
+    if (!this.transport.createBook) throw new Error("当前宿主不支持新建作品");
+    const book = await this.transport.createBook({ title: name });
+    this.dispatch({
+      type: "BOOKS_LOADED",
+      books: [...this.state.project.books.filter((item) => item.bookId !== book.bookId), book],
+      capabilities: this.state.project.capabilities ?? EMPTY_CAPABILITIES
+    });
+    await this.activateBook(book.bookId);
   }
   async selectBook(bookId) {
     if (bookId === this.state.project.currentBookId && this.state.project.sessionId) return;

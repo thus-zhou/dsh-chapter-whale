@@ -444,7 +444,23 @@ export class HttpTransport implements WorkbenchTransport {
     });
   }
 
-  submitTurn(sessionId: string, input: SubmitTurnInput): Promise<TurnAcceptedDTO> {
+  async createBook(input: { title: string }): Promise<BookDTO> {
+    const raw = await this.request<unknown>('/api/v1/books', {
+      method: 'POST',
+      body: JSON.stringify({ title: input.title }),
+    });
+    if (!isRecord(raw) || typeof raw.bookId !== 'string' || typeof raw.title !== 'string') {
+      throw contractMismatch('POST /books 必须返回 {bookId,title}', {
+        received: isRecord(raw) ? Object.keys(raw) : typeof raw,
+      });
+    }
+    return {
+      bookId: raw.bookId, title: raw.title, updatedAt: asString(raw.updatedAt),
+      chapterCount: asNumber(raw.chapterCount), legacyAlias: typeof raw.legacyAlias === 'string' ? raw.legacyAlias : null,
+    };
+  }
+
+  async submitTurn(sessionId: string, input: SubmitTurnInput): Promise<TurnAcceptedDTO> {
     return this.request<TurnAcceptedDTO>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/turns`, {
       method: 'POST',
       body: JSON.stringify(input),
