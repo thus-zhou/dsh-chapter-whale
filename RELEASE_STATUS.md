@@ -1,18 +1,19 @@
 # 码章鲸验证与发布记录
 
-## 0.8.0 候选版本
+## 0.8.0 已发布版本
 
-[PR #4](https://github.com/thus-zhou/dsh-chapter-whale/pull/4) 的候选版本为 `0.8.0`（本版本严格作为 `0.8.0` 发布），功能和修复见 [更新日志](CHANGELOG.md)。源码清单包含 `1189` 个受管后端文件（完整清单共 `3442` 项），`buildId` 为 `283365ac73efbb2c08eebdf5871be17dc5f4cdaf71dce92289934e2909fe1fa4`。
+[PR #4](https://github.com/thus-zhou/dsh-chapter-whale/pull/4) 已合并至 `main`（`ceba5d8`），严格作为 `0.8.0` 正式发布，功能和修复见 [更新日志](CHANGELOG.md)。源码清单包含 `1189` 个受管后端文件（完整清单共 `3442` 项），`buildId` 为 `283365ac73efbb2c08eebdf5871be17dc5f4cdaf71dce92289934e2909fe1fa4`。
 
 - **干净源码门禁（`node scripts/check-release.mjs --local`）**：`1189` 个文件与清单一致，跳过 `2253` 个缺席 `runtime` 项，`buildId` 复算一致。
 - **Node / 面板与宿主桥契约（`npm test`）**：共 `225` 项，`224 pass / 0 fail / 1 skipped`（Windows 11，POSIX-only 用例跳过）。
 - **发行与文档回归（`node --test scripts/test-release-fix.mjs`）**：共 `8` 项，`7 pass / 0 fail / 1 skipped`。
 - **后端集成层（`python -B -X utf8 -m unittest discover -s backend/integration -t backend`）**：共 `1721` 项，全部通过（`0 fail / 0 error / 24 skipped`）。
 - **后端管理层（`python -B -X utf8 -m unittest discover -s backend/manager -t backend`）**：共 `290` 项，全部通过（`0 fail / 0 error / 1 skipped`）。
+- **Windows 真机包首启与无头浏览器端到端冒烟**：`npm pack` + `scripts/verify-package.mjs` 验证 `v0.7.0` 固定运行时拉取与服务启停（`success: true`，`0` 错误）；本地无头 Chromium + `index.js` 代理 + FastAPI 管理服务全链路冒烟通过（`0` 页错、`0` 个 5xx）。
 
-Windows 轻量包安装 `0.8.0` 的后端代码，并复用已发布的 [v0.7.0 固定 Python 与浏览器运行时](https://github.com/thus-zhou/dsh-chapter-whale/releases/tag/v0.7.0)。公开渠道与 `market/*` 清单当前保留已发布的 `0.7.5`，待 `0.8.0` GitHub Release 与 npm 发布完成后同步。
+Windows 轻量包安装 `0.8.0` 的后端代码，并复用已发布的 [v0.7.0 固定 Python 与浏览器运行时](https://github.com/thus-zhou/dsh-chapter-whale/releases/tag/v0.7.0)。
 
-## 0.7.5 已发布版本
+## 0.7.5 历史版本
 
 0.7.5 在 `feat/v0.7.5` 分支完成对 0.7.4 用户反馈 9 大问题的修复、界面四工作区收敛、免费渠道自愈与「最多 2 次自动审查转人工复核」闭环重构。逐项修复和回归证据见 [复测记录](docs/retest-0.7.5.md)，行为变更见 [更新日志](CHANGELOG.md)。
 
@@ -31,11 +32,11 @@ Windows 轻量插件复用 [v0.7.0 固定 Python 与浏览器运行时](https://
 
 ## 公开发布与 CI 验证状态
 
-- **GitHub Release**：[v0.7.5](https://github.com/thus-zhou/dsh-chapter-whale/releases/tag/v0.7.5) 已发布并设为 `latest`（`dsh-chapter-whale-0.7.5.tgz`，`12,462,042` 字节，SHA-256 `c52e25826c89f626de2fedb691eb108cbc72c98389c57b9f4bc554c77f46bce0`）。
-- **npm 仓库**：[`dsh-chapter-whale@0.7.5`](https://www.npmjs.com/package/dsh-chapter-whale) 已由 [npm-publish 工作流 #45785086229](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/45785086229) 发布为 `latest`，在线包校验与轻量归档逐字节一致。
-- **跨平台源码门禁**：[Source checks #45783829392](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/45783829392) 全部 10 项作业通过（Ubuntu / Windows / macOS × Node & Python 3.11/3.13 + `macos-first-start`）。
-- **公开包首启验证**：[Distribution first start #45784580478](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/45784580478) 通过（Windows 完整包 + 轻量包在线拉取 `v0.7.0` 运行时、macOS 隔离 `.venv` 首启）。
-- **插件市场同步**：自托管市场清单（`market/index.json`、`market/losebird-entry.json`、`market/catalog-entry.yml`）已更新至 `0.7.5`，社区目录 [awesome-dsh-plugin PR #18894](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/18894) 已同步更新至 `0.7.5` 等待审核。
+- **GitHub Release**：[v0.8.0](https://github.com/thus-zhou/dsh-chapter-whale/releases/tag/v0.8.0) 已发布并设为 `latest`（`dsh-chapter-whale-0.8.0.tgz`，`12,833,516` 字节，SHA-256 `23fb4e0ae91d8219df5141ec8f06231e9af29d961aafa48ef6ba69bbb965ae09`）。
+- **npm 仓库**：[`dsh-chapter-whale@0.8.0`](https://www.npmjs.com/package/dsh-chapter-whale) 已由 [npm-publish 工作流 #47606924362](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/47606924362) 发布为 `latest`，在线包校验与轻量归档逐字节一致。
+- **跨平台源码门禁**：[Source checks #47605547072](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/47605547072) 全部 10 项作业通过（Ubuntu / Windows / macOS × Node & Python 3.11/3.13 + `macos-first-start`）。
+- **公开包首启验证**：[Distribution first start #47606665901](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/47606665901) 通过（Windows 完整包 + 轻量包在线拉取 `v0.7.0` 运行时、macOS 隔离 `.venv` 首启）。
+- **插件市场同步**：自托管市场清单（`market/index.json`、`market/losebird-entry.json`、`market/catalog-entry.yml`）已更新至 `0.8.0`；社区目录 [awesome-dsh-plugin PR #18894](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/18894)（`0.7.5`）已合并，待提交 `0.8.0` 更新 PR。
 
 ## 未实测边界说明
 
