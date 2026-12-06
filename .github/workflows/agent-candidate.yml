@@ -42,7 +42,7 @@ jobs:
           npm run typecheck
           npm run build
           cd ../..
-          node --test tests/workbench/node
+          node --test tests/workbench/node/core.test.mjs tests/workbench/node/host-dsh.test.mjs tests/workbench/node/http-contract.test.mjs
 
       - name: Install Playwright chromium
         run: |
