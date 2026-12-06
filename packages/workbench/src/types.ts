@@ -115,6 +115,8 @@ export interface TurnAcceptedDTO {
   runId: string;
   messageId: string;
   sessionRev: number;
+  state?: string;
+  finalText?: string;
 }
 
 export type ControlAction = 'pause' | 'resume' | 'cancel' | 'amend';

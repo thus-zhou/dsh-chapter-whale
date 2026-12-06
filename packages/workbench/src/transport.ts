@@ -461,10 +461,22 @@ export class HttpTransport implements WorkbenchTransport {
   }
 
   async submitTurn(sessionId: string, input: SubmitTurnInput): Promise<TurnAcceptedDTO> {
-    return this.request<TurnAcceptedDTO>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/turns`, {
+    const raw = await this.request<unknown>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/turns`, {
       method: 'POST',
       body: JSON.stringify(input),
     });
+    if (!isRecord(raw) || typeof raw.runId !== 'string' || typeof raw.messageId !== 'string') {
+      throw contractMismatch('POST /turns 必须返回 runId/messageId', {
+        received: isRecord(raw) ? Object.keys(raw) : typeof raw,
+      });
+    }
+    return {
+      runId: raw.runId,
+      messageId: raw.messageId,
+      sessionRev: asNumber(raw.sessionRev),
+      state: typeof raw.state === 'string' ? raw.state : undefined,
+      finalText: typeof raw.finalText === 'string' ? raw.finalText : undefined,
+    };
   }
 
   controlRun(runId: string, input: RunControlInput): Promise<RunControlReceiptDTO> {

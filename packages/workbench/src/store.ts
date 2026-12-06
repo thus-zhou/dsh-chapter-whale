@@ -346,6 +346,7 @@ export class WorkbenchStore {
         messageId: accepted.messageId,
         runId: accepted.runId,
         sessionRev: accepted.sessionRev,
+        finalText: accepted.finalText,
         meta,
       });
     } catch (error) {

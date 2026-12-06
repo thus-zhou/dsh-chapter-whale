@@ -8276,10 +8276,30 @@ function reducer(state, action) {
       }).filter(
         (message, index, list) => list.findIndex((candidate) => candidate.messageId === message.messageId) === index
       );
+      const committed = found ? messages : state.timeline.messages;
+      const finalText = (action.finalText ?? "").trim();
+      const withReply = finalText && !committed.some((message) => message.messageId === `assistant:${action.runId}`) ? [
+        ...committed,
+        {
+          messageId: `assistant:${action.runId}`,
+          clientMessageId: null,
+          role: "assistant",
+          text: finalText,
+          seq: state.timeline.lastSeq + 1,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+          status: "completed",
+          opId: null,
+          cards: []
+        }
+      ] : committed;
       return {
         ...state,
         project: { ...state.project, sessionRev: action.sessionRev },
-        timeline: { ...state.timeline, messages: found ? messages : state.timeline.messages },
+        timeline: {
+          ...state.timeline,
+          messages: withReply,
+          lastSeq: finalText ? state.timeline.lastSeq + 1 : state.timeline.lastSeq
+        },
         activeRun: {
           ...state.activeRun,
           run: state.activeRun.run ?? {
@@ -10182,10 +10202,22 @@ var HttpTransport = class {
     };
   }
   async submitTurn(sessionId, input) {
-    return this.request(`/api/v1/sessions/${encodeURIComponent(sessionId)}/turns`, {
+    const raw = await this.request(`/api/v1/sessions/${encodeURIComponent(sessionId)}/turns`, {
       method: "POST",
       body: JSON.stringify(input)
     });
+    if (!isRecord(raw) || typeof raw.runId !== "string" || typeof raw.messageId !== "string") {
+      throw contractMismatch("POST /turns 必须返回 runId/messageId", {
+        received: isRecord(raw) ? Object.keys(raw) : typeof raw
+      });
+    }
+    return {
+      runId: raw.runId,
+      messageId: raw.messageId,
+      sessionRev: asNumber(raw.sessionRev),
+      state: typeof raw.state === "string" ? raw.state : void 0,
+      finalText: typeof raw.finalText === "string" ? raw.finalText : void 0
+    };
   }
   controlRun(runId, input) {
     return this.request(`/api/v1/runs/${encodeURIComponent(runId)}/controls`, {
@@ -10654,6 +10686,7 @@ var WorkbenchStore = class {
         messageId: accepted.messageId,
         runId: accepted.runId,
         sessionRev: accepted.sessionRev,
+        finalText: accepted.finalText,
         meta
       });
     } catch (error) {

@@ -148,7 +148,7 @@ export type Action =
   | { type: 'TIMELINE_LOADING' }
   | { type: 'TIMELINE_ERROR'; error: string; meta: RequestMeta }
   | { type: 'OPTIMISTIC'; message: MessageDTO; meta: RequestMeta }
-  | { type: 'TURN_ACK'; clientMessageId: string; messageId: string; runId: string; sessionRev: number; meta: RequestMeta }
+  | { type: 'TURN_ACK'; clientMessageId: string; messageId: string; runId: string; sessionRev: number; finalText?: string; meta: RequestMeta }
   | { type: 'TURN_FAILED'; clientMessageId: string; matchText: string; error: string; meta: RequestMeta }
   | { type: 'EVENT'; event: import('./types').WorkbenchEvent; meta: RequestMeta }
   | { type: 'APPROVAL_SUBMITTING'; approvalId: string | null }
@@ -529,10 +529,32 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
           (message, index, list) =>
             list.findIndex((candidate) => candidate.messageId === message.messageId) === index,
         );
+      const committed = found ? messages : state.timeline.messages;
+      const finalText = (action.finalText ?? '').trim();
+      const withReply = finalText && !committed.some((message) => message.messageId === `assistant:${action.runId}`)
+        ? [
+            ...committed,
+            {
+              messageId: `assistant:${action.runId}`,
+              clientMessageId: null,
+              role: 'assistant' as const,
+              text: finalText,
+              seq: state.timeline.lastSeq + 1,
+              createdAt: new Date().toISOString(),
+              status: 'completed' as const,
+              opId: null,
+              cards: [],
+            },
+          ]
+        : committed;
       return {
         ...state,
         project: { ...state.project, sessionRev: action.sessionRev },
-        timeline: { ...state.timeline, messages: found ? messages : state.timeline.messages },
+        timeline: {
+          ...state.timeline,
+          messages: withReply,
+          lastSeq: finalText ? state.timeline.lastSeq + 1 : state.timeline.lastSeq,
+        },
         activeRun: {
           ...state.activeRun,
           run: state.activeRun.run ?? {

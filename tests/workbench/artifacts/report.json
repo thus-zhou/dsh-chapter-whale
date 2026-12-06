@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-06T13:42:40Z",
+  "generatedAt": "2026-12-06T13:45:12Z",
   "phase": 5,
   "command": "PLAYWRIGHT_BROWSERS_PATH=<playwright cache> python tests/workbench/run.py",
   "viewport": {
@@ -22,7 +22,7 @@
       "expected": "产物不含作者数据、本机路径或密钥",
       "actual": "clean",
       "status": "PASS",
-      "details": "422674 bytes · clean"
+      "details": "423944 bytes · clean"
     },
     {
       "id": "bundle-exports",
@@ -1335,7 +1335,7 @@
   ],
   "build": {
     "workbenchJs": "packages/workbench/dist/workbench.js",
-    "workbenchJsBytes": 422674,
+    "workbenchJsBytes": 423944,
     "workbenchCss": "packages/workbench/dist/workbench.css",
     "workbenchCssBytes": 35672,
     "hygiene": "clean"
@@ -1345,7 +1345,7 @@
     "exitCode": 0,
     "passed": 24,
     "failed": 0,
-    "outputTail": "✔ 乐观消息在 ack 与事件重放后只保留一条 (2.630118ms)\n✔ 旧书/旧代次的异步结果被拒收 (0.241613ms)\n✔ 事件 seq 单调，重放不重复追加卡片 (0.388189ms)\n✔ 草稿按 bookId 隔离，切书不丢另一本 (0.294483ms)\n✔ 画布固定或未保存时自动打开只进入待查看 (0.789652ms)\n✔ 另一本书的画布目标不会在当前书打开 (0.309491ms)\n✔ 切书清空上一本的授权与成本，SNAPSHOT 容忍缺省集合 (0.878399ms)\n✔ 布局测量只按容器宽度切换三档 (0.315683ms)\n✔ 审批挑战签发后只能消费一次 (4.370465ms)\n✔ 策略版本变化与过期都返回 stale_approval (0.337774ms)\n✔ 模型路径永远不能提交审批决定 (0.300856ms)\n✔ 同一元素重复挂载只创建一套根，引用计数归零才卸载 (0.365186ms)\n✔ Cordis effect 释放时只卸载一次 (0.411773ms)\n✔ DshTransport 以 nonce + X-Author-Channel 提交审批，失败不烧挑战 (39.469424ms)\n✔ 宿主收到 approval.requested 时自动签发挑战 (11.892736ms)\n✔ GET /books 解包 {books: []} 并拒绝非数组 (44.432131ms)\n✔ tokenProvider 为空时自动取 auth/session；取不到给出明确 403 (10.083629ms)\n✔ 真实 snapshot {session,asOfSeq,messages} 展平后驱动 SNAPSHOT 就绪 (29.411573ms)\n✔ bootstrap 遇到非数组 books 显示 contract_mismatch 而不是卡在 loading (6.067229ms)\n✔ SSE 正常结束后带 last seq 指数退避重连，取消后停止 (101.359649ms)\n✔ costs 使用服务端 fromUtc/toUtc 参数并归一化真实报表 (4.56008ms)\n✔ 价目保存发送数字 expectedRev 并归一化真实回执 (6.119719ms)\n✔ legacyLinks 只接受本地/相对入口 (0.632697ms)\n✔ 采纳建议不清空作者未发送的输入框草稿 (3.547289ms)\nℹ tests 24\nℹ suites 0\nℹ pass 24\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 330.200154"
+    "outputTail": "✔ 乐观消息在 ack 与事件重放后只保留一条 (2.751926ms)\n✔ 旧书/旧代次的异步结果被拒收 (0.264276ms)\n✔ 事件 seq 单调，重放不重复追加卡片 (0.385454ms)\n✔ 草稿按 bookId 隔离，切书不丢另一本 (0.2768ms)\n✔ 画布固定或未保存时自动打开只进入待查看 (0.462799ms)\n✔ 另一本书的画布目标不会在当前书打开 (0.370445ms)\n✔ 切书清空上一本的授权与成本，SNAPSHOT 容忍缺省集合 (0.907814ms)\n✔ 布局测量只按容器宽度切换三档 (0.333988ms)\n✔ 审批挑战签发后只能消费一次 (2.291561ms)\n✔ 策略版本变化与过期都返回 stale_approval (0.326573ms)\n✔ 模型路径永远不能提交审批决定 (0.395032ms)\n✔ 同一元素重复挂载只创建一套根，引用计数归零才卸载 (0.332353ms)\n✔ Cordis effect 释放时只卸载一次 (0.322415ms)\n✔ DshTransport 以 nonce + X-Author-Channel 提交审批，失败不烧挑战 (36.314402ms)\n✔ 宿主收到 approval.requested 时自动签发挑战 (13.103168ms)\n✔ GET /books 解包 {books: []} 并拒绝非数组 (43.66522ms)\n✔ tokenProvider 为空时自动取 auth/session；取不到给出明确 403 (14.98448ms)\n✔ 真实 snapshot {session,asOfSeq,messages} 展平后驱动 SNAPSHOT 就绪 (31.729635ms)\n✔ bootstrap 遇到非数组 books 显示 contract_mismatch 而不是卡在 loading (5.569226ms)\n✔ SSE 正常结束后带 last seq 指数退避重连，取消后停止 (102.299753ms)\n✔ costs 使用服务端 fromUtc/toUtc 参数并归一化真实报表 (4.295225ms)\n✔ 价目保存发送数字 expectedRev 并归一化真实回执 (5.829564ms)\n✔ legacyLinks 只接受本地/相对入口 (0.607761ms)\n✔ 采纳建议不清空作者未发送的输入框草稿 (3.602413ms)\nℹ tests 24\nℹ suites 0\nℹ pass 24\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 335.795868"
   },
   "consoleErrors": []
 }
