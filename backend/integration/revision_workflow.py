@@ -43,6 +43,7 @@ async def revise(project,chapter,content,source_sha,contract,executor,config,min
     # Initial expansion plus at most three editorial corrections per execution.
     # Total corrections persist across restarts and share the original limit.
     for _ in range(4):
+        plan = None
         failures=issues(project,rewritten)
         too_short=bool(min_words and body_chars(rewritten,chapter)<min_words)
         if need_edit or failures or too_short:
@@ -62,7 +63,6 @@ async def revise(project,chapter,content,source_sha,contract,executor,config,min
             if state.get('review'):suggestions+='\n'+editorial.revision_guidance(history,state['review'])
             mode=('targeted_fix' if state.get('review',{}).get('review_decision')=='needs_revision'
                   and not too_short and not state.get('force_rewrite') else 'rewrite')
-            plan=None
             if state.get('review') and state['review'].get('review_decision')=='needs_revision':
                 plan=revision_plan.classify(state['review'])
                 if strict:

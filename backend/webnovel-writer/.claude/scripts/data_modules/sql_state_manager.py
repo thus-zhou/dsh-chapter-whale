@@ -95,6 +95,24 @@ class SQLStateManager:
     def __init__(self, config=None):
         self.config = config or get_config()
         self._index_manager = IndexManager(config)
+        self._ensure_wal_mode()
+
+    def _ensure_wal_mode(self) -> None:
+        """为 index.db 启用 WAL 模式与 busy_timeout。"""
+        with self._index_manager._get_conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=20000")
+
+    def close(self) -> None:
+        """兼容上下文管理器的清理入口（连接均在每次操作后即时关闭）。"""
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
 
     # ==================== 实体操作 ====================
 
@@ -397,6 +415,8 @@ class SQLStateManager:
     def _update_last_appearance(self, entity_id: str, chapter: int):
         """更新实体的 last_appearance"""
         with self._index_manager._get_conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=20000")
             cursor = conn.cursor()
             cursor.execute("""
                 UPDATE entities SET
@@ -451,6 +471,7 @@ class SQLStateManager:
         result = {}
 
         with self._index_manager._get_conn() as conn:
+            conn.execute("PRAGMA busy_timeout=20000")
             cursor = conn.cursor()
             cursor.execute("SELECT alias, entity_id, entity_type FROM aliases")
             for row in cursor.fetchall():

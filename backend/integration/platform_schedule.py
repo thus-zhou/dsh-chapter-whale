@@ -371,11 +371,13 @@ def _clean_capabilities(raw: Mapping[str, Any]) -> Dict[str, Any]:
     for key in CAPABILITY_KEYS:
         value = raw.get(key) if isinstance(raw, Mapping) else None
         if key.startswith("can_"):
-            result[key] = None if value is None else bool(value)
+            result[key] = value if type(value) is bool else None
         else:
             try:
-                number = None if value in (None, "") else int(value)
-            except (TypeError, ValueError):
+                if isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+                    value = int(value)
+                number = value if type(value) is int else None
+            except ValueError:
                 number = None
             result[key] = None if number is None or number < 0 else number
     return result
@@ -383,6 +385,8 @@ def _clean_capabilities(raw: Mapping[str, Any]) -> Dict[str, Any]:
 
 def record_capability(observation: Mapping[str, Any]) -> Dict[str, Any]:
     """按观察证据写一条能力记录；未知项保持 None，绝不写“默认可以”。"""
+    from . import writer_runner as writer
+
     platform = str((observation or {}).get("platform") or "")
     account = str((observation or {}).get("account") or "")
     book_id = str((observation or {}).get("book_id") or "")
@@ -396,9 +400,11 @@ def record_capability(observation: Mapping[str, Any]) -> Dict[str, Any]:
         "timezone": str((observation or {}).get("timezone") or DEFAULT_TIMEZONE),
         "capabilities": _clean_capabilities((observation or {}).get("capabilities") or {}),
     }
-    document = load_capabilities()
-    document["records"][_capability_key(platform, account, book_id)] = record
-    save_capabilities(document)
+    target = capabilities_path()
+    with writer.file_lock(target.with_suffix('.json.lock'), blocking=True):
+        document = load_capabilities(target)
+        document["records"][_capability_key(platform, account, book_id)] = record
+        save_capabilities(document, target)
     return record
 
 
@@ -416,7 +422,7 @@ def capability_for(platform: str, account: str = "", book_id: str = "") -> Dict[
 
 
 def can_auto_schedule(capability: Mapping[str, Any]) -> Tuple[bool, str]:
-    """六项能力全部证实才允许自动排期。0 表示“没有容量”，不是“不限制”。"""
+    """能力与限额全部证实才允许自动排期。0 表示没有排期容量。"""
     if not isinstance(capability, Mapping):
         return False, "没有平台排期能力记录"
     caps = capability.get("capabilities") if isinstance(capability.get("capabilities"), Mapping) \
@@ -430,18 +436,18 @@ def can_auto_schedule(capability: Mapping[str, Any]) -> Tuple[bool, str]:
     for key, reason in checks:
         if caps.get(key) is not True:
             return False, reason
-    for key, reason in (("lead_time_minutes", "未知平台提前量（分钟）"),
-                        ("max_scheduled", "未知平台在排总量上限"),
-                        ("max_chapters_per_day", "未知平台每日排期上限")):
+    for key, label in (("lead_time_minutes", "平台提前量（分钟）"),
+                       ("max_scheduled", "平台在排总量上限"),
+                       ("max_chapters_per_day", "平台每日排期上限")):
         value = caps.get(key)
         if not isinstance(value, int) or isinstance(value, bool):
-            return False, reason
+            return False, f"未知{label}"
         if key == "lead_time_minutes":
             if value < 0:
                 return False, "平台提前量为负数"
             continue
         if value <= 0:
-            return False, reason.replace("未知", "为 0（无容量）")
+            return False, f"{label}为 0（无容量）"
     return True, ""
 
 

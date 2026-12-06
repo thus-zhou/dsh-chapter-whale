@@ -155,8 +155,10 @@ def record_item(project, *, entity, holder, chapter, quote, sha256, event="", be
                "event": _text(event, 200, required=False, field="事件"), "op_id": str(op_id or ""),
                "evidence": {"sha256": sha256, "quote": quote}, "created_at": bridge.now_iso()}
         for old in doc["events"]:
-            if (old.get("entity") == name and old.get("chapter") == chapter and old.get("event") == row["event"]
-                    and old.get("evidence") == row["evidence"] and old.get("after") == row["after"]):
+            if all(old.get(field) == row[field] for field in (
+                "entity", "chapter", "event", "evidence", "after", "status", "scope", "knowers",
+                "discovery", "story_time",
+            )):
                 return {"status": "reused", "event": old, "item": item}
         start = int(item.get("holder_chapter") or 0)
         item["name"] = name
@@ -210,7 +212,7 @@ def holder_at(project, entity, chapter, *, story_time=None, doc=None):
         return {"status": "unknown", "reason": "same_chapter_order_unknown", "entity": entity, "chapter": top,
                 "candidates": [{"holder": row.get("after"), "event": row.get("event"), "quote": row.get("evidence", {}).get("quote")}
                                for row in same]}
-    last = same[-1]
+    last = next((row for row in reversed(same) if row.get("status") == "confirmed"), same[-1])
     return {"status": "known", "entity": entity, "chapter": chapter, "holder": last.get("after"),
             "source_chapter": top, "confidence": last.get("status"),
             "quote": last.get("evidence", {}).get("quote"), "sha256": last.get("evidence", {}).get("sha256"),
@@ -225,7 +227,8 @@ def holder_rows(project, chapter, *, limit=20):
         view = holder_at(project, item.get("name") or key, chapter, doc=doc)
         name = str(item.get("name") or key)
         if view["status"] == "known":
-            rows.append(f"{name}：{view['holder']}（第{view['source_chapter']}章）")
+            confidence = "猜测，未证实，" if view["confidence"] == "guess" else ""
+            rows.append(f"{name}：{view['holder']}（{confidence}第{view['source_chapter']}章）")
         elif view.get("reason") == "same_chapter_order_unknown":
             rows.append(f"{name}：同章先后不明，暂按未知处理")
         else:
@@ -254,7 +257,7 @@ def item_knowledge(project, person, entity, chapter, *, scope="character", doc=N
         return {"status": "unknown", "reason": "source_changed", "person": person, "entity": entity}
     if len({row.get("after") for row in current}) > 1:
         return {"status": "unknown", "reason": "same_chapter_order_unknown", "person": person, "entity": entity}
-    latest = current[-1]
+    latest = next((row for row in reversed(current) if row.get("status") == "confirmed"), current[-1])
     return {"status": "known", "person": person, "entity": entity, "holder_at_event": latest.get("after"),
             "chapter": int(latest.get("chapter") or 0), "confidence": latest.get("status"),
             "quote": latest.get("evidence", {}).get("quote")}

@@ -76,10 +76,13 @@ class StyleSampler:
 
     @contextmanager
     def _get_conn(self):
-        """获取数据库连接（确保关闭，避免 Windows 下文件句柄泄漏导致无法清理临时目录）"""
+        """获取数据库连接（启用 WAL + busy_timeout 并确保关闭）。"""
         db_path = self.config.webnovel_dir / "style_samples.db"
-        conn = sqlite3.connect(str(db_path))
+        conn = sqlite3.connect(str(db_path), timeout=20.0)
         try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=20000")
             yield conn
         finally:
             conn.close()

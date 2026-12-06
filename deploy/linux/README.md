@@ -31,7 +31,7 @@ python -B -X utf8 scripts/build-linux-service.py --arch arm64 \
   --verify .tmp/linux-service/dsh-chapter-whale-service-linux-arm64-<version>.tar.gz
 
 # 容器镜像（buildx 按目标平台拉取同架构 python 基础镜像）
-docker buildx build --platform linux/arm64 -f deploy/linux/Dockerfile -t chapter-whale:0.7.0-arm64 .
+docker buildx build --platform linux/arm64 -f deploy/linux/Dockerfile -t chapter-whale:0.8.0-arm64 .
 ```
 
 `linux-service-manifest-<arch>.json` 逐文件记 sha256；`verify_archive()` 读 tar 成员本身，
@@ -125,11 +125,11 @@ systemd 单元已经声明 `User=10001`、`StateDirectory=chapter-whale`、
 ## 容器
 
 ```sh
-docker build -f deploy/linux/Dockerfile -t chapter-whale-service:0.7.0 .
+docker build -f deploy/linux/Dockerfile -t chapter-whale-service:0.8.0 .
 docker run -d --name chapter-whale \
   -v /srv/chapter-whale:/data \
   -v /srv/chapter-whale-config:/config:ro \
-  chapter-whale-service:0.7.0
+  chapter-whale-service:0.8.0
 ```
 
 `compose.yaml` 是同样的配置，带健康检查与 `stop_grace_period: 40s`。

@@ -18,6 +18,12 @@ def profile_path(project):
     return Path(project).resolve() / ".webnovel" / "style_profile.json"
 
 
+def _profile_lock(project):
+    from .writer_runner import file_lock
+
+    return file_lock(profile_path(project).with_suffix(".lock"), blocking=True)
+
+
 def _skeleton():
     return {
         "schema_version": SCHEMA_VERSION,
@@ -84,9 +90,10 @@ def _entry(sample_id, sha256, characters, stats, plan, semantic=None, status="st
 
 
 def record_sample(project, sample_id, *, sha256, characters, stats, plan, semantic=None, status="stats_only"):
-    doc = read(project)
-    doc["samples"][sample_id] = _entry(sample_id, sha256, characters, stats, plan, semantic, status)
-    return _write(project, doc)
+    with _profile_lock(project):
+        doc = read(project)
+        doc["samples"][sample_id] = _entry(sample_id, sha256, characters, stats, plan, semantic, status)
+        return _write(project, doc)
 
 
 def stat_sample(project, sample_id, text, sha256=None):
@@ -106,79 +113,84 @@ def stat_sample(project, sample_id, text, sha256=None):
 
 def rebuild(project, samples=None):
     """按现有样本重建档案；已有语义结果保留，除非样本哈希变了。"""
-    doc = read(project)
-    if samples is None:
-        from . import studio
+    from . import studio
 
-        samples = studio.sample_list(project)
-    keep = {}
-    for meta in samples:
-        identity = str(meta.get("id") or "")
-        if not identity:
-            continue
-        try:
-            text = (Path(project) / ".webnovel" / "samples" / (identity + ".txt")).read_text(encoding="utf-8")
-        except OSError:
-            continue
-        current = doc["samples"].get(identity) or {}
-        same = current.get("sha256") == meta.get("sha256")
-        stats = current.get("stats") if same and current.get("stats") else statistics(text)
-        plan = current.get("sampling") if same and current.get("sampling") else sample_plan(text)
-        semantic = current.get("semantic") if same else {}
-        keep[identity] = _entry(identity, meta.get("sha256", ""), len(text), stats, plan, semantic,
-                                current.get("state", "stats_only") if same else "stats_only")
-    doc["samples"] = keep
-    return _write(project, doc)
+    with _profile_lock(project):
+        doc = read(project)
+        if samples is None:
+            samples = studio.sample_list(project)
+        keep = {}
+        for meta in samples:
+            identity = str(meta.get("id") or "")
+            if not identity:
+                continue
+            try:
+                text = studio.read_sample(project, identity, meta.get("sha256"))
+            except (OSError, ValueError):
+                continue
+            current = doc["samples"].get(identity) or {}
+            same = current.get("sha256") == meta.get("sha256")
+            stats = current.get("stats") if same and current.get("stats") else statistics(text)
+            plan = current.get("sampling") if same and current.get("sampling") else sample_plan(text)
+            semantic = current.get("semantic") if same else {}
+            keep[identity] = _entry(identity, meta.get("sha256", ""), len(text), stats, plan, semantic,
+                                    current.get("state", "stats_only") if same else "stats_only")
+        doc["samples"] = keep
+        return _write(project, doc)
 
 
 def after_learn(project, sample_id, *, guide, semantic=None, mode="representative", segments=0):
-    doc = read(project)
-    entry = doc["samples"].get(sample_id) or _entry(sample_id, "", 0, {}, [])
-    entry["semantic"] = {"guide": (guide or "").strip(), "mode": mode, "segments": int(segments or 0),
-                          "learned_at": bridge.now_iso(), **(semantic or {})}
-    entry["state"] = "learned"
-    doc["samples"][sample_id] = entry
-    return _write(project, doc)
+    with _profile_lock(project):
+        doc = read(project)
+        entry = doc["samples"].get(sample_id) or _entry(sample_id, "", 0, {}, [])
+        entry["semantic"] = {"guide": (guide or "").strip(), "mode": mode, "segments": int(segments or 0),
+                              "learned_at": bridge.now_iso(), **(semantic or {})}
+        entry["state"] = "learned"
+        doc["samples"][sample_id] = entry
+        return _write(project, doc)
 
 
 def mark_failed(project, sample_id, error=""):
     """学习失败保留统计并按有限状态降级，不把整份档案清空。"""
-    doc = read(project)
-    entry = doc["samples"].get(sample_id)
-    if entry is None:
-        return doc
-    entry["state"] = "failed"
-    entry["error"] = str(error)[:300]
-    return _write(project, doc)
+    with _profile_lock(project):
+        doc = read(project)
+        entry = doc["samples"].get(sample_id)
+        if entry is None:
+            return doc
+        entry["state"] = "failed"
+        entry["error"] = str(error)[:300]
+        return _write(project, doc)
 
 
 def remove_sample(project, sample_id):
-    doc = read(project)
-    doc["samples"].pop(sample_id, None)
-    return _write(project, doc)
+    with _profile_lock(project):
+        doc = read(project)
+        doc["samples"].pop(sample_id, None)
+        return _write(project, doc)
 
 
 def options(project, *, enabled=None, strength=None, overrides=None):
-    doc = read(project)
-    if enabled is not None:
-        doc["enabled"] = bool(enabled)
-    if strength is not None:
-        try:
-            value = int(strength)
-        except (TypeError, ValueError):
-            raise ValueError("参考强度必须是 0 到 100 的整数")
-        if not 0 <= value <= 100:
-            raise ValueError("参考强度必须是 0 到 100 的整数")
-        doc["strength"] = value
-    if overrides is not None:
-        if not isinstance(overrides, dict):
-            raise ValueError("档案覆盖必须是对象")
-        if len(overrides) > 20 or any(not isinstance(key, str) or len(key) > 40 for key in overrides):
-            raise ValueError("档案覆盖字段过多")
-        if any(not isinstance(value, str) or len(value) > 400 for value in overrides.values()):
-            raise ValueError("档案覆盖内容过长")
-        doc["overrides"] = {key: value for key, value in overrides.items() if value.strip()}
-    return _write(project, doc)
+    with _profile_lock(project):
+        doc = read(project)
+        if enabled is not None:
+            doc["enabled"] = bool(enabled)
+        if strength is not None:
+            try:
+                value = int(strength)
+            except (TypeError, ValueError):
+                raise ValueError("参考强度必须是 0 到 100 的整数")
+            if not 0 <= value <= 100:
+                raise ValueError("参考强度必须是 0 到 100 的整数")
+            doc["strength"] = value
+        if overrides is not None:
+            if not isinstance(overrides, dict):
+                raise ValueError("档案覆盖必须是对象")
+            if len(overrides) > 20 or any(not isinstance(key, str) or len(key) > 40 for key in overrides):
+                raise ValueError("档案覆盖字段过多")
+            if any(not isinstance(value, str) or len(value) > 400 for value in overrides.values()):
+                raise ValueError("档案覆盖内容过长")
+            doc["overrides"] = {key: value for key, value in overrides.items() if value.strip()}
+        return _write(project, doc)
 
 
 def _weighted(samples, pick, digits=1):
@@ -209,17 +221,32 @@ def merged_stats(doc):
 
 
 def instruction(doc):
-    strength = int(doc.get("strength") or DEFAULT_STRENGTH)
+    try:
+        strength = max(0, min(100, int(doc.get("strength", DEFAULT_STRENGTH))))
+    except (TypeError, ValueError, OverflowError):
+        strength = DEFAULT_STRENGTH
     return (f"作者文风参考强度 {strength}/100（只是倾向参考，不承诺线性效果）。"
             "作者约定与已确认的人物、剧情优先于示范样本；不复制示范的原句、人名或情节。")
 
 
 def effective(project):
-    doc = read(project)
+    return _effective(read(project))
+
+
+def _guides(doc):
+    guides = []
+    samples = doc.get("samples")
+    for item in samples.values() if isinstance(samples, dict) else ():
+        semantic = item.get("semantic") if isinstance(item, dict) else None
+        guide = semantic.get("guide") if isinstance(semantic, dict) else None
+        if isinstance(guide, str) and guide.strip():
+            guides.append(guide.strip())
+    return guides
+
+
+def _effective(doc):
     enabled = bool(doc.get("enabled", True))
-    guides = [str((item.get("semantic") or {}).get("guide") or "").strip()
-              for item in (doc.get("samples") or {}).values()]
-    guides = [item for item in guides if item]
+    guides = _guides(doc)
     overrides = doc.get("overrides") or {}
     if not enabled:
         return {"enabled": False, "status": "disabled", "strength": doc.get("strength"),
@@ -231,7 +258,7 @@ def effective(project):
         "strength": doc.get("strength", DEFAULT_STRENGTH),
         "guide": guide,
         "overrides": overrides,
-        "instruction": instruction(doc) if guides else "",
+        "instruction": instruction(doc) if guides or overrides else "",
         "stats": merged_stats(doc),
     }
 
@@ -239,24 +266,20 @@ def effective(project):
 def digest(doc=None, project=None):
     """给创作约定哈希用；没有启用或没有内容时返回空串，保证旧项目哈希不变。"""
     doc = doc if doc is not None else read(project)
-    payload = effective(project) if project is not None else None
-    if payload is None:
-        enabled = bool(doc.get("enabled", True))
-        guides = [str((item.get("semantic") or {}).get("guide") or "").strip()
-                  for item in (doc.get("samples") or {}).values()]
-        payload = {"enabled": enabled, "strength": doc.get("strength"),
-                   "guide": "\n\n".join(item for item in guides if item),
-                   "overrides": doc.get("overrides") or {}}
-    if not payload.get("enabled") or not (payload.get("guide") or payload.get("overrides")):
+    if not doc.get("enabled", True):
         return ""
-    material = json.dumps({"strength": payload.get("strength"), "guide": payload.get("guide"),
-                           "overrides": payload.get("overrides")}, ensure_ascii=False, sort_keys=True)
+    guide = "\n\n".join(_guides(doc))
+    overrides = doc.get("overrides") or {}
+    if not guide and not overrides:
+        return ""
+    material = json.dumps({"strength": doc.get("strength"), "guide": guide,
+                           "overrides": overrides}, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 def public(project):
     doc = read(project)
-    effective_doc = effective(project)
+    effective_doc = _effective(doc)
     rows = []
     names = {}
     try:

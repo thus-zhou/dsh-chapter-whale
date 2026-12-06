@@ -72,7 +72,7 @@ def verify_endpoint(base_url):
     parts=urlsplit(base_url)
     if parts.scheme!='http' or parts.hostname!='127.0.0.1' or parts.path!='/v1' or parts.query or parts.fragment or parts.username or parts.password:
         raise ValueError('账号渠道网关仅允许本机127.0.0.1的/v1端点')
-    if parts.port not in owned_ports():raise ValueError('账号渠道网关不可用或端口已换用，尚未发送密钥')
+    if parts.port not in owned_ports("127.0.0.1"):raise ValueError('账号渠道网关不可用或端口已换用，尚未发送密钥')
 
 
 def read_object(path):
@@ -88,7 +88,7 @@ HOST_PROCESS_RE = re.compile(r'^(node|nodejs|electron|dsh|deepseek)', re.IGNOREC
 # a port and would then receive the gateway key. Require the kernel-reported
 # executable/command line to carry a DSH-family install path as well.
 OWNER_PATH_MARKERS = ('our-free-model', 'ofm_service.mjs', 'dsh-chapter-whale',
-    'chapter-whale', 'deepseek harness', 'deepseek-harness', 'deepseek')
+    'chapter-whale', 'deepseek harness', 'deepseek-harness')
 _EXE_DSH_RE = re.compile(r'(?:^|[/\\])\.?dsh(?:[/\\]|$)')
 _ARG_DSH_RE = re.compile(r'(?:^|[/\\])\.?dsh[/\\]|[/\\]\.?dsh$')
 
@@ -124,10 +124,17 @@ def _proc_identity(pid):
     return {'exe': exe, 'cmdline': cmdline}
 
 
+def _path_has_owner_marker(token):
+    normalized = str(token or '').replace('\\', '/').casefold()
+    if any(marker in normalized for marker in OWNER_PATH_MARKERS):
+        return True
+    return bool(_ARG_DSH_RE.search(normalized))
+
+
 def _identity_owned(identity):
     if not isinstance(identity, dict):
         return False
-    exe = str(identity.get('exe') or '').casefold()
+    exe = str(identity.get('exe') or '').replace('\\', '/').casefold()
     if any(marker in exe for marker in OWNER_PATH_MARKERS) or _EXE_DSH_RE.search(exe):
         return True
     cmdline = str(identity.get('cmdline') or '').casefold()
@@ -136,14 +143,19 @@ def _identity_owned(identity):
     except ValueError:
         tokens = cmdline.split()
     non_flags = [tok for tok in tokens if tok and not tok.startswith('-')]
-    for tok in non_flags:
-        if any(marker in tok for marker in OWNER_PATH_MARKERS) or _ARG_DSH_RE.search(tok):
+    # P2-B15: inspect only executable / entry script path tokens (not arbitrary
+    # trailing positional arguments like `node /tmp/evil.js deepseek`).
+    for idx, tok in enumerate(non_flags[:2]):
+        if idx == 1 and '/' not in tok and '\\' not in tok and not tok.endswith(('.js', '.mjs', '.cjs')):
+            continue
+        if _path_has_owner_marker(tok):
             return True
     return False
 
 
-def _loopback_port(name):
-    for prefix in ('127.0.0.1:', '[::1]:'):
+def _loopback_port(name, address=None):
+    prefixes = {"127.0.0.1": ("127.0.0.1:",), "::1": ("[::1]:",)}
+    for prefix in prefixes[address] if address else ('127.0.0.1:', '[::1]:'):
         if name.startswith(prefix):
             try:
                 port = int(name[len(prefix):])
@@ -153,7 +165,7 @@ def _loopback_port(name):
     return None
 
 
-def _parse_lsof_listeners(text):
+def _parse_lsof_listeners(text, address=None):
     """Group ``lsof -F pcn`` output into ``{pid, command, ports}`` records."""
     rows = []
     current = None
@@ -168,7 +180,7 @@ def _parse_lsof_listeners(text):
         elif line[0] == 'c':
             current['command'] = line[1:].strip()
         elif line[0] == 'n':
-            port = _loopback_port(line[1:].strip())
+            port = _loopback_port(line[1:].strip(), address)
             if port:
                 current['ports'].add(port)
     return rows
@@ -193,8 +205,10 @@ def _host_process(command, pid=None):
     return _identity_owned(identity)
 
 
-def owned_ports():
+def owned_ports(address=None):
     """Do not send a key to a port until its owner is the installed DSH host."""
+    if address not in (None, "127.0.0.1", "::1"):
+        raise ValueError("网关归属仅支持明确的本机回环地址")
     if os.name!='nt':
         # `-u <uid>` restricts lsof to the current user; `-F pcn` emits
         # pid/command/name records so the listener owner can be checked
@@ -212,7 +226,7 @@ def owned_ports():
         if out.returncode not in (0,1):
             return []
         ports=set()
-        for row in _parse_lsof_listeners(out.stdout):
+        for row in _parse_lsof_listeners(out.stdout, address):
             if _host_process(row['command'], row.get('pid')):
                 ports.update(row['ports'])
         return sorted(ports)
@@ -225,14 +239,14 @@ def owned_ports():
         str(local / 'Programs/DeepSeek Harness/resources/node/node.exe'),
         str(pf / 'DeepSeek Harness/resources/runtime/node/node.exe'),
     ]
-    script=windows_owned_ports_script(candidates)
+    script=windows_owned_ports_script(candidates, address)
     result=subprocess.run(['powershell.exe','-NoProfile','-Command',script],capture_output=True,timeout=12,creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:raise ValueError('暂时无法核实 dsh 监听进程，尚未发送密钥')
     ports=json.loads(result.stdout.decode('utf-8-sig').strip() or '[]')
     return sorted(p for p in ports if type(p) is int and 1<=p<=65535)
 
 
-def windows_owned_ports_script(candidates):
+def windows_owned_ports_script(candidates, address=None):
     """Exact install-path ownership only; no substring matches.
 
     A ``-like '*DeepSeek Harness*'`` clause let any standard user place a
@@ -240,11 +254,12 @@ def windows_owned_ports_script(candidates):
     gateway key.
     """
     escaped = ','.join("'" + p.replace("'", "''") + "'" for p in candidates)
+    addresses = {None: "'127.0.0.1','::1'", "127.0.0.1": "'127.0.0.1'", "::1": "'::1'"}[address]
     return f"""$ErrorActionPreference='Stop'
 $taskHosts=@({escaped})
 $taskOwners=@(Get-CimInstance Win32_Process | Where-Object {{$_.ExecutablePath -in $taskHosts}} | Select-Object -ExpandProperty ProcessId)
 if ($taskOwners.Count -eq 0) {{ Write-Output '[]'; exit }}
-$taskPorts=@(Get-NetTCPConnection -State Listen | Where-Object {{$_.LocalAddress -in @('127.0.0.1','::1') -and $_.OwningProcess -in $taskOwners}} | Select-Object -ExpandProperty LocalPort -Unique)
+$taskPorts=@(Get-NetTCPConnection -State Listen | Where-Object {{$_.LocalAddress -in @({addresses}) -and $_.OwningProcess -in $taskOwners}} | Select-Object -ExpandProperty LocalPort -Unique)
 ConvertTo-Json -InputObject $taskPorts -Compress
 """
 
@@ -267,7 +282,7 @@ def scan(port=None):
     if port is not None and (type(port) is not int or not 1<=port<=65535):raise ValueError('端口应为1–65535')
     state=read_object(home()/'channel-pack/state.json')
     if state.get('gatewayEnabled') is False:raise ValueError('账号渠道网关已关闭，请在 dsh 中启用；不会自动改动开关')
-    ports=owned_ports()
+    ports=owned_ports("127.0.0.1")
     if port is not None and port not in ports:raise ValueError('该端口并非已核实的 dsh 本机监听端口')
     candidates=[port] if port is not None else ports
     # Only this purpose-specific gateway key, not the dsh credential vault.

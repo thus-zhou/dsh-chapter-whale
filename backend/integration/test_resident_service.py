@@ -1,4 +1,5 @@
 """E01：Linux amd64 常驻存稿服务的单协调器、检查点、健康分项与备份还原。"""
+import hashlib
 import json
 import os
 import sqlite3
@@ -10,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from integration import bridge, model_roles, resident_service as svc, scheduler, writer_runner
+from integration import bridge, chapter_editor, chapter_versions, costs, model_roles, resident_service as svc, scheduler, writer_runner
 
 
 class ResidentServiceTests(unittest.TestCase):
@@ -129,9 +130,53 @@ class ResidentServiceTests(unittest.TestCase):
         self.assertEqual(Path(calls[0]), self.scheduler_path)
         self.assertEqual(scheduler.SCHEDULER_PATH, original)
 
+    def test_resident_enforces_workspace_request_budget_by_default(self):
+        self.write_jobs()
+        (self.data / "ai_config.json").write_text(
+            json.dumps({"resource_policy": {"requests_per_day": 1}}), encoding="utf-8")
+        attempts = []
+
+        def exercise_budget(job_id, *, draft_only):
+            for _ in range(2):
+                try:
+                    attempt = costs.Attempt("https://example.invalid", "fixture", {})
+                    attempt.completed = True
+                    attempt.finish()
+                    attempts.append(attempt.db_path)
+                except costs.BudgetExceeded as error:
+                    attempts.append(error.detail["limit"])
+            return {"status": "success"}
+
+        with patch.dict(os.environ, {"NOVEL_HELPER_COST_DB": "", "NOVEL_HELPER_AI_CONFIG": ""}), \
+             patch.object(scheduler, "due_jobs", return_value=[{"id": "job1"}]), \
+             patch.object(scheduler, "run_once", side_effect=exercise_budget):
+            self.assertEqual(svc.run(self.root, once=True), 0)
+        ledger = self.data / "costs.sqlite3"
+        self.assertEqual(attempts, [str(ledger), "requests_per_day"])
+        self.assertTrue(ledger.is_file())
+
+    def test_scheduler_override_is_used_by_service_without_explicit_root(self):
+        custom_path = self.root / "custom-scheduler.json"
+        self.write_jobs(1)
+        self.scheduler_path.rename(custom_path)
+        with patch.object(bridge, "COMBINED_ROOT", self.root):
+            with patch.object(scheduler, "SCHEDULER_PATH", custom_path):
+                with patch.object(scheduler, "due_jobs", return_value=[{"id": "job1"}]):
+                    with patch.object(scheduler, "run_once", return_value={"status": "success"}) as run:
+                        self.assertEqual(svc.run(once=True), 0)
+        run.assert_called_once_with("job1", draft_only=True)
+        self.assertEqual(svc.read_checkpoint(self.root)["claimed"], 1)
+
+    def test_volume_probe_preserves_existing_file(self):
+        existing = self.root / ".resident-write-probe"
+        existing.write_bytes(b"prior contents")
+        self.assertTrue(svc.volume_report(self.root)["ok"])
+        self.assertEqual(existing.read_bytes(), b"prior contents")
+        self.assertEqual(list(self.root.glob(".resident-write-probe-*")), [])
+
     def test_read_only_volume_is_diagnosed(self):
         target = self.root / "data/probe"
-        with patch.object(Path, "write_text", side_effect=OSError("read-only file system")):
+        with patch.object(tempfile, "NamedTemporaryFile", side_effect=OSError("read-only file system")):
             report = svc.volume_report(self.root)
         self.assertFalse(report["ok"])
         self.assertEqual(report["status"], "read_only")
@@ -146,7 +191,7 @@ class ResidentServiceTests(unittest.TestCase):
     def test_full_disk_is_not_misreported_as_read_only(self):
         import errno
 
-        with patch.object(Path, "write_text",
+        with patch.object(tempfile, "NamedTemporaryFile",
                           side_effect=OSError(errno.ENOSPC, "No space left on device")):
             report = svc.volume_report(self.root)
         self.assertEqual(report["status"], "low_space")
@@ -217,10 +262,10 @@ class ResidentServiceTests(unittest.TestCase):
         seen = []
         with patch.object(scheduler, "due_jobs", return_value=[{"id": "job1"}]):
             with patch.object(scheduler, "run_once",
-                              side_effect=lambda job_id: seen.append(job_id) or {"status": "success"}):
+                              side_effect=lambda job_id, *, draft_only: seen.append((job_id, draft_only)) or {"status": "success"}):
                 code = svc.run(self.root, once=True)
         self.assertEqual(code, 0)
-        self.assertEqual(seen, ["job1"])
+        self.assertEqual(seen, [("job1", True)])
         checkpoint = svc.read_checkpoint(self.root)
         self.assertEqual(checkpoint["cycles"], 1)
         self.assertEqual(checkpoint["claimed"], 1)
@@ -231,14 +276,14 @@ class ResidentServiceTests(unittest.TestCase):
         self.write_jobs(1)
         results = {"status": "busy"}
         with patch.object(scheduler, "due_jobs", return_value=[{"id": "job1"}]):
-            with patch.object(scheduler, "run_once", side_effect=lambda job_id: results):
+            with patch.object(scheduler, "run_once", return_value=results):
                 svc.run(self.root, once=True)
         checkpoint = svc.read_checkpoint(self.root)
         self.assertEqual(checkpoint["claimed"], 0)
         self.assertEqual(checkpoint["skipped"], 1)
         results = {"status": "blocked"}
         with patch.object(scheduler, "due_jobs", return_value=[{"id": "job1"}]):
-            with patch.object(scheduler, "run_once", side_effect=lambda job_id: results):
+            with patch.object(scheduler, "run_once", return_value=results):
                 svc.run(self.root, once=True)
         self.assertEqual(svc.read_checkpoint(self.root)["blocked"], 1)
 
@@ -249,7 +294,8 @@ class ResidentServiceTests(unittest.TestCase):
         def due():
             return [{"id": "job1"}, {"id": "job2"}]
 
-        def claim(job_id):
+        def claim(job_id, *, draft_only):
+            self.assertTrue(draft_only)
             seen.append(job_id)
             svc.request_stop(15)
 
@@ -295,6 +341,57 @@ class ResidentServiceTests(unittest.TestCase):
         connection.close()
         return path
 
+    def test_backup_rejects_overlapping_destination(self):
+        database = self.make_db()
+        original = database.read_bytes()
+        novel = self.root / "works" / "existing-novel"
+        novel.mkdir(parents=True)
+        (novel / "original.md").write_text("existing manuscript", encoding="utf-8")
+        for target in (self.root, self.root.parent, self.data, novel):
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(ValueError, "备份目标"):
+                    svc.backup(self.root, target)
+                self.assertFalse((target / "backup.json").exists())
+        self.assertEqual(database.read_bytes(), original)
+        self.assertEqual((novel / "original.md").read_text(encoding="utf-8"), "existing manuscript")
+        allowed = svc.service_paths(self.root)["backups"] / "manual"
+        self.assertTrue(svc.backup(self.root, allowed)["ok"])
+
+    def test_backup_treats_non_sqlite_db_as_an_ordinary_file(self):
+        path = self.root / "works" / "Thumbs.db"
+        path.parent.mkdir()
+        path.write_bytes(b"compound-file document")
+        self.make_db()
+        manifest = svc.backup(self.root)
+        kinds = {Path(row["path"]).name: row["kind"] for row in manifest["contents"]}
+        self.assertEqual(kinds["Thumbs.db"], "copy")
+        self.assertEqual(kinds["costs.sqlite3"], "sqlite")
+        archived = Path(manifest["dest"]) / "works" / "Thumbs.db"
+        self.assertEqual(archived.read_bytes(), path.read_bytes())
+
+    def test_backup_rejects_a_corrupt_sqlite_header(self):
+        database = self.data / "manager.sqlite3"
+        backup = self.root / "backup"
+        for content in (b"SQLite", b"damaged database header"):
+            with self.subTest(content=content):
+                database.write_bytes(content)
+                with self.assertRaisesRegex(ValueError, "SQLite 备份校验失败"):
+                    svc.backup(self.root, backup)
+                self.assertFalse((backup / "backup.json").exists())
+                self.assertEqual(database.read_bytes(), content)
+
+    def test_backup_preserves_a_new_empty_sqlite_database(self):
+        database = self.data / "manager.sqlite3"
+        database.touch()
+        manifest = svc.backup(self.root)
+        row = next(row for row in manifest['contents'] if Path(row['path']).name == database.name)
+        self.assertEqual(row['kind'], 'sqlite')
+        clone = sqlite3.connect(str(Path(manifest['dest']) / row['path']))
+        try:
+            self.assertEqual(clone.execute('PRAGMA quick_check').fetchall(), [('ok',)])
+        finally:
+            clone.close()
+
     def test_backup_copies_sqlite_and_json_state(self):
         self.make_db()
         self.write_jobs(1)
@@ -335,6 +432,151 @@ class ResidentServiceTests(unittest.TestCase):
         paths = {Path(row["path"]).as_posix() for row in manifest["contents"]}
         self.assertIn("works/潮汐钟/正文/第0001章 潮声.md", paths)
         self.assertTrue(all(row["sha256"] for row in manifest["contents"]))
+
+    def test_resident_backup_keeps_each_live_file_for_a_duplicate_chapter(self):
+        project = self.root / "works" / "book"
+        (project / "正文").mkdir(parents=True)
+        chapter_versions.write_chapter(project, 1, "正式正文\n", title="A", op_id="seed", allow_new=True)
+        indexed = project / "正文" / "第1章-A.md"
+        duplicate = indexed.with_name("第1章-Z.md")
+        duplicate.write_bytes(b"independent copy")
+
+        manifest = svc.backup(self.root)
+
+        dest = Path(manifest["dest"])
+        self.assertEqual((dest / indexed.relative_to(self.root)).read_bytes(), indexed.read_bytes())
+        self.assertEqual((dest / duplicate.relative_to(self.root)).read_bytes(), b"independent copy")
+        self.assertFalse(manifest["ok"])
+        self.assertIn("index_body_duplicate:1", manifest["versions_consistency"][0]["problems"])
+
+    def test_resident_backup_rejects_a_missing_historical_trash_object(self):
+        project = self.root / "works" / "book"
+        (project / "正文").mkdir(parents=True)
+        first = chapter_versions.write_chapter(project, 1, "旧稿\n", title="A", op_id="first", allow_new=True)
+        latest = chapter_versions.write_chapter(project, 1, "当前稿\n", title="A", op_id="latest")
+        deleted = chapter_editor.delete_chapter(project, 1, expected_version_id=latest["version_id"],
+                                                expected_content_sha256=latest["content_sha256"], op_id="delete")
+        digest = first["content_sha256"]
+        (chapter_versions.store_root(project) / "objects" / f"{digest}.txt").unlink()
+
+        manifest = svc.backup(self.root)
+
+        self.assertFalse(manifest["ok"])
+        self.assertIn(f"trash_object_missing:{deleted['trash_entry']}:{digest}",
+                      manifest["versions_consistency"][0]["problems"])
+
+    def workbench_snapshot_fixture(self, payload):
+        digest = hashlib.sha256(payload).hexdigest()
+        webnovel = self.root / "works" / "book" / ".webnovel"
+        webnovel.mkdir(parents=True, exist_ok=True)
+        database = sqlite3.connect(webnovel / "workbench.sqlite3")
+        try:
+            database.execute("CREATE TABLE preview_index (base_snapshot_id TEXT)")
+            database.execute("INSERT INTO preview_index VALUES (?)", (digest,))
+            database.commit()
+        finally:
+            database.close()
+        return webnovel / "snapshots" / f"{digest}.txt"
+
+    def test_resident_backup_marks_missing_annotation_snapshot(self):
+        snapshot = self.workbench_snapshot_fixture(b"annotation source")
+        manifest = svc.backup(self.root)
+        self.assertFalse(manifest["ok"])
+        self.assertTrue(any(f"annotation_snapshot_missing:{snapshot.stem}" in problem
+                            for problem in manifest["problems"]))
+
+    def test_resident_backup_recopies_a_late_annotation_snapshot(self):
+        payload = b"annotation source"
+        snapshot = self.workbench_snapshot_fixture(payload)
+        backup_tree = svc._backup_tree
+
+        def late_snapshot(*args):
+            yield from backup_tree(*args)
+            snapshot.parent.mkdir()
+            snapshot.write_bytes(payload)
+
+        with patch.object(svc, "_backup_tree", side_effect=late_snapshot):
+            manifest = svc.backup(self.root)
+
+        self.assertTrue(manifest["ok"], manifest["problems"])
+        relative = snapshot.relative_to(self.root)
+        self.assertEqual((Path(manifest["dest"]) / relative).read_bytes(), payload)
+        self.assertTrue(any(Path(row["path"]) == relative for row in manifest["contents"]))
+
+    def test_resident_restore_rejects_an_old_archive_missing_referenced_snapshot(self):
+        payload = b"annotation source"
+        snapshot = self.workbench_snapshot_fixture(payload)
+        snapshot.parent.mkdir()
+        snapshot.write_bytes(payload)
+        manifest = svc.backup(self.root)
+        source = Path(manifest["dest"])
+        relative = snapshot.relative_to(self.root)
+        (source / relative).unlink()
+        manifest["contents"] = [row for row in manifest["contents"] if Path(row["path"]) != relative]
+        manifest["files"] = len(manifest["contents"])
+        (source / "backup.json").write_text(json.dumps(manifest), encoding="utf-8")
+        target = self.root / "other"
+        target.mkdir()
+
+        with self.assertRaisesRegex(ValueError, "annotation_snapshot_missing"):
+            svc.restore(target, source, allow_root_mismatch=True)
+        self.assertFalse((target / relative.parent.parent / "workbench.sqlite3").exists())
+
+    def test_resident_backup_reconciles_receipt_with_the_chapter_it_copies(self):
+        project = self.root / "works" / "book"
+        (project / "正文").mkdir(parents=True)
+        first = chapter_versions.write_chapter(project, 1, "first", title="开端", op_id="first", allow_new=True)
+        receipts = project / ".webnovel" / "writer_receipts.json"
+
+        def save_receipt(commit):
+            bridge.write_json_atomic(receipts, {
+                "1": {"sha256": commit["content_sha256"], "version_id": commit["version_id"],
+                      "review": {"success": True}},
+            })
+
+        save_receipt(first)
+        reconcile = svc._reconcile_resident_versions
+
+        def save_second_before_reconciliation(*args):
+            second = chapter_versions.write_chapter(project, 1, "second", title="开端", op_id="second")
+            save_receipt(second)
+            return reconcile(*args)
+
+        with patch.object(svc, "_reconcile_resident_versions", side_effect=save_second_before_reconciliation):
+            manifest = svc.backup(self.root)
+
+        dest = Path(manifest["dest"])
+        self.assertTrue(manifest["ok"], manifest["problems"])
+        captured = json.loads((dest / receipts.relative_to(self.root)).read_text(encoding="utf-8"))["1"]
+        archived = (dest / project.relative_to(self.root) / "正文" / "第1章-开端.md").read_bytes()
+        self.assertEqual(archived, b"second")
+        self.assertEqual(captured["version_id"], chapter_versions.current_version(project, 1)["version_id"])
+        self.assertEqual(captured["sha256"], hashlib.sha256(archived).hexdigest())
+
+    def test_resident_restore_rejects_an_archive_with_an_unavailable_receipt_version(self):
+        project = self.root / "works" / "book"
+        (project / "正文").mkdir(parents=True)
+        first = chapter_versions.write_chapter(project, 1, "first", title="开端", op_id="first", allow_new=True)
+        receipts = project / ".webnovel" / "writer_receipts.json"
+        bridge.write_json_atomic(receipts, {
+            "1": {"version_id": first["version_id"], "sha256": first["content_sha256"]},
+        })
+        manifest = svc.backup(self.root)
+        source = Path(manifest["dest"])
+        second = chapter_versions.write_chapter(project, 1, "second", title="开端", op_id="second")
+        rel = receipts.relative_to(self.root)
+        mixed = json.dumps({"1": {"version_id": second["version_id"],
+                                  "sha256": second["content_sha256"]}}).encode("utf-8")
+        (source / rel).write_bytes(mixed)
+        entry = next(row for row in manifest["contents"] if Path(row["path"]) == rel)
+        entry.update(sha256=hashlib.sha256(mixed).hexdigest(), bytes=len(mixed))
+        bridge.write_json_atomic(source / "backup.json", manifest)
+        target = self.root / "other"
+        target.mkdir()
+
+        with self.assertRaisesRegex(ValueError, "receipt_version_unavailable"):
+            svc.restore(target, source, allow_root_mismatch=True)
+        self.assertFalse((target / rel).exists())
 
     def test_backup_does_not_pack_previous_backups(self):
         svc.backup(self.root)

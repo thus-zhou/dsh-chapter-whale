@@ -23,18 +23,23 @@ def heartbeat(value):
     bridge.write_json_atomic(STATE,{'release_id':LOADED_RELEASE,'startup_id':STARTUP_ID,'started_at':STARTED_AT,**value})
 
 
-def apply_pending():
+def _pending_request():
     request = bridge.read_json(PENDING, {})
+    return request if isinstance(request, dict) else {}
+
+
+def apply_pending():
+    request = _pending_request()
     if request.get('state') != 'pending':
         return False
     try:
-        with writer.file_lock(bridge.RUNTIME_ROOT / 'scheduler-execution.lock'):
+        with writer.file_lock(s._execution_lock_path()):
             with s.config_transaction() as document:
                 job = document['jobs'][request['job_id']]
                 if job['book'] != request['book'] or job['account'] != request['account']:
                     raise ValueError('Pending schedule account/book mismatch')
                 changes = request['changes']
-                if set(changes) - s._JOB_FIELDS:
+                if not isinstance(changes, dict) or set(changes) - s._JOB_FIELDS:
                     raise ValueError('Pending schedule contains runtime fields')
                 updated = {**job, **changes}
                 if request.get('unfinished_word_target'):
@@ -80,14 +85,20 @@ def apply_pending():
 
 
 def eligible(job, now=None):
-    if not job.get('enabled', True) or job.get('delivery_mode') != 'serial':
+    if not isinstance(job, dict) or not job.get('enabled', True) or job.get('delivery_mode') != 'serial':
         return False
     now = now or s._now_for_job(job)
     if s._check_approval(job, now.date().isoformat()):
         return False
-    cycle = job.get('cycle') or {}
+    cycle = job.get('cycle')
+    if cycle is None:
+        cycle = {}
+    if not isinstance(cycle, dict):
+        return False
     if cycle.get('local_only'):
         recovery=(cycle.get('batch_recovery') if cycle.get('publication_batch_active') else cycle.get('local_recovery')) or {}
+        if not isinstance(recovery, dict):
+            return False
         if recovery and not recovery.get('resolved'):
             if not recovery.get('automatic_retry'):
                 return False
@@ -100,10 +111,14 @@ def eligible(job, now=None):
         return True
     if cycle and cycle.get('status') != 'success':
         recovery = cycle.get('recovery') or {}
-        if not recovery.get('automatic_retry'):
+        if not isinstance(recovery, dict) or not recovery.get('automatic_retry'):
             return False
         target = recovery.get('next_retry_at')
-        return bool(target and datetime.fromisoformat(target) <= now)
+        try:
+            retry = datetime.fromisoformat(target)
+        except (TypeError, ValueError):
+            return False
+        return retry.tzinfo is not None and retry <= now
     due = s.next_due(job, now)
     return bool(due and datetime.fromisoformat(due) <= now)
 
@@ -111,6 +126,17 @@ def eligible(job, now=None):
 def dispatch_allowed(document):
     return (document.get('settings',{}).get('auto_schedule') is True
         and writer.strict_json(DATA.parent/'maintenance.json',{}).get('state')!='maintenance')
+
+
+def _next_eligible_job(document):
+    candidates = []
+    for identity, job in document["jobs"].items():
+        try:
+            if eligible(job):
+                candidates.append((str(job.get("last_attempt_at") or ""), identity))
+        except (ValueError, KeyError, TypeError):
+            continue
+    return min(candidates, default=("", None))[1]
 
 
 def ensure_started():
@@ -146,8 +172,8 @@ def ensure_started():
 def run_child(job_id):
     env = bridge.child_environment()
     env['PYTHONUTF8'] = '1'
-    env['NOVEL_HELPER_COST_DB'] = str(ROOT/'integration_data'/'costs.sqlite3')
-    env['NOVEL_HELPER_AI_CONFIG'] = str(ROOT/'integration_data'/'ai_config.json')
+    env['NOVEL_HELPER_COST_DB'] = str(DATA.parent / 'costs.sqlite3')
+    env['NOVEL_HELPER_AI_CONFIG'] = str(DATA.parent / 'ai_config.json')
     for key in ('NOVEL_HELPER_MANAGER_RESULT', 'NOVEL_HELPER_OPERATION_ID'):
         env.pop(key, None)
     # Model/browser timeouts remain in force; no overall one-hour DAILY timer.
@@ -176,19 +202,26 @@ def run_child(job_id):
 def recover_interrupted():
     """Recover a dead coordinator only after the chapter execution lock is free."""
     try:
-        with writer.file_lock(bridge.RUNTIME_ROOT/'scheduler-execution.lock'):
+        with writer.file_lock(s._execution_lock_path()):
             with s.config_transaction() as document:
                 for identity,job in document['jobs'].items():
+                    if not isinstance(job, dict):
+                        continue
                     cycle=job.get('cycle') or {}
-                    if job.get('delivery_mode')!='serial' or cycle.get('status')!='running':continue
+                    if (job.get('delivery_mode') != 'serial' or not isinstance(cycle, dict)
+                            or cycle.get('status') != 'running'):
+                        continue
                     if cycle.get('stage') not in {None,'generation','publish_started','platform_confirmed','publication_retry','local_generation','local_post_save_repair','group_publish_started','group_reconciliation'}:continue
                     chapter=cycle.get('current_chapter')
                     attempts=cycle.get('interruption_count',0) if cycle.get('interruption_chapter')==chapter else 0
+                    recovery = cycle.get('recovery') or {}
+                    if type(attempts) is not int or attempts < 0 or not isinstance(recovery, dict):
+                        continue
                     cycle.update(interruption_chapter=chapter,interruption_count=attempts+1,
                         restart_recovered_at=bridge.now_iso())
                     if attempts>=3:
                         message='本章执行进程连续异常退出，已保留检查点，需检查运行环境'
-                        cycle.update(status='failed',recovery={**cycle.get('recovery',{}),
+                        cycle.update(status='failed',recovery={**recovery,
                             'automatic_retry':False,'message':message})
                         job.update(last_status='failed',last_message=message)
                         from integration.serial_delivery import alert
@@ -221,8 +254,8 @@ def main():
                     except (ValueError, KeyError, OSError) as exc:
                         # 非法/损坏的 pending 请求不能每轮重试同一错误、阻塞所有任务；
                         # 标记为 needs_attention 后继续调度其它任务。
-                        request = bridge.read_json(PENDING, {})
-                        if isinstance(request, dict) and request.get("state") == "pending":
+                        request = _pending_request()
+                        if request.get("state") == "pending":
                             request.update(state="needs_attention", error=str(exc)[:1200],
                                            updated_at=bridge.now_iso())
                             bridge.write_json_atomic(PENDING, request)
@@ -232,11 +265,10 @@ def main():
                     if dispatch_allowed(document):
                         from integration.recovery import reconcile_waiting
                         if reconcile_waiting(document):document=s.load_scheduler()
-                        candidates = [(job.get('last_attempt_at', ''), identity) for identity, job in document['jobs'].items() if eligible(job)]
-                        active = min(candidates)[1] if candidates else None
+                        active = _next_eligible_job(document)
                     heartbeat({'pid': os.getpid(), 'checked_at': bridge.now_iso(),
                             'status': 'running', 'active_job': active,
-                            'pending_schedule': bridge.read_json(PENDING, {}).get('state')})
+                            'pending_schedule': _pending_request().get('state')})
                     if active:
                         run_child(active)
                     else:

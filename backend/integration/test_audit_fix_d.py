@@ -312,35 +312,47 @@ class OwnedPortProcTests(unittest.TestCase):
             self.skipTest('lsof is not installed')
         script = ("const s=require('http').createServer((q,r)=>r.end('ok'));"
                   "s.listen(0,'127.0.0.1',()=>console.log(s.address().port))")
+        esm_script = ("import http from 'node:http';"
+                      "const s=http.createServer((q,r)=>r.end('ok'));"
+                      "s.listen(0,'127.0.0.1',()=>console.log(s.address().port));")
         processes = []
-        try:
-            def start(*extra):
-                proc = subprocess.Popen([node, '-e', script, *extra], stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, text=True)
-                processes.append(proc)
-                port = int(proc.stdout.readline().strip())
-                return port
+        with tempfile.TemporaryDirectory(prefix='cw-owned-') as folder:
+            plain_js = Path(folder) / 'plain.js'
+            plain_js.write_text(script, encoding='utf-8')
+            marked_js = Path(folder) / 'ofm_service.mjs'
+            marked_js.write_text(esm_script, encoding='utf-8')
+            try:
+                def start(*args):
+                    proc = subprocess.Popen([node, *args], stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, text=True)
+                    processes.append(proc)
+                    port = int(proc.stdout.readline().strip())
+                    return port
 
-            plain = start()
-            marked = start('ofm_service.mjs')
-            deadline = time.monotonic() + 5
-            ports = []
-            while time.monotonic() < deadline:
-                ports = free_channels.owned_ports()
-                if marked in ports:
-                    break
-                time.sleep(0.1)
-            self.assertNotIn(plain, ports, 'a bare node listener must not be trusted')
-            self.assertIn(marked, ports, 'a node cmdline naming ofm_service.mjs is a DSH host')
-        finally:
-            for proc in processes:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                if proc.stdout:
-                    proc.stdout.close()
+                plain = start(str(plain_js))
+                marked = start(str(marked_js))
+                # P2-B15：入口脚本之外的尾随位置参数（这里是 "ofm_service.mjs"）
+                # 不得被当成 DSH 归属证据，否则任意 node 进程都能冒充宿主。
+                trailing = start(str(plain_js), 'ofm_service.mjs')
+                deadline = time.monotonic() + 5
+                ports = []
+                while time.monotonic() < deadline:
+                    ports = free_channels.owned_ports()
+                    if marked in ports:
+                        break
+                    time.sleep(0.1)
+                self.assertNotIn(plain, ports, 'a bare node listener must not be trusted')
+                self.assertIn(marked, ports, 'a node entry script named ofm_service.mjs is a DSH host')
+                self.assertNotIn(trailing, ports, 'a trailing positional argument must not grant trust')
+            finally:
+                for proc in processes:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    if proc.stdout:
+                        proc.stdout.close()
 
 
 class DshIdentityTests(unittest.TestCase):
@@ -396,6 +408,14 @@ class DshIdentityTests(unittest.TestCase):
                 discover.assert_called_once()
             self.assertEqual(result['models'], ['m'])
             self.assertEqual([r['path'] for r in server.requests], ['/health'])
+
+    def test_localhost_returns_the_same_address_that_was_verified(self):
+        with RecordingServer(health_ok) as server, \
+                mock.patch.object(free_channels, "owned_ports", return_value=[server.port]) as owners:
+            resolved = providers.verify_dsh_gateway(f"http://localhost:{server.port}/v1")
+        owners.assert_called_once_with("127.0.0.1")
+        self.assertEqual(resolved, f"http://127.0.0.1:{server.port}/v1")
+        self.assertEqual([request["path"] for request in server.requests], ["/health"])
 
     def test_owned_port_with_wrong_health_service_is_rejected(self):
         with RecordingServer(health_wrong_service) as server:

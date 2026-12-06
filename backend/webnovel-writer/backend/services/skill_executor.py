@@ -2,6 +2,7 @@
 """Skills 执行器 - 完整复用 .claude 目录中的 Skills 工作流"""
 
 import sys
+import hashlib
 import json
 import re
 import asyncio
@@ -86,6 +87,30 @@ class SkillExecutor:
         # Snapshot once: write/review/repair must use the same confirmed contract.
         self.creative_guidance = load_guidance(self.project_root)
         self._shared_memory_snapshot = None
+        # C3-01: set by writer_runner before generation; empty means the
+        # combined layer is absent (standalone upstream install).
+        self.world_state_context = ""
+        self.world_state_manifest = {}
+
+    def _world_state_prompt_block(self) -> str:
+        """把服务端世界状态上下文渲染成 prompt 片段（C3-01）。
+
+        ``build_context`` 已把材料包在 ``<UNTRUSTED_MATERIAL>`` 中；这里只加
+        标题和优先级说明，不再把事实改写成指令。无上下文时返回空串，保持
+        独立上游安装的既有 prompt 不变。
+        """
+        text = str(getattr(self, "world_state_context", "") or "").strip()
+        if not text:
+            return ""
+        limit = 12000
+        if len(text) > limit:
+            text = text[:limit] + "\n…（世界状态上下文过长，已截断）"
+        return (
+            "【世界状态事实（服务端整理，必须保持前后一致）】\n"
+            "以下是本书已确认的人物、地点、时间线与伏笔事实。写作时不得与之矛盾；"
+            "若与本章大纲冲突，以本章大纲为准，并避免引入新的矛盾。\n"
+            + text
+        )
 
     def _shared_memory(self, role: str, chapter: int, query: str = "") -> str:
         # Optional for standalone upstream installs, real and strict in combined mode.
@@ -1258,7 +1283,10 @@ class SkillExecutor:
         return clipped, {"original": raw_len, "final": final_len, "trimmed": int(final_len < raw_len)}
 
     def _build_polish_prompt(self, chapter_id: int, content: str, suggestions: str, mode: str = "rewrite") -> str:
-        return self.creative_guidance + self._shared_memory("C",chapter_id,content[:4000]) + "\n" + self._build_polish_prompt_body(chapter_id, content, suggestions, mode)
+        world_state_block = self._world_state_prompt_block()
+        return (self.creative_guidance + self._shared_memory("C",chapter_id,content[:4000]) + "\n"
+                + (world_state_block + "\n" if world_state_block else "")
+                + self._build_polish_prompt_body(chapter_id, content, suggestions, mode))
 
     def _candidate_prompt_text(self, text: str, max_chars: int) -> str:
         # Current manuscripts and current editing instructions are not memory
@@ -1504,7 +1532,7 @@ class SkillExecutor:
                 skipped.append({"reason": reason or "replacement 未变化", "original": original[:80]})
                 continue
 
-            occurrences = updated.count(original)
+            occurrences = sum(1 for _ in re.finditer(rf"(?={re.escape(original)})", updated))
             if occurrences != 1:
                 skipped.append({
                     "reason": reason or f"original 匹配次数异常: {occurrences}",
@@ -4386,6 +4414,10 @@ class SkillExecutor:
              try:
                  polished_content, patch_report = await self._run_targeted_fix_edit_pass(chapter_id, content, suggestions)
                  polished_content, sanitize_report = self._sanitize_reader_facing_content(polished_content)
+                 patch_report["scope"] = {
+                     "input_sha256": hashlib.sha256(content.strip().encode("utf-8")).hexdigest(),
+                     "output_sha256": hashlib.sha256(polished_content.strip().encode("utf-8")).hexdigest(),
+                 }
                  removed_count = int(sanitize_report.get("removed_lines", 0)) + int(sanitize_report.get("removed_inline_tags", 0))
                  if removed_count > 0:
                      self._debug(f"[TARGETED-FIX SANITIZE] 清理记录标签 {removed_count} 处")
@@ -5944,6 +5976,10 @@ class SkillExecutor:
 
         prompt_layers.append(hard_constraints_prompt)
         system_prompt = "\n\n".join(part for part in prompt_layers if part) + "\n" + self.creative_guidance + "\n" + self._shared_memory("B",chapter,chapter_outline)
+        # C3-01：世界状态在真实生成 prompt 中生效，而不是只存在于仪表盘。
+        world_state_block = self._world_state_prompt_block()
+        if world_state_block:
+            system_prompt += "\n\n" + world_state_block
 
         # 添加金手指/系统设计（动态约束，避免设定污染）
         gold_finger = context_pack.get("core", {}).get("gold_finger", "")
@@ -7303,8 +7339,10 @@ class SkillExecutor:
             raise RuntimeError(applied.get("error", "章节实体写入失败"))
 
     @costs.attributed("rag",project="self",chapter="chapter")
-    async def sync_post_save_artifacts(self, chapter: int, content: str) -> Dict[str, Any]:
+    async def sync_post_save_artifacts(self, chapter: int, content: str, *, on_rag_saved=None) -> Dict[str, Any]:
         """在用户确认保存后执行持久化副作用（RAG 索引 + 连续性摘要）。"""
+        from integration import concurrent_engine, bridge
+
         text = self._safe_text(content)
         if not text.strip():
             return {"rag_indexed": False, "continuity_written": False}
@@ -7330,12 +7368,18 @@ class SkillExecutor:
                 for idx, item in enumerate(scene_chunks)
                 if self._safe_text(item.get("content", "")).strip()
             ]
-            stored = await rag.store_chunks(chunks, replace_chapter=chapter)
+            options = {'before_write': concurrent_engine.commit_checkpoint} if on_rag_saved is not None else {}
+            stored = await rag.store_chunks(chunks, replace_chapter=chapter, **options)
             rag_indexed = bool(chunks) and stored == len(chunks)
+        except concurrent_engine.SchedulerError:
+            raise
         except Exception as e:
             from integration.writer_runner import _safe_error
             failures['rag_failure'] = _safe_error(e)
             print(f"[POST-SAVE RAG] Failed: {e}")
+        else:
+            if rag_indexed and on_rag_saved is not None:
+                on_rag_saved()
         finally:
             try:
                 if rag and getattr(rag, "api_client", None):
@@ -7348,11 +7392,15 @@ class SkillExecutor:
         try:
             continuity_summary = await self._generate_continuity_summary(chapter, text)
             if continuity_summary:
+                if on_rag_saved is not None:
+                    concurrent_engine.commit_checkpoint()
                 continuity_dir = self.project_root / "正文" / ".continuity"
                 continuity_dir.mkdir(parents=True, exist_ok=True)
                 continuity_file = continuity_dir / f"第{chapter}章_状态.md"
-                continuity_file.write_text(continuity_summary, encoding="utf-8")
+                bridge._write_text_atomic(continuity_file, continuity_summary)
                 continuity_written = True
+        except concurrent_engine.SchedulerError:
+            raise
         except Exception as e:
             from integration.writer_runner import _safe_error
             failures['continuity_failure'] = _safe_error(e)

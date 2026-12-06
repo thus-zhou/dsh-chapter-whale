@@ -1,9 +1,13 @@
- 
+
 """AI 服务模块 - 对接 OpenAI 兼容 API"""
 
+import ipaddress
+import logging
 import os
 import re
 import json
+import socket
+import tempfile
 import asyncio
 import weakref
 import httpx
@@ -21,6 +25,74 @@ from services.usage_meter import costs
 DEFAULT_AI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_AI_API_KEY = ""
 DEFAULT_AI_MODEL = "gpt-4"
+
+_logger = logging.getLogger(__name__)
+_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "metadata"})
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+# Clash/mihomo 等本地 fake-ip 代理把域名解析到 RFC 2544 基准网段 198.18.0.0/15，
+# 真实解析由代理完成；该网段不可路由，放行不构成 SSRF，否则启用 fake-ip 的用户
+# 无法连接任何远程模型接口。
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _check_ip_allowed(ip_obj, *, allow_loopback: bool, allow_private: bool) -> None:
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _FAKE_IP_NET:
+        return
+    if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
+        raise ValueError(f"拒绝访问受限/云元数据地址: {ip_obj}")
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
+        raise ValueError(f"拒绝访问受限内网/元数据网段地址: {ip_obj}")
+    if ip_obj.is_loopback:
+        if not allow_loopback:
+            raise ValueError(f"拒绝访问回环地址: {ip_obj}")
+        return
+    if ip_obj.is_private or ip_obj.is_reserved:
+        if not allow_private:
+            raise ValueError(f"拒绝访问私网地址: {ip_obj}（如需访问内网模型请显式配置 WEBNOVEL_ALLOW_PRIVATE_UPSTREAM=1）")
+
+
+def validate_upstream_url(url: str, *, allow_loopback: bool = True, allow_private: Optional[bool] = None) -> str:
+    """校验外部 AI 上游 URL，阻断 SSRF（非 http/https、云元数据与未授权私网地址）。"""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("上游 URL 不能为空")
+    parts = urlsplit(cleaned)
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"不支持的 URL 协议: {parts.scheme!r}（仅允许 http/https）")
+    host = (parts.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("上游 URL 缺少主机名")
+    if host in _METADATA_HOSTS:
+        raise ValueError(f"拒绝访问云元数据主机: {host}")
+    if allow_private is None:
+        allow_private = os.getenv("WEBNOVEL_ALLOW_PRIVATE_UPSTREAM", "").strip().lower() in ("1", "true", "yes", "on")
+
+    # 本地 localhost 显式按 allow_loopback 策略放行（兼容本地 Ollama / 模型桥）
+    if host == "localhost":
+        if not allow_loopback:
+            raise ValueError("拒绝访问本地回环地址: localhost")
+        return cleaned
+
+    # 字面 IP 直接校验
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        _check_ip_allowed(ip_obj, allow_loopback=allow_loopback, allow_private=allow_private)
+        return cleaned
+
+    # 域名解析结果若命中受限 IP 段同样拦截
+    try:
+        infos = socket.getaddrinfo(host, parts.port or (443 if parts.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+        for _fam, _type, _proto, _canon, sockaddr in infos:
+            resolved_ip = ipaddress.ip_address(sockaddr[0])
+            _check_ip_allowed(resolved_ip, allow_loopback=allow_loopback, allow_private=allow_private)
+    except socket.gaierror:
+        pass
+
+    return cleaned
 
 
 class ToolsUnsupportedError(Exception):
@@ -53,7 +125,7 @@ class AIService:
         self.base_url = base_url or os.getenv("AI_BASE_URL", DEFAULT_AI_BASE_URL)
         self.api_key = os.getenv("AI_API_KEY", DEFAULT_AI_API_KEY) if api_key is None else api_key
         self.model = model or os.getenv("AI_MODEL", DEFAULT_AI_MODEL)
-        self.timeout = 1800  # 3分钟超时
+        self.timeout = int(os.getenv("AI_REQUEST_TIMEOUT", "180"))  # 3分钟超时
         self.reasoning_effort = None
         self.reasoning_setting = 'auto'
         self.provider_managed_tokens = False
@@ -157,7 +229,8 @@ class AIService:
             print(message)
 
     def _endpoint_url(self, endpoint: str) -> str:
-        parts = urlsplit(self.base_url.strip())
+        validated_base = validate_upstream_url(self.base_url)
+        parts = urlsplit(validated_base)
         path = parts.path.rstrip("/")
         for suffix in ("/chat/completions", "/models"):
             if path.endswith(suffix):
@@ -170,7 +243,7 @@ class AIService:
     async def chat(self, messages: List[Dict], temperature: float = 0.7, max_tokens: int = 4000, response_format: str = None) -> str:
         """发送聊天请求 - 使用 aiohttp 提升稳定性"""
         import aiohttp
-        
+
         # 智能处理 URL
         url = self._endpoint_url("chat/completions")
 
@@ -190,16 +263,16 @@ class AIService:
             "stream": False
         }
         payload.update(self._reasoning_options())
-        
+
         # 添加 response_format 参数（强制 JSON 输出）
         if response_format in {"json", "json_object"}:
             payload["response_format"] = {"type": "json_object"}
 
         self._debug(f"Applying AI Request (Model: {self.model})")
-        
+
         max_retries = getattr(self, 'max_retries', 3)
         last_error = None
-        
+
         for attempt in range(max_retries):
             meter = costs.Attempt(self.base_url,self.model,payload,attempt+1,secret=self.api_key)
             try:
@@ -208,7 +281,7 @@ class AIService:
                 timeout = aiohttp.ClientTimeout(total=self.timeout, connect=30, sock_read=self.timeout)
                 # 对本机回环网关（如 DSH 模型桥）跳过系统代理，避免被本地代理截留并泄露本机令牌
                 async with aiohttp.ClientSession(connector=connector, timeout=timeout, trust_env=not self._is_loopback_base_url()) as session:
-                    async with session.post(url, json=payload, headers=headers) as response:
+                    async with session.post(url, json=payload, headers=headers, allow_redirects=False) as response:
                         if response.status == 200:
                             data = await response.json()
                             meter.observe(data)
@@ -310,9 +383,9 @@ class AIService:
             meter = costs.Attempt(self.base_url,self.model,payload,attempt+1,secret=self.api_key)
             try:
                 connector = aiohttp.TCPConnector(force_close=True, enable_cleanup_closed=True)
-                timeout = aiohttp.ClientTimeout(total=300, connect=30, sock_read=300)
+                timeout = aiohttp.ClientTimeout(total=self.timeout, connect=30, sock_read=self.timeout)
                 async with aiohttp.ClientSession(connector=connector, timeout=timeout, trust_env=not self._is_loopback_base_url()) as session:
-                    async with session.post(url, json=payload, headers=headers) as response:
+                    async with session.post(url, json=payload, headers=headers, allow_redirects=False) as response:
                         if response.status != 200:
                             error_text = await response.text()
                             # 供应商不支持 tools：典型为 400 且报错提到 tools/functions
@@ -323,7 +396,18 @@ class AIService:
                                 raise ToolsUnsupportedError(
                                     f"Provider rejected tools (HTTP {response.status})"
                                 )
-                            raise Exception(f"AI API returned {response.status}")
+                            code = None
+                            try:
+                                error_data = json.loads(error_text)
+                                error = error_data.get("error") if isinstance(error_data, dict) else None
+                                if isinstance(error, dict):
+                                    for candidate in (error.get("code"), error.get("type")):
+                                        if isinstance(candidate, str) and candidate in AIHTTPError.SAFE_CODES:
+                                            code = candidate
+                                            break
+                            except (ValueError, TypeError):
+                                pass
+                            raise AIHTTPError(response.status, code)
 
                         data = await response.json()
                         meter.observe(data)
@@ -360,11 +444,19 @@ class AIService:
                 raise
             except AIOutputError:
                 raise
+            except AIHTTPError as e:
+                if not e.retryable:
+                    raise
+                last_error = e
+                print(f"AI Tools Request Failed (attempt {attempt + 1}/{max_retries}): HTTP {e.http_status}")
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(2)
+                    continue
+                raise
             except Exception as e:
                 last_error = RuntimeError(f"AI tools request failed ({type(e).__name__})")
                 print(f"AI Tools Request Failed (attempt {attempt + 1}/{max_retries}): {type(e).__name__}")
                 if attempt < max_retries - 1:
-                    import asyncio
                     await asyncio.sleep(2)
                     continue
                 raise last_error
@@ -375,7 +467,7 @@ class AIService:
     async def chat_stream(self, messages: List[Dict], temperature: float = 0.7, max_tokens: int = 16000):
         """流式发送聊天请求"""
         import aiohttp
-        
+
         url = self._endpoint_url("chat/completions")
 
         headers = {
@@ -385,7 +477,7 @@ class AIService:
         }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-            
+
         # 本次流式调用的结束原因（"stop"=自然结束，"length"=被 max_tokens 截断）。
         # 调用方在流结束后读取，用于识别截断并自动续写。
         self.last_finish_reason = None
@@ -398,9 +490,9 @@ class AIService:
             msg_preview = json.dumps(messages, ensure_ascii=False)[:500]
             self._debug(f"Request Messages Preview: {msg_preview}...")
             self._debug(f"Total Messages count: {len(messages)}")
-        except:
-            pass
-        
+        except (TypeError, ValueError) as exc:
+            _logger.debug("序列化消息预览失败: %s", exc)
+
         max_retries = getattr(self, 'max_retries', 3)
         resume_rounds = 0
         current_messages = messages
@@ -424,12 +516,12 @@ class AIService:
             try:
                 connector = aiohttp.TCPConnector(force_close=True, enable_cleanup_closed=True)
                 timeout = aiohttp.ClientTimeout(total=self.timeout, connect=30, sock_read=300)
-                # 对本机回环网关（如 DSH 模型桥）跳过系统代理
+                # 对本机回环网关（如 DSH 模型桥）跳过系统代理，并禁止跟随重定向防止跨源泄露 API Key
                 async with aiohttp.ClientSession(connector=connector, timeout=timeout, trust_env=not self._is_loopback_base_url()) as session:
-                    async with session.post(url, json=payload, headers=headers) as response:
+                    async with session.post(url, json=payload, headers=headers, allow_redirects=False) as response:
                         self._debug(f"AI Stream Response Status: {response.status}")
                         self._debug(f"AI Stream Content-Type: {response.headers.get('Content-Type', 'unknown')}")
-                        
+
                         if response.status != 200:
                             error_text = await response.text()
                             if response.status in (400,422) and request_usage and ("stream_options" in error_text or "include_usage" in error_text):
@@ -446,7 +538,7 @@ class AIService:
                             return
 
                         content_type = response.headers.get('Content-Type', '')
-                        
+
                         # 如果返回的是 JSON 而不是 SSE，直接解析
                         if 'application/json' in content_type:
                             self._debug("AI returned JSON instead of SSE, parsing as single response")
@@ -472,31 +564,31 @@ class AIService:
                             # 迭代已消费的响应体（会静默产出空章节），必须显式报错。
                             yield "[ERROR] AI returned JSON response without usable content"
                             return
-                         
+
                         # SSE 流式处理 - 使用 buffer 累积并按行分割
                         chunk_count = 0
                         buffer = ""
                         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                         self._debug("Starting SSE stream reading...")
-                        
+
                         async for chunk in response.content.iter_any():
                             raw_chunk = decoder.decode(chunk)
                             # 调试：打印原始数据块的前50个字符
                             self._debug(f"Raw chunk received ({len(raw_chunk)}): {raw_chunk[:100]}...")
                             buffer += raw_chunk
-                            
+
                             # 按行分割处理
                             while '\n' in buffer:
                                 line, buffer = buffer.split('\n', 1)
                                 line = line.strip()
-                                
+
                                 if not line:
                                     continue
                                 if line.startswith('data:') and line[5:].strip() == '[DONE]':
                                     meter.completed=True
                                     self._debug(f"AI Stream completed, total chunks: {chunk_count}")
                                     return
-                                
+
                                 if line.startswith("data:"):
                                     try:
                                         data = json.loads(line[5:].lstrip())
@@ -557,7 +649,7 @@ class AIService:
                                                 yield piece
                                     except json.JSONDecodeError:
                                         continue
-                        
+
                         if self.last_finish_reason:
                             meter.completed=True
                             self._debug(f"AI Stream ended, total chunks: {chunk_count}")
@@ -606,7 +698,7 @@ class AIService:
         try:
             loopback = self._is_loopback_base_url()
             proxy_url = None if loopback else (os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY") or None)
-            async with httpx.AsyncClient(timeout=10, follow_redirects=True, proxy=proxy_url, trust_env=not loopback) as client:
+            async with httpx.AsyncClient(timeout=10, follow_redirects=False, proxy=proxy_url, trust_env=not loopback) as client:
                 response = await client.get(url, headers=headers)
                 if response.status_code != 200:
                     raise RuntimeError(f"模型列表请求失败 (HTTP {response.status_code})")
@@ -685,10 +777,10 @@ class AIService:
              "mismatch_found": true/false
           },
           "scores": {
-              "high_point": 85, 
-              "consistency": 95, 
-              "pacing": 70, 
-              "ooc": 90, 
+              "high_point": 85,
+              "consistency": 95,
+              "pacing": 70,
+              "ooc": 90,
               "continuity": 88
           },
           "issues": [
@@ -700,13 +792,13 @@ class AIService:
         }"""
 
         user_content = f"请审查以下章节：\n\n{content}"
-        
+
         context_info = []
         if chapter_outline:
             context_info.append(f"【本章大纲（用于检查剧情一致性）】\n{chapter_outline}")
         if previous_context:
             context_info.append(f"【上一章结尾（用于检查衔接与重复）】\n{previous_context}\n\n【特别注意】请仔细检查新章节开头是否机械复述了上一章结尾。")
-            
+
         if context_info:
             user_content = "\n\n".join(context_info) + "\n\n" + user_content
 
@@ -759,7 +851,7 @@ class AIService:
         ]
 
         content = await self.chat(messages, temperature=0.8, max_tokens=200)
-        
+
         # 清洗数据
         titles = []
         for line in content.split("\n"):
@@ -770,7 +862,7 @@ class AIService:
             line = line.replace("《", "").replace("》", "")
             if line:
                 titles.append(line)
-        
+
         return titles[:8]
 
     async def polish_chapter(self, content: str, suggestions: List[str] = None) -> str:
@@ -820,11 +912,32 @@ def _load_config_from_file() -> Dict[str, str]:
     return {}
 
 def _save_config_to_file(config: Dict[str, str]):
-    """保存 AI 配置到文件"""
+    """以 0o600 权限原子保存 AI 配置到文件。"""
     try:
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
-    except Exception as e:
+        if os.name != "nt":
+            try:
+                os.chmod(CONFIG_FILE.parent, 0o700)
+            except OSError:
+                pass
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=CONFIG_FILE.name + ".", suffix=".tmp", dir=str(CONFIG_FILE.parent)
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            if os.name != "nt":
+                os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+                json.dump(config, stream, indent=2, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_path, CONFIG_FILE)
+            if os.name != "nt":
+                os.chmod(CONFIG_FILE, 0o600)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    except Exception as exc:
+        _logger.error("保存 AI 配置失败: %s", exc)
         raise RuntimeError("无法保存 AI 配置") from None
 
 # 全局实例
@@ -836,12 +949,12 @@ def get_ai_service() -> AIService:
     if _ai_service is None:
         # 1. 尝试从文件加载
         file_config = _load_config_from_file()
-        
+
         # 2. 环境变量覆盖（可选）
         base_url = file_config.get("base_url") or os.getenv("AI_BASE_URL", DEFAULT_AI_BASE_URL)
         api_key = file_config.get("api_key", os.getenv("AI_API_KEY", DEFAULT_AI_API_KEY))
         model = file_config.get("model") or os.getenv("AI_MODEL", DEFAULT_AI_MODEL)
-        
+
         _ai_service = AIService(base_url, api_key, model)
         _ai_service.provider_managed_tokens = file_config.get('resource_policy',{}).get('provider_managed_tokens',False) is True
     return _ai_service

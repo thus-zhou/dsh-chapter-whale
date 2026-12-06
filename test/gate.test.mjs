@@ -9,7 +9,8 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { createHmac } from 'node:crypto';
+import { createServer, request as httpRequest } from 'node:http';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -36,7 +37,7 @@ const fixture = makeFixture();
 const config = resolveConfig({ rootDir: fixture, port: 1 });
 const handle = createHandler(config, TOKEN);
 
-function call({ method = 'GET', url = '/', headers = {} } = {}) {
+function call({ method = 'GET', url = '/', headers = {}, socket = { remoteAddress: '127.0.0.1' } } = {}) {
   // The bridge parses the *mounted* target (`/novel-helper/...`): the host does
   // not strip the prefix before handing the request over.
   if (!url.startsWith(__internals.ROUTE)) url = `${__internals.ROUTE}${url}`;
@@ -70,6 +71,7 @@ function call({ method = 'GET', url = '/', headers = {} } = {}) {
       method,
       url,
       headers: { host: '127.0.0.1:62100', ...headers },
+      socket,
       on() {},
       once() {},
       off() {},
@@ -367,7 +369,7 @@ test('首装不需要 rootDir：使用独立工作区和内置解释器', async 
       },
     };
     createHandler(unconfigured, TOKEN)(
-      { method: 'GET', url: '/novel-helper/_service', headers: { host: '127.0.0.1:62100', 'x-novel-helper-token': TOKEN }, on() {}, once() {}, destroy() {} },
+      { method: 'GET', url: '/novel-helper/_service', headers: { host: '127.0.0.1:62100', 'x-novel-helper-token': TOKEN }, socket: { remoteAddress: '127.0.0.1' }, on() {}, once() {}, destroy() {} },
       response,
     );
   });
@@ -431,4 +433,235 @@ test('工具：兼容后端统一 {"code","message"} 错误体', async (t) => {
     () => tool.execute({ action: 'post', path: '/api/jobs/j1/schedule/apply', body: {}, confirm: true }, {}),
     /409 平台排期能力未证实/,
   );
+});
+
+/* --------------------------------------------------- proxy hardening */
+
+function listen(server) {
+  return new Promise((resolve) => server.listen(0, '127.0.0.1',
+    () => resolve(server.address().port)));
+}
+
+function closeServer(server) {
+  return new Promise((resolve) => {
+    server.closeAllConnections?.();
+    server.close(() => resolve());
+  });
+}
+
+test('仅在同一条已核验的管理器连接发送作者令牌', async (t) => {
+  const credential = 'isolated-test-author-credential';
+  const previous = process.env.CHAPTER_WHALE_AUTHOR_TOKEN;
+  process.env.CHAPTER_WHALE_AUTHOR_TOKEN = credential;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CHAPTER_WHALE_AUTHOR_TOKEN;
+    else process.env.CHAPTER_WHALE_AUTHOR_TOKEN = previous;
+  });
+  let prove = false;
+  let closeAfterProof = false;
+  const received = [];
+  const upstream = createServer((req, res) => {
+    const path = new URL(req.url, 'http://localhost');
+    received.push({ path: path.pathname, token: req.headers['x-novel-author-token'], socket: req.socket });
+    req.resume();
+    res.setHeader('content-type', 'application/json');
+    if (path.pathname === '/api/health') {
+      const startup = 'isolated-manager-fixture';
+      const nonce = path.searchParams.get('author_probe');
+      if (closeAfterProof) res.setHeader('connection', 'close');
+      res.end(JSON.stringify({
+        service: 'novel-helper-manager', startup_id: startup, root: fixture, port: upstream.address().port,
+        author_proof: prove ? createHmac('sha256', credential)
+          .update(`chapter-whale-author-probe-v1\n${startup}\n${nonce}`).digest('hex') : undefined,
+      }));
+    } else {
+      res.end(JSON.stringify({ saved: true }));
+    }
+  });
+  const port = await listen(upstream);
+  t.after(() => closeServer(upstream));
+  const proxy = createServer(createHandler(resolveConfig({ rootDir: fixture, port }), TOKEN));
+  const proxyPort = await listen(proxy);
+  t.after(() => closeServer(proxy));
+  const request = (path) => fetch(`http://127.0.0.1:${proxyPort}/novel-helper${path}`, {
+    method: 'POST', headers: { 'x-novel-helper-token': TOKEN, 'content-type': 'application/json' }, body: '{}',
+  });
+  const approval = '/api/projects/book/approvals/card/resolve';
+
+  assert.equal((await request('/api/projects')).status, 200);
+  assert.deepEqual(received.map((row) => [row.path, row.token]), [['/api/projects', undefined]]);
+  received.length = 0;
+  assert.equal((await request(approval)).status, 502);
+  assert.deepEqual(received.map((row) => [row.path, row.token]), [['/api/health', undefined]]);
+
+  received.length = 0;
+  prove = true;
+  closeAfterProof = true;
+  assert.equal((await request(approval)).status, 502);
+  assert.deepEqual(received.map((row) => [row.path, row.token]), [['/api/health', undefined]]);
+
+  received.length = 0;
+  closeAfterProof = false;
+  const approved = await request(approval);
+  assert.equal(approved.status, 200, await approved.clone().text());
+  assert.deepEqual(await approved.json(), { saved: true });
+  assert.deepEqual(received.map((row) => [row.path, row.token]), [
+    ['/api/health', undefined], [approval, credential],
+  ]);
+  assert.equal(received[0].socket, received[1].socket);
+
+  const ordinary = '/api/projects/book/chapters/1/author-confirm';
+  received.length = 0;
+  assert.equal((await request(ordinary)).status, 200);
+  assert.deepEqual(received.map((row) => [row.path, row.token]), [[ordinary, undefined]]);
+
+  const clearVeto = ordinary + '/clear-quality-veto';
+  received.length = 0;
+  assert.equal((await request(clearVeto)).status, 200);
+  assert.deepEqual(received.map((row) => [row.path, row.token]), [
+    ['/api/health', undefined], [clearVeto, credential],
+  ]);
+  assert.equal(received[0].socket, received[1].socket);
+});
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitFor(predicate, timeout = 3000) {
+  const started = Date.now();
+  while (Date.now() - started < timeout) {
+    if (predicate()) return true;
+    await delay(25);
+  }
+  return false;
+}
+
+test('C-44 拒绝非回环 socket，即使 Host 伪造成 127.0.0.1', async () => {
+  const remote = await call({ url: '/_session', socket: { remoteAddress: '192.168.1.20' } });
+  assert.equal(remote.status, 403);
+  assert.equal(remote.data.token, undefined);
+  assert.match(remote.data.detail, /回环/);
+  const loopback = await call({ url: '/_session', socket: { remoteAddress: '::ffff:127.0.0.1' } });
+  assert.equal(loopback.status, 200);
+  assert.equal(loopback.data.token, TOKEN);
+});
+
+test('C-40 超限请求体先返回 413 而不是连接重置', async (t) => {
+  const upstream = createServer((req, res) => { req.resume(); });
+  const upstreamPort = await listen(upstream);
+  t.after(() => closeServer(upstream));
+  const cfg = resolveConfig({ rootDir: fixture, port: upstreamPort,
+    maxBodyBytes: 1024, autoStart: false });
+  const host = createServer(createHandler(cfg, TOKEN));
+  const hostPort = await listen(host);
+  t.after(() => closeServer(host));
+
+  const result = await new Promise((resolve) => {
+    let settled = false;
+    const done = (value) => { if (!settled) { settled = true; resolve(value); } };
+    const request = httpRequest({
+      host: '127.0.0.1', port: hostPort, path: `${__internals.ROUTE}/api/projects`,
+      method: 'POST',
+      headers: { host: `127.0.0.1:${hostPort}`, 'x-novel-helper-token': TOKEN,
+        'x-novel-helper': '1', 'content-type': 'application/json' },
+    }, (response) => {
+      let body = '';
+      response.on('data', (chunk) => { body += chunk; });
+      response.on('end', () => done({ status: response.statusCode, body }));
+    });
+    request.on('error', (error) => done({ error: String(error) }));
+    request.write('x'.repeat(64 * 1024));
+    request.end();
+  });
+  assert.equal(result.status, 413, JSON.stringify(result));
+  assert.match(result.body, /超过/);
+});
+
+test('C-41 客户端断开后中止上游 POST', async (t) => {
+  let seen = false;
+  let closed = false;
+  const upstream = createServer((req, res) => {
+    seen = true;
+    req.resume();
+    res.on('close', () => { if (!res.writableEnded) closed = true; });
+  });
+  const upstreamPort = await listen(upstream);
+  t.after(() => closeServer(upstream));
+  const cfg = resolveConfig({ rootDir: fixture, port: upstreamPort, autoStart: false });
+  const host = createServer(createHandler(cfg, TOKEN));
+  const hostPort = await listen(host);
+  t.after(() => closeServer(host));
+
+  const request = httpRequest({
+    host: '127.0.0.1', port: hostPort, path: `${__internals.ROUTE}/api/projects`,
+    method: 'POST',
+    headers: { host: `127.0.0.1:${hostPort}`, 'x-novel-helper-token': TOKEN,
+      'content-type': 'application/json' },
+  }, () => {});
+  request.on('error', () => {});
+  request.write('{"path":"x"}');
+  request.end();
+  assert.equal(await waitFor(() => seen), true, '上游没有收到请求');
+  request.destroy();
+  assert.equal(await waitFor(() => closed), true, '客户端断开后上游仍在运行');
+});
+
+test('工具：拒绝 %3f 截断绕过、空段与片段标识 #', async () => {
+  const { assertToolPath } = __internals;
+  assert.deepEqual(assertToolPath('/api/projects/demo/chapters?limit=10', 'GET'), [
+    'api', 'projects', 'demo', 'chapters',
+  ]);
+  for (const [badPath, method] of [
+    ['/api/projects/create%3f/../../secrets', 'POST'],
+    ['/api/overview%3f/../../_service', 'GET'],
+    ['/api/projects/create%3f', 'POST'],
+    ['/api//overview', 'GET'],
+    ['/api/projects/create/', 'POST'],
+    ['/api/projects/create#fragment', 'POST'],
+    ['/api/projects/create%23', 'POST'],
+  ]) {
+    assert.throws(() => assertToolPath(badPath, method), /上级目录|空段|分隔符|片段/);
+  }
+});
+
+test('代理透传 204 无响应体状态码且请求体中途断开能及时中止', async (t) => {
+  const upstream = createServer((req, res) => {
+    req.resume();
+    if (req.url === '/api/empty') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  const upstreamPort = await listen(upstream);
+  t.after(() => closeServer(upstream));
+  const cfg = resolveConfig({ rootDir: fixture, port: upstreamPort, autoStart: false });
+  const host = createServer(createHandler(cfg, TOKEN));
+  const hostPort = await listen(host);
+  t.after(() => closeServer(host));
+
+  const emptyRes = await fetch(`http://127.0.0.1:${hostPort}/novel-helper/api/empty`, {
+    headers: { 'x-novel-helper-token': TOKEN },
+  });
+  assert.equal(emptyRes.status, 204);
+  assert.equal(emptyRes.headers.get('content-length'), null);
+
+  // 客户端在分块上传未结束前断开，服务端不得无限挂起 readBody
+  const aborted = await new Promise((resolve) => {
+    const req = httpRequest({
+      host: '127.0.0.1', port: hostPort, path: `${__internals.ROUTE}/api/projects`,
+      method: 'POST',
+      headers: {
+        host: `127.0.0.1:${hostPort}`,
+        'x-novel-helper-token': TOKEN,
+        'transfer-encoding': 'chunked',
+        'content-type': 'application/json',
+      },
+    }, () => resolve('responded'));
+    req.on('error', () => resolve('aborted'));
+    req.write('{"partial":');
+    setTimeout(() => req.destroy(), 30);
+  });
+  assert.equal(aborted, 'aborted');
 });

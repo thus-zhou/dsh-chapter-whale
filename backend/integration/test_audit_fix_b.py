@@ -368,8 +368,9 @@ class EmptyBodyTests(unittest.TestCase):
 
         generated = []
 
-        async def fake_generate(project, word_count, max_revisions, chapter, dry_run, scenes=0):
+        async def fake_generate(project, word_count, max_revisions, chapter, dry_run, scenes=0, *, generation_op_id=None):
             generated.append(chapter)
+            self.assertEqual(generation_op_id, f"studio-batch-{identity}-1-1")
             target = chapter_path(project, chapter, "-重生")
             target.write_text(body_text(chapter), encoding="utf-8")
             return {"status": "generated", "chapter_id": chapter, "destination": str(target)}
@@ -396,7 +397,8 @@ class EmptyBodyTests(unittest.TestCase):
             "completed": [2], "created_at": "2026-11-26T00:00:00+08:00",
         }, ensure_ascii=False), encoding="utf-8")
 
-        async def fake_generate(project, word_count, max_revisions, chapter, dry_run, scenes=0):
+        async def fake_generate(project, word_count, max_revisions, chapter, dry_run, scenes=0, *, generation_op_id=None):
+            self.assertEqual(generation_op_id, f"studio-batch-{identity}-1-0")
             target = chapter_path(project, chapter, "-重生")
             target.write_text(body_text(chapter), encoding="utf-8")
             return {"status": "generated", "chapter_id": chapter, "destination": str(target)}

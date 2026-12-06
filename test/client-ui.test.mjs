@@ -99,7 +99,7 @@ function createReactRuntime() {
 function normalizeChildren(props) {
   const children = props && props.children;
   if (children === undefined || children === null) return [];
-  return Array.isArray(children) ? children : [children];
+  return Array.isArray(children) ? children.flat(Infinity) : [children];
 }
 
 function createRenderer(runtime) {
@@ -201,7 +201,7 @@ function loadClient(routes = {}) {
     const method = String(init.method || 'GET').toUpperCase();
     calls.push({ path, method, body: init.body ? JSON.parse(init.body) : undefined });
     if (path === '/_session') return jsonResponse({ token: 'test-token' });
-    let data = typeof routes === 'function' ? routes(path, method, init) : routes[path];
+    let data = await (typeof routes === 'function' ? routes(path, method, init) : routes[path]);
     if (data === undefined) data = {};
     if (data instanceof Error) throw data;
     return jsonResponse(data);
@@ -439,6 +439,322 @@ test('JobsPage 空态表单可选账号，发布模式必填账号（P1-17/P1-25
   post = harness.calls.filter((call) => call.method === 'POST' && call.path === '/jobs').at(-1);
   assert.equal(post.body.publication_mode, 'publish_now');
   assert.equal(post.body.account, 'main');
+});
+
+test('排期能力表单保留零容量和未知上限', async () => {
+  const harness = loadClient({
+    '/jobs/j1/schedule': {
+      capability: {lead_time_minutes: 0, max_chapters_per_day: 0, max_scheduled: null},
+    },
+  });
+  const element = harness.runtime.React.createElement(harness.internals.JobsPage, {
+    overview: overview({ jobs: [{ id: 'j1', name: '排期任务', publication_mode: 'platform_scheduled' }] }),
+    allOperations: [],
+    refreshOverview: noop,
+  });
+  let tree = await renderPasses(harness, element);
+  findByText(tree, '排期缓冲（候选）').props.onClick();
+  tree = await renderPasses(harness, element);
+  await findByText(tree, '记录能力观测').props.onClick();
+
+  const submitted = harness.calls.find((call) => call.method === 'POST' && call.path === '/jobs/j1/schedule/capability');
+  assert.equal(submitted.body.lead_time_minutes, 0);
+  assert.equal(submitted.body.max_chapters_per_day, 0);
+  assert.equal(submitted.body.max_scheduled, null);
+});
+
+test('人工排期对账保留空状态字段和后面的日期', async () => {
+  const harness = loadClient({ '/jobs/j1/schedule': {} });
+  const element = harness.runtime.React.createElement(harness.internals.JobsPage, {
+    overview: overview({ jobs: [{ id: 'j1', name: '排期任务', publication_mode: 'platform_scheduled' }] }),
+    allOperations: [],
+    refreshOverview: noop,
+  });
+  let tree = await renderPasses(harness, element);
+  findByText(tree, '排期缓冲（候选）').props.onClick();
+  tree = await renderPasses(harness, element);
+  const [textarea] = findAll(tree, (node) => node.type === 'textarea');
+  textarea.props.onChange({target: {value: '12,,2026-11-24T08:00:00+08:00'}});
+  tree = await renderPasses(harness, element);
+  await findByText(tree, '提交对账结果').props.onClick();
+
+  const submitted = harness.calls.find((call) => call.method === 'POST' && call.path === '/jobs/j1/schedule/reconcile');
+  assert.deepEqual(submitted.body.rows, [{
+    chapter_id: 12, state: 'scheduled', planned_at: '2026-11-24T08:00:00+08:00',
+  }]);
+});
+
+test('排期核对按钮准确说明重新加入计划的效果', async () => {
+  const harness = loadClient({
+    '/jobs/j1/schedule': { review: [{ chapter_id: 12, state: 'needs_review' }] },
+  });
+  const element = harness.runtime.React.createElement(harness.internals.JobsPage, {
+    overview: overview({ jobs: [{ id: 'j1', name: '排期任务', publication_mode: 'platform_scheduled' }] }),
+    allOperations: [],
+    refreshOverview: noop,
+  });
+  let tree = await renderPasses(harness, element);
+  findByText(tree, '排期缓冲（候选）').props.onClick();
+  tree = await renderPasses(harness, element);
+  const replan = findByText(tree, '确认未排，加入计划');
+  assert.ok(replan);
+  assert.ok(findByText(tree, '取消本地计划'));
+  await replan.props.onClick();
+
+  const submitted = harness.calls.find((call) => call.method === 'POST' && call.path === '/jobs/j1/schedule/resolve');
+  assert.equal(submitted.body.resolution, 'planned');
+  assert.equal(submitted.body.chapter_id, 12);
+});
+
+test('切换排期任务时等待新观测，清空旧任务的对账内容', async () => {
+  let secondAvailable = false;
+  const harness = loadClient((path) => {
+    if (path === '/jobs/j1/schedule') return {target: ['fanqie', 'first', '旧书']};
+    if (path === '/jobs/j2/schedule') {
+      return secondAvailable ? {target: ['fanqie', 'second', '新书']} : new Error('暂时无法读取排期');
+    }
+    return {};
+  });
+  const { React } = harness.runtime;
+  const jobElement = (id) => React.createElement(harness.internals.JobsPage, {
+    overview: overview({jobs: [{id, name: id, publication_mode: 'platform_scheduled'}]}),
+    allOperations: [],
+    refreshOverview: noop,
+  });
+  const first = jobElement('j1');
+  let tree = await renderPasses(harness, first);
+  findByText(tree, '排期缓冲（候选）').props.onClick();
+  tree = await renderPasses(harness, first);
+  findAll(tree, (node) => node.type === 'textarea')[0].props.onChange({target: {value: '[]'}});
+
+  const second = jobElement('j2');
+  tree = await renderPasses(harness, second);
+  assert.equal(findByText(tree, '提交对账结果'), null);
+  secondAvailable = true;
+  await findByText(tree, '重试读取排期').props.onClick();
+  tree = await renderPasses(harness, second);
+  const [emptyField] = findAll(tree, (node) => node.type === 'textarea');
+  assert.equal(emptyField.props.value, '');
+  await findByText(tree, '记录能力观测').props.onClick();
+  const saved = harness.calls.find((call) => call.method === 'POST' && call.path === '/jobs/j2/schedule/capability');
+  assert.deepEqual(saved.body.expected_target, ['fanqie', 'second', '新书']);
+});
+
+test('通知发件箱只为结果未知的记录提供人工确认', async () => {
+  const harness = loadClient({
+    '/notifications?limit=20': {
+      outbox: [{id: 1, state: 'unknown'}, {id: 2, state: 'failed'}, {id: 3, state: 'dead'}],
+    },
+  });
+  const element = harness.runtime.React.createElement(harness.internals.JobsPage, {
+    overview: overview({jobs: [{id: 'j1', name: '日更'}]}),
+    allOperations: [],
+    refreshOverview: noop,
+  });
+  let tree = await renderPasses(harness, element);
+  findByText(tree, '运行与通知').props.onClick();
+  tree = await renderPasses(harness, element);
+  const buttons = (label) => findAll(tree, (node) => node.type === 'button' && textOf(node) === label);
+  assert.equal(buttons('重新入队').length, 3);
+  assert.equal(buttons('标为已发').length, 1);
+  assert.equal(buttons('标为死信').length, 1);
+  const [secret] = findAll(tree, (node) => node.type === 'input' && node.props.type === 'password');
+  assert.ok(secret, '录入签名密钥时应遮盖内容');
+  await buttons('标为已发')[0].props.onClick();
+  assert.ok(harness.calls.some((call) => call.path === '/notifications/outbox/1/resolve'));
+});
+
+test('任务进度属于选中的日更任务', async () => {
+  const harness = loadClient();
+  const { React } = harness.runtime;
+  const jobs = [{id: 'j1', name: '当前任务'}, {id: 'j2', name: '其他任务'}];
+  const allOperations = [
+    {kind: 'daily', status: 'running', identity: 'job:j2', project_id: 'p1', progress: {label: '另一个任务的进度'}},
+    {kind: 'daily', status: 'running', identity: 'job:j1', project_id: 'p1', progress: {label: '当前任务的进度'}},
+  ];
+  const element = React.createElement(harness.internals.JobsPage, {
+    overview: overview({jobs}), allOperations, refreshOverview: noop,
+  });
+  const tree = await renderPasses(harness, element);
+  assert.match(textOf(tree), /当前任务的进度/);
+  assert.doesNotMatch(textOf(tree), /另一个任务的进度/);
+});
+
+test('切换日更任务后忽略迟到的运行详情', async () => {
+  let finishFirst;
+  const oldDetail = new Promise((resolve) => { finishFirst = resolve; });
+  const harness = loadClient((path) => {
+    if (path === '/jobs/j1/runs?limit=20') return [{run_id: 'first', publication_mode: 'publish_now', mode: 'serial'}];
+    if (path === '/jobs/j2/runs?limit=20') return [{run_id: 'second', publication_mode: 'draft_only', mode: 'batch'}];
+    if (path === '/jobs/j1/runs/first') return oldDetail;
+    if (path === '/jobs/j2/runs/second') return {run_id: 'second', decision: '当前任务详情'};
+    return {};
+  });
+  const { React } = harness.runtime;
+  const jobElement = (id) => React.createElement(harness.internals.JobsPage, {
+    overview: overview({jobs: [{id, name: id}]}), refreshOverview: noop,
+  });
+  const first = jobElement('j1');
+  let tree = await renderPasses(harness, first);
+  findByText(tree, '运行与通知').props.onClick();
+  tree = await renderPasses(harness, first);
+  assert.match(textOf(tree), /发布到平台/);
+  assert.doesNotMatch(textOf(tree), /serial/);
+  const opening = findByText(tree, '查看详情').props.onClick();
+
+  const second = jobElement('j2');
+  tree = await renderPasses(harness, second);
+  finishFirst({run_id: 'first', decision: '旧任务详情'});
+  await opening;
+  tree = await renderPasses(harness, second);
+  assert.doesNotMatch(textOf(tree), /旧任务详情/);
+  await findByText(tree, '查看详情').props.onClick();
+  tree = await renderPasses(harness, second);
+  assert.match(textOf(tree), /当前任务详情/);
+});
+
+test('旧任务保存完成后保留当前任务的编辑内容', async () => {
+  let finishRefresh;
+  const refreshed = new Promise((resolve) => { finishRefresh = resolve; });
+  const harness = loadClient();
+  const { React } = harness.runtime;
+  const jobElement = (id, book) => React.createElement(harness.internals.JobsPage, {
+    overview: overview({jobs: [{id, name: id, book, project: 'fixture'}]}),
+    refreshOverview: () => refreshed,
+  });
+  const first = jobElement('j1', '旧任务作品');
+  const tree = await renderPasses(harness, first);
+  const saving = findByText(tree, '保存配置').props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const second = jobElement('j2', '新任务作品');
+  let next = await renderPasses(harness, second);
+  const [bookField] = findAll(next, (node) => node.type === 'input' && node.props.value === '新任务作品');
+  bookField.props.onChange({target: {value: '新任务编辑中的书名'}});
+  next = await renderPasses(harness, second);
+  finishRefresh();
+  await saving;
+  next = await renderPasses(harness, second);
+  assert.ok(findAll(next, (node) => node.type === 'input' && node.props.value === '新任务编辑中的书名').length);
+});
+
+test('章节版本详情忽略较早、已收起和其他章节的响应', async () => {
+  const pending = [];
+  const harness = loadClient((path) => {
+    const chapter = path.match(/^\/projects\/p1\/chapters\/(\d+)$/);
+    if (chapter) return { id: Number(chapter[1]), content: `第 ${chapter[1]} 章当前正文` };
+    if (path.endsWith('/workbench')) return { history: { versions: [
+      { version_id: 'older', seq: 1 }, { version_id: 'newer', seq: 2, current: true },
+    ] } };
+    if (path.includes('/versions/')) return new Promise((resolve) => { pending.push(resolve); });
+    return {};
+  });
+  const { React } = harness.runtime;
+  const modal = (chapter) => React.createElement(harness.internals.ChapterModal, {
+    open: true, projectId: 'p1', chapter, onClose: noop,
+  });
+  const lookups = (tree) => findAll(tree, (node) => node.type === 'button' && textOf(node) === '查看');
+  const first = modal(1);
+  let tree = await renderPasses(harness, first);
+  findByText(tree, '版本历史').props.onClick();
+  tree = await renderPasses(harness, first);
+  const [older, newer] = lookups(tree);
+  older.props.onClick();
+  newer.props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+  pending[1]({ version_id: 'newer', body: '最后选择的版本' });
+  tree = await renderPasses(harness, first);
+  assert.match(textOf(tree), /最后选择的版本/);
+  pending[0]({ version_id: 'older', body: '先点后到的版本' });
+  tree = await renderPasses(harness, first);
+  assert.doesNotMatch(textOf(tree), /先点后到的版本/);
+  assert.match(textOf(tree), /最后选择的版本/);
+
+  older.props.onClick();
+  findByText(tree, '收起').props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+  pending[2]({ version_id: 'older', body: '已收起的版本' });
+  tree = await renderPasses(harness, first);
+  assert.doesNotMatch(textOf(tree), /已收起的版本/);
+
+  lookups(tree)[0].props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+  const second = modal(2);
+  tree = await renderPasses(harness, second);
+  pending[3]({ version_id: 'older', body: '另一章的版本' });
+  tree = await renderPasses(harness, second);
+  assert.doesNotMatch(textOf(tree), /另一章的版本/);
+  lookups(tree)[1].props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+  pending[4]({ version_id: 'newer', body: '当前章节的版本' });
+  tree = await renderPasses(harness, second);
+  assert.match(textOf(tree), /当前章节的版本/);
+});
+
+test('规则反馈和保存期间的刷新保留未提交的预检忽略词', async () => {
+  let terms = ['已保存'];
+  let finishSave;
+  const harness = loadClient((path, method) => {
+    if (path === '/projects/p1/chapters/1') return { id: 1 };
+    if (path === '/projects/p1/precheck?chapter=1') return {
+      ignore_terms: terms,
+      findings: [{ rule_id: 'style.test' }],
+    };
+    if (path === '/projects/p1/precheck/ignore' && method === 'PUT') {
+      return new Promise((resolve) => { finishSave = resolve; });
+    }
+    return {};
+  });
+  const { React } = harness.runtime;
+  const modal = React.createElement(harness.internals.ChapterModal, {
+    open: true, projectId: 'p1', chapter: 1, onClose: noop,
+  });
+  const field = (tree) => findAll(tree, (node) => node.type === 'textarea')[0];
+  let tree = await renderPasses(harness, modal);
+  findByText(tree, '预检').props.onClick();
+  tree = await renderPasses(harness, modal);
+  assert.equal(field(tree).props.value, '已保存');
+  field(tree).props.onChange({ target: { value: '' } });
+  tree = await renderPasses(harness, modal);
+  await findByText(tree, '采纳').props.onClick();
+  tree = await renderPasses(harness, modal);
+  assert.equal(field(tree).props.value, '');
+
+  field(tree).props.onChange({ target: { value: '本次提交' } });
+  tree = await renderPasses(harness, modal);
+  const saving = findByText(tree, '保存忽略词表').props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+  field(tree).props.onChange({ target: { value: '稍后再保存' } });
+  terms = ['本次提交'];
+  finishSave({ terms });
+  await saving;
+  tree = await renderPasses(harness, modal);
+  assert.equal(field(tree).props.value, '稍后再保存');
+});
+
+test('预检读取失败后显示错误并允许重试', async () => {
+  let attempts = 0;
+  const harness = loadClient((path) => {
+    if (path === '/projects/p1/chapters/1') return { id: 1 };
+    if (path === '/projects/p1/precheck?chapter=1') {
+      attempts += 1;
+      if (attempts === 1) return new Error('读取预检超时');
+      return { ignore_terms: ['重试读到的词'] };
+    }
+    return {};
+  });
+  const { React } = harness.runtime;
+  const modal = React.createElement(harness.internals.ChapterModal, {
+    open: true, projectId: 'p1', chapter: 1, onClose: noop,
+  });
+  let tree = await renderPasses(harness, modal);
+  findByText(tree, '预检').props.onClick();
+  tree = await renderPasses(harness, modal);
+  assert.match(textOf(tree), /读取预检超时/);
+  findByText(tree, '重试').props.onClick();
+  tree = await renderPasses(harness, modal);
+  assert.equal(findAll(tree, (node) => node.type === 'textarea')[0].props.value, '重试读到的词');
+  assert.doesNotMatch(textOf(tree), /读取预检超时/);
 });
 
 test('PublishPage 只显示当前作品的发布任务（login 例外）（P2-2）', async () => {

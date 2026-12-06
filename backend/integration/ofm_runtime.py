@@ -166,16 +166,18 @@ def endpoint():
 def persist_service_url(live_base: str) -> bool:
     """Persist a self-healed loopback endpoint into the AI config.
 
-    Only provider ``base_url`` fields are touched; the file is re-read first so
-    keys already moved into the protected store stay out of this write, and the
-    pre-heal file is kept as ``<name>.bak``. Best-effort: a failed write must
-    never stop the in-flight model request.
+    Re-read the configuration and commit the managed provider URLs with their
+    protected endpoint bindings. Keep the pre-heal file as ``<name>.bak``.
     """
-    from . import model_roles, writer_runner
+    from . import model_roles, secret_store, writer_runner
     path = model_roles.config_path()
     if not path.is_file():
         return False
     try:
+        live = urlsplit(live_base)
+        if (live.scheme != "http" or live.hostname != "127.0.0.1" or not live.port
+                or live.path != "/v1" or live.username or live.password or live.query or live.fragment):
+            return False
         with writer_runner.file_lock(path.with_suffix('.lock'), blocking=True):
             raw = json.loads(path.read_text(encoding='utf-8-sig'))
             if not isinstance(raw, dict):
@@ -183,19 +185,26 @@ def persist_service_url(live_base: str) -> bool:
             providers = raw.get('providers')
             if not isinstance(providers, dict):
                 return False
-            changed = False
-            for item in providers.values():
+            updated_providers = dict(providers)
+            changed_slots = []
+            for name, item in providers.items():
                 if not isinstance(item, dict) or item.get('protocol') not in {'ofm_standalone', 'free_pool'}:
                     continue
-                if item.get('base_url') != live_base:
-                    item['base_url'] = live_base
-                    changed = True
-            if not changed:
+                old = urlsplit(str(item.get("base_url") or ""))
+                if old.hostname in {"127.0.0.1", "localhost", "::1"} and item.get("base_url") != live_base:
+                    updated_providers[name] = {**item, "base_url": live_base}
+                    changed_slots.append(f"providers:{name}")
+            if not changed_slots:
                 return False
-            shutil.copy2(path, path.with_name(path.name + '.bak'))
-            bridge.write_json_atomic(path, raw)
+
+            def write_config(config):
+                shutil.copy2(path, path.with_name(path.name + '.bak'))
+                bridge.write_json_atomic(path, config)
+
+            secret_store.rebind_endpoints(path.parent, raw, {**raw, "providers": updated_providers},
+                                          changed_slots, write_config)
             return True
-    except (OSError, ValueError):
+    except (OSError, ValueError, secret_store.SecretCorrupt):
         return False
 
 
@@ -349,6 +358,34 @@ def _icacls_principal() -> str:
     return getpass.getuser()
 
 
+def _verify_windows_listener(pid: int, port: int) -> None:
+    if type(pid) is not int or pid <= 0:
+        raise ValueError("服务进程标识无效")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("服务端口无效")
+    configured = []
+    for name in ("NOVEL_HELPER_NODE", "NOVEL_HELPER_NODE_ELECTRON"):
+        path = os.environ.get(name, "").strip()
+        if path and Path(path).is_file():
+            configured.append(str(Path(path).resolve()))
+    env = {**os.environ, "NOVEL_HELPER_OFM_EXPECTED_RUNTIMES": json.dumps(configured)}
+    script = str((ROOT / "integration/ofm_service.mjs").resolve()).replace("'", "''")
+    code = (
+        "$known=ConvertFrom-Json -InputObject $env:NOVEL_HELPER_OFM_EXPECTED_RUNTIMES; "
+        f"$p=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; "
+        "if(-not $p -or ($p.Name -notmatch '^node[.]exe$' -and $known -notcontains $p.ExecutablePath) "
+        f"-or -not $p.CommandLine -or $p.CommandLine.IndexOf('{script}',"
+        "[System.StringComparison]::OrdinalIgnoreCase) -lt 0){exit 2}; "
+        f"$c=Get-NetTCPConnection -State Listen -LocalPort {port} -ErrorAction SilentlyContinue; "
+        f"if(-not ($c | Where-Object {{$_.OwningProcess -eq {pid} "
+        "-and $_.LocalAddress -eq '127.0.0.1'})){exit 3}"
+    )
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-Command", code],
+                            capture_output=True, timeout=10, creationflags=_NO_WINDOW, env=env)
+    if result.returncode:
+        raise ValueError("独立渠道端口归属不符，未发送密钥")
+
+
 def health():
     info,parts=endpoint()
     with build_opener(ProxyHandler({}),NoRedirect()).open(info['url']+'/health',timeout=2) as response:
@@ -362,12 +399,7 @@ def health():
         # Pin the owner and command line, including the data-isolated wrapper.
         # This check runs on every health() call: a 20s cache used to skip it,
         # so a listener that reused the port after a crash could pass.
-        pid=info.get('pid')
-        if type(pid) is not int or pid<=0:raise ValueError('服务进程标识无效')
-        script=str(ROOT/'integration/ofm_service.mjs').replace("'","''")
-        code=f"$p=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; if(-not $p -or $p.Name -notmatch '^node[.]exe$' -or -not $p.CommandLine -or $p.CommandLine.IndexOf('{script}',[System.StringComparison]::OrdinalIgnoreCase) -lt 0){{exit 2}}; $c=Get-NetTCPConnection -State Listen -LocalPort {parts.port} -ErrorAction SilentlyContinue; if(-not ($c | Where-Object {{$_.OwningProcess -eq {pid} -and $_.LocalAddress -eq '127.0.0.1'}})){{exit 3}}"
-        result=subprocess.run(['powershell.exe','-NoProfile','-Command',code],capture_output=True,timeout=10,creationflags=subprocess.CREATE_NO_WINDOW)
-        if result.returncode:raise ValueError('独立渠道端口归属不符，未发送密钥')
+        _verify_windows_listener(info.get("pid"), parts.port)
     return info
 
 

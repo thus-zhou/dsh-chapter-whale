@@ -8,7 +8,7 @@ import unicodedata
 import uuid
 from pathlib import Path
 from . import bridge, writer_runner as writer, model_roles as roles
-from . import costs
+from . import concurrent_engine, costs
 
 CATEGORIES = {"canon": "固定设定", "fact": "已发生事实", "foreshadow": "伏笔计划", "preference": "创作偏好"}
 # 第四类“记录性质”与分类正交：分类说主题，claim 说这句话凭什么成立。
@@ -280,7 +280,9 @@ def archive(project, identity, revision):
 
 def contract(project):
     """Only active author decisions invalidate earlier draft qualification."""
-    items = [{**{k: x.get(k) for k in ("id", "category", "title", "content", "pinned", "due_chapter", "clue_state")},
+    keys = ("id", "category", "title", "content", "pinned", "due_chapter", "clue_state",
+            "effective_from_chapter", "exceptions")
+    items = [{**{k: x.get(k) for k in keys if k in x},
               "source_chapter": x["source"].get("chapter", 0), "updated_revision": x.get("updated_revision", 0)}
              for x in read(project)["items"] if x["source"]["kind"] == "manual" and x["status"] == "active"]
     return items
@@ -490,30 +492,21 @@ def context(project, role="B", chapter=1, query="", doc=None, budget=None, names
                              {"reason": "expired", "count": omitted_expired},
                              {"reason": "stale", "count": omitted_stale}],
               "text": "\n".join(lines) if (selected or people) else ""}
-    extra = 0
-    entity = entity_block(project, chapter)
-    if entity:
-        # 实体小块也吃预算：超出剩余额度就截断并记入 restricted，不挤占后面的采纳提醒。
-        cap = max(0, budget - used - len(notice) - 1)
-        if len(entity) > cap:
-            clipped = entity[:max(0, cap)].rstrip()
-            result["restricted"].append({"reason": "entity_state", "chars": len(entity) - len(clipped)})
-            entity = (clipped + "\n（物品与事件因上下文预算被截断）") if clipped else ""
-        if entity:
-            result["entity_text"] = entity
-            result["text"] = (result["text"] + "\n" + entity).strip() if result["text"] else entity
-            extra = len(entity) + 1
-    advice = reader_advice_block(project, chapter)
-    if advice:
-        # 采纳提醒也算上下文：超出剩余预算就截断并记入 restricted，不静默挤占后续拼装。
-        cap = max(0, budget - used - extra - len(notice) - 1)
-        if len(advice) > cap:
-            clipped = advice[:max(0, cap)].rstrip()
-            result["restricted"].append({"reason": "reader_advice", "chars": len(advice) - len(clipped)})
-            advice = (clipped + "\n（采纳提醒因上下文预算被截断）") if clipped else ""
-        if advice:
-            result["reader_advice"] = advice
-            result["text"] = (result["text"] + "\n" + advice).strip() if result["text"] else advice
+    for field, reason, block, suffix in (
+        ("entity_text", "entity_state", entity_block(project, chapter), "（物品与事件因上下文预算被截断）"),
+        ("reader_advice", "reader_advice", reader_advice_block(project, chapter), "（采纳提醒因上下文预算被截断）"),
+    ):
+        if not block:
+            continue
+        separator = "\n" if result["text"] else ""
+        remaining = max(0, budget - len(result["text"]) - len(separator))
+        if len(block) > remaining:
+            excerpt = block[:max(0, remaining - len(suffix) - 1)].rstrip()
+            result["restricted"].append({"reason": reason, "chars": len(block) - len(excerpt)})
+            block = excerpt + "\n" + suffix if excerpt else ""
+        if block:
+            result[field] = block
+            result["text"] += separator + block
     if trace is not None:
         from . import evidence_usage
         dropped = omitted + omitted_future + omitted_expired + omitted_stale
@@ -614,6 +607,7 @@ async def sync_chapter(project, chapter, content, config=None):
                 item["status"] = "conflict"
             doc["items"].append(item)
         doc["chapters"][str(chapter)] = {"sha256": digest, "facts": len(candidates), "synced_at": bridge.now_iso()}
+        concurrent_engine.commit_checkpoint()
         _commit(project, doc, old, "chapter_sync")
     return {"status": "synced", "chapter": chapter, "facts": len(candidates), "conflicts": sum(x["status"] == "conflict" for x in candidates)}
 
@@ -810,8 +804,6 @@ def commit_candidates(project, chapter, body_sha256=None):
     doc_file = json.loads(path.read_text(encoding="utf-8"))
     if doc_file.get("body_sha256") != body_sha256:
         raise ValueError("事实候选与指定正文不一致")
-    if doc_file.get("state") == "committed":
-        return {"status": "reused", "chapter": chapter}
     body, digest = _chapter(project, chapter)
     if digest != body_sha256:
         raise ValueError("正文已变化，事实候选未提交")
@@ -820,9 +812,20 @@ def commit_candidates(project, chapter, body_sha256=None):
     candidates = doc_file.get("candidates") or []
     with writer.file_lock(_path(project, "memory.lock")):
         doc = read(project)
-        if doc["chapters"].get(str(chapter), {}).get("sha256") == digest:
-            doc_file["state"] = "committed"
-            writer.atomic_json(path, doc_file)
+        current = doc["chapters"].get(str(chapter), {})
+        chapter_facts = [item for item in doc["items"]
+                         if item["source"]["kind"] == "chapter" and item["source"]["chapter"] == chapter]
+        existing = {(_key(item), item["content"]) for item in chapter_facts if item["source"]["sha256"] == digest}
+        obsolete = {(_key(item), item["content"]) for item in chapter_facts if item["source"]["sha256"] != digest}
+        # Older receipts could mark a new digest synced after dropping every candidate against old evidence.
+        repair = not existing and current.get("facts") == 0 and any(
+            (_key({"category": "fact", "title": entry["title"]}), entry["content"]) in obsolete
+            for entry in candidates
+        )
+        if current.get("sha256") == digest and not repair:
+            if doc_file.get("state") != "committed":
+                doc_file["state"] = "committed"
+                writer.atomic_json(path, doc_file)
             return {"status": "reused", "chapter": chapter}
         items = []
         for entry in candidates:
@@ -835,11 +838,15 @@ def commit_candidates(project, chapter, body_sha256=None):
                           "created_at": bridge.now_iso()})
         for item in items:
             validate_item(item)
-        existing = {(x["source"].get("chapter"), _key(x), x["content"]) for x in doc["items"]
-                    if x.get("source", {}).get("kind") == "chapter"}
-        added = [x for x in items if (chapter, _key(x), x["content"]) not in existing]
+        added = []
+        if not existing:
+            for item in items:
+                key = (_key(item), item["content"])
+                if key not in existing:
+                    added.append(item)
+                    existing.add(key)
         doc["items"].extend(added)
-        doc["chapters"][str(chapter)] = {"sha256": digest, "facts": len(added), "synced_at": bridge.now_iso()}
+        doc["chapters"][str(chapter)] = {"sha256": digest, "facts": len(existing), "synced_at": bridge.now_iso()}
         _commit(project, doc, None, "fact_candidates")
     doc_file["state"] = "committed"
     writer.atomic_json(path, doc_file)
@@ -855,6 +862,8 @@ def rebuild(project):
         doc = read(project);pending = [c for c in chapters if doc["chapters"].get(str(c), {}).get("sha256") != _chapter(project, c)[1]]
         selected = pending[:30]
         for chapter in selected:
+            concurrent_engine.commit_checkpoint(prepare_only=True)
             print(f"共享记忆补建 第{chapter}章", flush=True)
             asyncio.run(sync_chapter(project, chapter, _chapter(project, chapter)[0]))
+            concurrent_engine.commit_completed()
         return {"status": "memory_synced", "processed": len(selected), "remaining": max(0, len(pending) - len(selected))}

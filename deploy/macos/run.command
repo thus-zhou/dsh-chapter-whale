@@ -21,6 +21,7 @@ if [ ! -w "$ROOT" ]; then
 fi
 
 export PYTHONPATH="$CODE/backend"
+export NOVEL_HELPER_ROOT="$ROOT"
 export PYTHONUTF8=1
 export PYTHONUNBUFFERED=1
 

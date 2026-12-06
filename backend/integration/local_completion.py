@@ -403,7 +403,6 @@ def _record_progress(job_id: str, job: Dict[str, Any], cycle: Dict[str, Any], re
 
 def step(job_id: str, job: Dict[str, Any], cycle: Dict[str, Any], record: Dict[str, Any], force: bool = False):
     """Process at most one local chapter; caller owns scheduler and book locks."""
-    del force  # Local-only safety gates are never bypassed by --force.
     record.update(mode="local_completion", local_only=True, delivery_mode="serial",
                   target_ids=list(TARGET_IDS), generated=[])
     if cycle.get("status") == "local_complete":
@@ -416,7 +415,7 @@ def step(job_id: str, job: Dict[str, Any], cycle: Dict[str, Any], record: Dict[s
         _read_sealed_record(job, cycle, project)
         if cycle.get('publish_every')==10:
             from .ten_chapter_delivery import maybe_publish
-            batch_result=maybe_publish(job_id,job,cycle,record)
+            batch_result=maybe_publish(job_id,job,cycle,record,force=force)
             if batch_result is not None:return batch_result
         completed: list[int] = []
         selected_state = ""

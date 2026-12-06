@@ -21,9 +21,7 @@ SESSION_WINDOW = timedelta(seconds=120)
 
 def ledger_path() -> Path:
     """与 costs.Attempt / 管理服务同源的账本路径。"""
-    import os
-
-    value = os.environ.get("NOVEL_HELPER_COST_DB")
+    value = costs.ledger_path()
     if value:
         return Path(value)
     return Path(bridge.COMBINED_ROOT) / "integration_data" / "costs.sqlite3"
@@ -56,6 +54,7 @@ def list_runs(job_id: str, limit: int = 20) -> List[Dict[str, Any]]:
         record = _read_record(path)
         if record is None:
             continue
+        publication_mode = _mode_of(record)
         items.append(
             {
                 "run_id": path.stem,
@@ -63,7 +62,8 @@ def list_runs(job_id: str, limit: int = 20) -> List[Dict[str, Any]]:
                 "finished_at": record.get("finished_at"),
                 "status": record.get("status"),
                 "mode": record.get("mode"),
-                "remote_state": record.get("remote_state") or scheduler.remote_state({"publication_mode": _mode_of(record)}),
+                "publication_mode": publication_mode,
+                "remote_state": record.get("remote_state") or scheduler.remote_state({"publication_mode": publication_mode}),
                 "run_date": record.get("run_date"),
                 "slot": record.get("slot"),
                 "error": _redact(record.get("error")),
@@ -156,7 +156,7 @@ def _slot_line(record: Dict[str, Any], job: Dict[str, Any]) -> Dict[str, Any]:
 def _body_words(path: Path) -> Optional[int]:
     try:
         text = path.read_text(encoding="utf-8-sig")
-    except OSError:
+    except (OSError, UnicodeError):
         return None
     try:
         return int(length_policy.body_chars(text))
@@ -169,18 +169,12 @@ def _chapter_files(project: Path) -> Dict[int, Path]:
     folder = project / "正文"
     if not folder.is_dir():
         return files
-    for pattern in ("*.md", "*.txt"):
-        for path in sorted(folder.rglob(pattern)):
-            if path.is_symlink():
-                continue
-            parsed = bridge.parse_chapter_name(path.name)
-            if not parsed:
-                continue
-            chapter = parsed[0] if isinstance(parsed, tuple) else parsed
-            try:
-                files.setdefault(int(chapter), path)
-            except (TypeError, ValueError):
-                continue
+    paths = (path for path in folder.rglob("*") if path.suffix.lower() in {".md", ".txt"}
+             and not path.is_symlink() and path.is_file())
+    for path in sorted(paths, key=lambda path: (path.suffix.lower() != ".md", path)):
+        parsed = bridge.parse_chapter_name(path.name)
+        if parsed:
+            files.setdefault(parsed[0], path)
     return files
 
 
@@ -272,7 +266,7 @@ def _cost_block(job: Dict[str, Any], record: Dict[str, Any], project: Path) -> D
         "estimated_cost_cny": summary.get("estimated_cost_cny") if priced else None,
         "tokens": {key: summary.get(key) for key in ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens")},
         "requests": summary.get("calls"),
-        "priced_requests": max(0, summary.get("calls", 0) - missing) if state != "unknown" else None,
+        "priced_requests": sum(event.get("cost_cny") is not None for event in events) if priced else None,
         "missing": missing,
         "ledger_gaps": gaps,
         "windows": {"from": started.isoformat() if started else None,

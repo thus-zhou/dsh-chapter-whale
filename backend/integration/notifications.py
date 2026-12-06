@@ -104,7 +104,6 @@ _QUERY_SECRET_IN_TEXT = re.compile(
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 _PRIVATE_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
-_ACCEPTED_CODES = frozenset({200, 201, 202})
 _DEAD_CODES = frozenset({400, 401, 403, 404, 405, 406, 410, 411, 413, 414, 415, 422})
 _RETRYABLE_CLIENT_CODES = frozenset({408, 425, 429})
 _UNSET = object()
@@ -227,7 +226,10 @@ def _scrub(payload: Any) -> Any:
 
 def mask_url(url: Any) -> str:
     """只保留 scheme 与 host 前 6 字符：``https://hooks…/••••``。"""
-    parts = urlsplit(str(url or "").strip())
+    try:
+        parts = urlsplit(str(url or "").strip())
+    except ValueError:
+        return "••••"
     scheme = (parts.scheme or "").lower()
     host = (parts.hostname or "").lower()
     if not scheme or not host:
@@ -267,8 +269,38 @@ def alias_mask(text: Any, label: str = "对象") -> str:
 # --------------------------------------------------------------------------- #
 
 
+# Clash/mihomo 等本地 fake-ip 代理会把任意域名解析到 RFC 2544 基准网段
+# 198.18.0.0/15，由代理在本地完成真实解析。该网段不可路由、无法承载内网服务，
+# 因此不能按“私网”拦截，否则启用 fake-ip 的用户所有远程通知/模型接口都会失效。
+_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_fake_ip(address: Any) -> bool:
+    return isinstance(address, ipaddress.IPv4Address) and address in _FAKE_IP_NETWORK
+
+
+def _is_private_ip(address: Any) -> bool:
+    return bool(
+        address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_reserved
+        or address.is_multicast
+        or address.is_unspecified
+    )
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host in _LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _is_private_host(host: str) -> bool:
-    """判断 host 是否落在回环/内网/保留地址；无法判定时按“公网”处理。"""
+    """判断 host 是否落在回环/内网/保留地址；字面量 IP 精确判定，域名需配合 DNS 复检。"""
     if not host:
         return True
     if host in _LOOPBACK_HOSTS:
@@ -279,25 +311,70 @@ def _is_private_host(host: str) -> bool:
         address = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return (
-        address.is_private
-        or address.is_loopback
-        or address.is_link_local
-        or address.is_reserved
-        or address.is_multicast
-        or address.is_unspecified
-    )
+    return _is_private_ip(address)
 
 
-def validate_url(url: Any, *, allow_loopback: bool = False, require_public: bool = False) -> str:
+def _check_resolved_ips(host: str, *, allow_loopback: bool = False, fail_on_dns_error: bool = False) -> None:
+    """解析 A/AAAA 记录并拦截任意私网/回环/链路本地/保留地址（P2-B04）。"""
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        if fail_on_dns_error:
+            raise
+        return
+    addresses = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            addresses.append(ipaddress.ip_address(raw_ip))
+        except ValueError:
+            continue
+    if not addresses:
+        if fail_on_dns_error:
+            raise UnsafeTarget("收件地址未能解析到有效 IP")
+        return
+    for addr in addresses:
+        if _is_fake_ip(addr):
+            continue  # fake-ip 占位地址，真实解析与连接由本地代理完成
+        if _is_private_ip(addr):
+            if allow_loopback and addr.is_loopback:
+                continue
+            raise UnsafeTarget("目标地址解析到内网、回环或保留 IP，已拒绝")
+
+
+def _origin_key(url: str) -> Tuple[str, str, int]:
+    parts = urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    default_port = 443 if scheme == "https" else (80 if scheme == "http" else 0)
+    return (scheme, host, int(parts.port or default_port))
+
+
+def validate_url(
+    url: Any,
+    *,
+    allow_loopback: bool = False,
+    require_public: bool = True,
+    resolve_dns: bool = False,
+) -> str:
     """校验收件地址：只允许 https；http 仅限显式放行的本机回环。
 
-    ``require_public=True`` 用于重定向落点：除 scheme 外，还必须不是内网/回环。
+    默认 ``require_public=True``：首跳与重定向均拦截内网/回环/保留地址
+    （除非显式 ``allow_loopback=True`` 且目标确为回环地址）。
     """
     text = str(url or "").strip()
     if not text:
         raise UnsafeTarget("收件地址为空")
-    parts = urlsplit(text)
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError as error:
+        raise UnsafeTarget("收件地址格式或端口无效") from error
+    if port == 0:
+        raise UnsafeTarget("收件地址端口必须为 1 到 65535")
     scheme = (parts.scheme or "").lower()
     host = (parts.hostname or "").lower()
     if not host:
@@ -305,12 +382,18 @@ def validate_url(url: Any, *, allow_loopback: bool = False, require_public: bool
     if parts.username or parts.password:
         raise UnsafeTarget("收件地址不能包含用户名或密码")
     private = _is_private_host(host)
+    loopback = _is_loopback_host(host)
     if scheme == "https":
-        if require_public and private and not allow_loopback:
-            raise UnsafeTarget("重定向目标指向内网或回环地址，已拒绝")
+        if require_public and private:
+            if not (allow_loopback and loopback):
+                raise UnsafeTarget("目标指向内网、回环或保留地址，已拒绝")
+        if resolve_dns:
+            _check_resolved_ips(host, allow_loopback=allow_loopback, fail_on_dns_error=False)
         return text
     if scheme == "http":
-        if host in _LOOPBACK_HOSTS and allow_loopback:
+        if loopback and allow_loopback:
+            if resolve_dns:
+                _check_resolved_ips(host, allow_loopback=True, fail_on_dns_error=False)
             return text
         raise UnsafeTarget("只允许 https 收件地址；http 仅限显式允许的本机回环")
     raise UnsafeTarget(f"不支持的协议：{scheme or '空'}")
@@ -373,6 +456,7 @@ CREATE TABLE IF NOT EXISTS outbox (
     created_at TEXT NOT NULL,
     lease_until TEXT,
     lease_owner TEXT,
+    lease_started INTEGER NOT NULL DEFAULT 0,
     sent_at TEXT,
     response_code INTEGER
 );
@@ -419,6 +503,13 @@ def _migrate(db: sqlite3.Connection) -> int:
         raise NotificationError(
             f"通知库结构版本 {current} 高于当前插件支持的 {SCHEMA_VERSION}，请升级插件后再试"
         )
+    # Keep the wire schema stable. Old workers did not distinguish earlier
+    # attempts from a request started under the current lease.
+    with _transaction(db, immediate=True):
+        columns = {entry[1] for entry in db.execute("PRAGMA table_info(outbox)")}
+        if "lease_started" not in columns:
+            db.execute("ALTER TABLE outbox ADD COLUMN lease_started INTEGER NOT NULL DEFAULT 0")
+            db.execute("UPDATE outbox SET lease_started = 1 WHERE state = 'leased' AND attempts > 0")
     return current
 
 
@@ -495,6 +586,14 @@ def _split_payload(payload: Any) -> Tuple[str, str, Optional[str], Dict[str, Any
     return reason, next_action, chapter_id, data
 
 
+def _public_event_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    if payload.get("event_type") != "incident.resolved":
+        return payload
+    public = {**payload, "reason": "故障已恢复"}
+    public.pop("resolution_note", None)
+    return public
+
+
 def _build_payload(
     *,
     event_id: str,
@@ -525,7 +624,7 @@ def _build_payload(
             "sequence": int(sequence or 0),
         }
     )
-    return _scrub(payload)
+    return _public_event_payload(_scrub(payload))
 
 
 def _fingerprint(
@@ -691,7 +790,7 @@ def open_incident(
 def resolve_incident(
     db: sqlite3.Connection, incident_id: str, note: str = "", *, now: Any = None
 ) -> Dict[str, Any]:
-    """把故障标记为已恢复；``note`` 只以脱敏形式写进载荷。"""
+    """把故障标记为已恢复；``note`` 随本地故障记录保存。"""
     moment = _now(now)
     if not incident_id:
         raise NotificationError("故障编号不能为空")
@@ -722,16 +821,26 @@ def resolve_incident(
 def list_incidents(
     db: sqlite3.Connection,
     status: Optional[str] = None,
-    limit: int = 50,
+    limit: Optional[int] = 50,
+    *,
+    job_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """本地故障列表（按最近打开倒序），载荷已解析。"""
     statement = "SELECT * FROM incidents"
+    filters: List[str] = []
     params: List[Any] = []
     if status:
-        statement += " WHERE status = ?"
+        filters.append("status = ?")
         params.append(str(status))
-    statement += " ORDER BY opened_at DESC, rowid DESC LIMIT ?"
-    params.append(max(1, int(limit)))
+    if job_id is not None:
+        filters.append("job_id = ?")
+        params.append(str(job_id))
+    if filters:
+        statement += " WHERE " + " AND ".join(filters)
+    statement += " ORDER BY opened_at DESC, rowid DESC"
+    if limit is not None:
+        statement += " LIMIT ?"
+        params.append(max(1, int(limit)))
     result = []
     for entry in db.execute(statement, params):
         item = _row(entry)
@@ -899,9 +1008,9 @@ def enqueue(
 
 
 def recover_stale_leases(db: sqlite3.Connection, *, now: Any = None) -> Dict[str, int]:
-    """处理过期租约：已尝试过的转 ``unknown``，从未尝试的退回 ``pending``。
+    """处理过期租约：当前租约已开始投递的转 ``unknown``，尚未开始的退回 ``pending``。
 
-    “尝试过”意味着请求可能已经到达对端，因此只能人工确认，绝不自动重发。
+    当前租约开始投递后，请求可能已经到达对端，因此转人工确认。
     """
     moment = _now(now)
     unknown = 0
@@ -913,9 +1022,9 @@ def recover_stale_leases(db: sqlite3.Connection, *, now: Any = None) -> Dict[str
         ).fetchall()
         for entry in stale:
             item = _row(entry)
-            if int(item["attempts"] or 0) > 0:
+            if item["lease_started"]:
                 db.execute(
-                    "UPDATE outbox SET state = 'unknown', lease_owner = NULL, lease_until = NULL,"
+                    "UPDATE outbox SET state = 'unknown', lease_owner = NULL, lease_until = NULL, lease_started = 0,"
                     " last_error = ?, updated_at = ? WHERE id = ?",
                     ("租约过期：请求可能已到达对端，等待人工确认", _iso(moment), item["id"]),
                 )
@@ -923,7 +1032,7 @@ def recover_stale_leases(db: sqlite3.Connection, *, now: Any = None) -> Dict[str
                 unknown += 1
             else:
                 db.execute(
-                    "UPDATE outbox SET state = 'pending', lease_owner = NULL, lease_until = NULL,"
+                    "UPDATE outbox SET state = 'pending', lease_owner = NULL, lease_until = NULL, lease_started = 0,"
                     " updated_at = ? WHERE id = ?",
                     (_iso(moment), item["id"]),
                 )
@@ -941,8 +1050,8 @@ def claim(
 ) -> List[Dict[str, Any]]:
     """短租约取件：``BEGIN IMMEDIATE`` 内把到期的 ``pending`` 置为 ``leased``。
 
-    两个 worker 同时取件时只会有一个拿到某一行；过期租约按“已尝试→unknown、
-    未尝试→pending”处理，因此崩溃留下的记录既能被重新取件，也不会被盲目重发。
+    两个 worker 同时取件时只会有一个拿到同一行。过期租约按本次投递是否
+    已经开始来决定转人工确认或重新排队。
     """
     moment = _now(now)
     token = str(owner or "").strip() or f"worker-{os.getpid()}"
@@ -960,20 +1069,20 @@ def claim(
             return []
         if sqlite3.sqlite_version_info >= (3, 35):
             rows = db.execute(
-                "UPDATE outbox SET state = 'leased', lease_owner = ?, lease_until = ?, updated_at = ?"
+                "UPDATE outbox SET state = 'leased', lease_owner = ?, lease_until = ?, updated_at = ?, lease_started = 0"
                 " WHERE id IN (%s) AND state = 'pending' RETURNING *"
                 % ",".join("?" for _ in identities),
                 (token, lease_until, _iso(moment), *identities),
             ).fetchall()
         else:  # pragma: no cover - 老运行时退路
             db.executemany(
-                "UPDATE outbox SET state = 'leased', lease_owner = ?, lease_until = ?, updated_at = ?"
+                "UPDATE outbox SET state = 'leased', lease_owner = ?, lease_until = ?, updated_at = ?, lease_started = 0"
                 " WHERE id = ? AND state = 'pending'",
                 [(token, lease_until, _iso(moment), identity) for identity in identities],
             )
             rows = db.execute(
-                "SELECT * FROM outbox WHERE lease_owner = ? AND lease_until = ? ORDER BY id",
-                (token, lease_until),
+                "SELECT * FROM outbox WHERE id IN (%s) ORDER BY id" % ",".join("?" for _ in identities),
+                identities,
             ).fetchall()
         return [_row(entry) for entry in rows]
 
@@ -1050,7 +1159,16 @@ def _write_vault_file(db: sqlite3.Connection, recipient_id: str, values: Dict[st
     name = f"{recipient_id}.json"
     path = folder / name
     temporary = path.with_name(f"{name}.{os.getpid()}.tmp")
-    temporary.write_text(_dumps({"schema_version": 1, "values": values}), encoding="utf-8", newline="\n")
+    payload = _dumps({"schema_version": 1, "values": values}).encode("utf-8")
+    if os.name != "nt":
+        fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+    else:
+        temporary.write_bytes(payload)
+        _harden(temporary)
     os.replace(temporary, path)
     ok, warning = _harden(path)
     if not ok:
@@ -1324,7 +1442,8 @@ def _envelope(payload: Dict[str, Any], recipient: Dict[str, Any], idempotency: s
         "occurred_at": payload.get("occurred_at", ""),
         "idempotency": idempotency,
         "recipient": recipient.get("masked", ""),
-        "body": payload,
+        # Old outbox records may still contain a local resolution note.
+        "body": _public_event_payload(payload),
     }
     if payload.get("test") is True:
         envelope["test"] = True
@@ -1340,9 +1459,11 @@ def _build_request(url: str, body: bytes, envelope: Dict[str, Any], secret: str)
     request.add_header("X-ChapterWhale-Event-Id", str(envelope.get("event_id", "")))
     request.add_header("X-ChapterWhale-Idempotency", str(envelope.get("idempotency", "")))
     if secret:
-        signature = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+        timestamp = str(int(time_module.time()))
+        signed_payload = f"{timestamp}.".encode("ascii") + body
+        signature = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+        request.add_header("X-ChapterWhale-Timestamp", timestamp)
         request.add_header("X-ChapterWhale-Signature", f"sha256={signature}")
-        request.add_header("X-ChapterWhale-Timestamp", str(int(time_module.time())))
     return request
 
 
@@ -1373,7 +1494,6 @@ def _send(
     opener: Any = None,
     allow_loopback: bool = False,
     sleeper: Optional[Callable[[float], Any]] = None,
-    now: Any = None,
 ) -> Dict[str, Any]:
     """发一跳或按重定向发多跳；返回 ``{"status", "kind", "error", "retry_after"}``。
 
@@ -1383,14 +1503,22 @@ def _send(
     secret = str(recipient.get("secret") or "")
     runner = opener or _default_opener()
     loopback_allowed = bool(allow_loopback or recipient.get("allow_loopback"))
-    clock = _now(now)
-    validate_url(url, allow_loopback=loopback_allowed)
+    validate_url(url, allow_loopback=loopback_allowed, require_public=True)
+    initial_origin = _origin_key(url)
     current = url
     if sleeper is not None:
         sleeper(0)  # 只为兼容调度器注入；退避一律靠 next_attempt_at，从不在进程里睡眠
     for hop in range(MAX_REDIRECTS + 1):
-        if hop:
-            validate_url(current, allow_loopback=loopback_allowed, require_public=True)
+        validate_url(current, allow_loopback=loopback_allowed, require_public=True)
+        current_host = (urlsplit(current).hostname or "").lower()
+        try:
+            _check_resolved_ips(
+                current_host,
+                allow_loopback=loopback_allowed,
+                fail_on_dns_error=(opener is None),
+            )
+        except socket.gaierror:
+            return {"status": None, "kind": "refused", "error": "解析不到收件地址的主机", "retry_after": None}
         request = _build_request(current, body, envelope, secret)
         try:
             response = runner(request, timeout=REQUEST_TIMEOUT)
@@ -1438,7 +1566,14 @@ def _send(
                     "error": f"重定向超过 {MAX_REDIRECTS} 跳，已停止",
                     "retry_after": None,
                 }
-            current = urljoin(current, location)
+            try:
+                next_url = urljoin(current, location)
+            except ValueError as error:
+                raise UnsafeTarget("重定向地址无效") from error
+            validate_url(next_url, allow_loopback=loopback_allowed, require_public=True)
+            if _origin_key(next_url) != initial_origin:
+                raise UnsafeTarget("禁止跨源自动重定向携带通知载荷与签名")
+            current = next_url
             continue
         snippet = redact_error(_read_body(response))
         _close(response)
@@ -1446,7 +1581,7 @@ def _send(
             "status": status_code,
             "kind": "response",
             "error": snippet,
-            "retry_after": parse_retry_after(_header(headers, "Retry-After"), clock),
+            "retry_after": _header(headers, "Retry-After") if status_code == 429 else None,
         }
     return {"status": None, "kind": "response", "error": f"重定向超过 {MAX_REDIRECTS} 跳，已停止", "retry_after": None}
 
@@ -1459,16 +1594,18 @@ def parse_retry_after(value: Any, now: Any = None) -> Optional[float]:
     if not text:
         return None
     moment = _now(now)
-    if text.isdigit():
-        return float(min(int(text), 86400))
+    max_seconds = 86_400
+    if text.isascii() and text.isdigit():
+        digits = text.lstrip("0") or "0"
+        return float(max_seconds if len(digits) > 5 else min(int(digits), max_seconds))
     try:
         moment_target = parsedate_to_datetime(text)
-    except (TypeError, ValueError):
+        if moment_target.tzinfo is None:
+            moment_target = moment_target.replace(tzinfo=timezone.utc)
+        seconds = (moment_target.astimezone(timezone.utc) - moment).total_seconds()
+    except (TypeError, ValueError, OverflowError):
         return None
-    if moment_target.tzinfo is None:
-        moment_target = moment_target.replace(tzinfo=timezone.utc)
-    seconds = (moment_target.astimezone(timezone.utc) - moment).total_seconds()
-    return float(min(max(seconds, 0.0), 86400))
+    return float(min(max(seconds, 0.0), max_seconds))
 
 
 def backoff_delay(attempts: int, rng: Callable[[], float] = random.random) -> float:
@@ -1497,6 +1634,27 @@ def _reload_outbox(db: sqlite3.Connection, row: Any) -> Dict[str, Any]:
     return _row(found)
 
 
+def _update_outbox_if_current(
+    db: sqlite3.Connection, record: Dict[str, Any], values: Dict[str, Any]
+) -> bool:
+    assignments = ", ".join(f"{key} = ?" for key in values)
+    updated = db.execute(
+        f"UPDATE outbox SET {assignments}"
+        " WHERE id = ? AND state = ? AND attempts = ? AND lease_started = ?"
+        " AND lease_owner IS ? AND lease_until IS ? AND updated_at = ?",
+        (
+            *values.values(),
+            record["id"], record["state"], record["attempts"], record["lease_started"],
+            record["lease_owner"], record["lease_until"], record["updated_at"],
+        ),
+    )
+    return updated.rowcount == 1
+
+
+def _skipped_delivery(record: Dict[str, Any]) -> Dict[str, Any]:
+    return {**record, "error": record["last_error"], "skipped": True}
+
+
 def _settle(
     db: sqlite3.Connection,
     record: Dict[str, Any],
@@ -1517,6 +1675,7 @@ def _settle(
         "updated_at": stamp,
         "lease_owner": None,
         "lease_until": None,
+        "lease_started": 0,
     }
     if response_code is not None:
         values["response_code"] = int(response_code)
@@ -1526,13 +1685,11 @@ def _settle(
     if state == "pending":
         wait = float(delay if delay is not None else 0.0)
         values["next_attempt_at"] = _iso(moment + timedelta(seconds=max(0.0, wait)))
-    assignments = ", ".join(f"{key} = ?" for key in values)
-    db.execute(f"UPDATE outbox SET {assignments} WHERE id = ?", (*values.values(), int(record["id"])))
-    _refresh_event_state(db, str(record["event_id"]))
-    updated = db.execute("SELECT * FROM outbox WHERE id = ?", (int(record["id"]),)).fetchone()
-    current = _row(updated) if updated is not None else dict(record)
-    current["error"] = values["last_error"]
-    return current
+    with _transaction(db, immediate=True):
+        if not _update_outbox_if_current(db, record, values):
+            return _skipped_delivery(_reload_outbox(db, record))
+        _refresh_event_state(db, str(record["event_id"]))
+    return {**record, **values, "error": values["last_error"]}
 
 
 def deliver(
@@ -1553,11 +1710,17 @@ def deliver(
     """
     moment = _now(now)
     record = _reload_outbox(db, row)
-    if record["state"] in {"sent", "dead", "unknown", "failed"}:
-        result = dict(record)
-        result["error"] = record.get("last_error", "")
-        result["skipped"] = True
-        return result
+    incoming = dict(row)
+    if record["state"] == "leased":
+        if (
+            record["lease_started"]
+            or not record["lease_until"]
+            or record["lease_until"] <= _iso(moment)
+            or any(incoming.get(key) != record[key] for key in ("state", "lease_owner", "lease_until", "attempts"))
+        ):
+            return _skipped_delivery(record)
+    elif record["state"] != "pending" or incoming.get("state") == "leased":
+        return _skipped_delivery(record)
 
     event = db.execute("SELECT * FROM events WHERE event_id = ?", (record["event_id"],)).fetchone()
     if event is None:
@@ -1582,18 +1745,22 @@ def deliver(
     except UnsafeTarget as error:
         return _settle(db, record, "dead", moment, error=str(error))
 
-    attempts = int(record.get("attempts") or 0) + 1
-    db.execute(
-        "UPDATE outbox SET state = 'leased', attempts = ?, updated_at = ?,"
-        " lease_until = ?, last_error = '' WHERE id = ?",
-        (
-            attempts,
-            _iso(moment),
-            _iso(moment + timedelta(seconds=60)),
-            int(record["id"]),
-        ),
-    )
-    record["attempts"] = attempts
+    moment = _now(now)
+    stamp = _iso(moment)
+    if record["state"] == "leased" and record["lease_until"] <= stamp:
+        return _skipped_delivery(_reload_outbox(db, record))
+    attempts = record["attempts"] + 1
+    sending = {
+        "state": "leased",
+        "attempts": attempts,
+        "updated_at": stamp,
+        "lease_until": max(record["lease_until"] or "", _iso(moment + timedelta(seconds=60))),
+        "lease_started": 1,
+        "last_error": "",
+    }
+    if not _update_outbox_if_current(db, record, sending):
+        return _skipped_delivery(_reload_outbox(db, record))
+    record.update(sending)
 
     try:
         outcome = _send(
@@ -1603,20 +1770,18 @@ def deliver(
             opener=opener,
             allow_loopback=allow_loopback,
             sleeper=sleeper,
-            now=moment,
         )
-    except UnsafeTarget as error:
-        return _settle(db, record, "dead", moment, error=str(error))
     except NotificationError as error:
-        return _settle(db, record, "dead", moment, error=str(error))
+        return _settle(db, record, "dead", _now(now), error=str(error))
 
+    moment = _now(now)
     status = outcome.get("status")
     kind = outcome.get("kind")
     if status is not None:
-        if status in _ACCEPTED_CODES:
+        if 200 <= status < 300:
             return _settle(db, record, "sent", moment, response_code=status)
         if status == 429:
-            wait = outcome.get("retry_after")
+            wait = parse_retry_after(outcome.get("retry_after"), moment)
             delay = float(wait) if wait is not None else backoff_delay(attempts)
             return _settle(
                 db,
@@ -1697,6 +1862,8 @@ def run_once(
         except NotificationError:
             LOGGER.warning("发件记录 %s 投递异常，保留原状态", row.get("id"))
             continue
+        if result.get("skipped"):
+            continue
         state = result.get("state")
         if state == "sent":
             summary["sent"] += 1
@@ -1769,6 +1936,11 @@ def list_events(db: sqlite3.Connection, limit: int = 50, since: Any = None) -> L
     return result
 
 
+def pending_outbox_count(db: sqlite3.Connection) -> int:
+    """统计待发送及已领取的记录。"""
+    return int(db.execute("SELECT COUNT(*) FROM outbox WHERE state IN ('pending', 'leased')").fetchone()[0])
+
+
 def list_outbox(db: sqlite3.Connection, state: Any = None, limit: int = 100) -> List[Dict[str, Any]]:
     """发件箱列表；``state`` 可以是单个状态或状态集合（如待处理 ``("dead","failed")``）。"""
     statement = "SELECT * FROM outbox"
@@ -1838,7 +2010,7 @@ def test_send(
         entry = db.execute(
             "SELECT * FROM outbox WHERE event_id = ? AND recipient_id = ?", (event_id, str(data["id"]))
         ).fetchone()
-    result = deliver(db, _row(entry), data, opener=opener, now=moment, codec_pair=codec_pair)
+    result = deliver(db, _row(entry), data, opener=opener, now=now, codec_pair=codec_pair)
     result["event_id"] = event_id
     result["test"] = True
     return result
@@ -1944,6 +2116,7 @@ __all__ = [
     "requeue",
     "list_events",
     "list_outbox",
+    "pending_outbox_count",
     # 收件配置
     "add_recipient",
     "list_recipients",

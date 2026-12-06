@@ -1,5 +1,6 @@
 """Bounded, credential-safe model discovery and per-book creative conversation."""
 import asyncio
+import ipaddress
 import json
 import os
 import time
@@ -40,24 +41,80 @@ def resolved_key(base_url, key, saved):
     return saved.get("api_key") or os.getenv("AI_API_KEY", "")
 
 
+ALLOWED_LOCAL_AI_PORTS = frozenset({11434, 1234, 8000, 8080, 3000, 5000, 11435, 18080, 18081})
+# Clash/mihomo 等本地 fake-ip 代理把域名解析到 RFC 2544 基准网段 198.18.0.0/15，
+# 真实解析由代理完成。该网段不可路由，放行不构成 SSRF，否则启用 fake-ip 的用户
+# 无法连接任何远程模型接口。
+_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _allowed_local_ai_ports() -> frozenset:
+    extra = set()
+    raw = os.getenv("NOVEL_HELPER_LOCAL_AI_PORTS", "")
+    for item in raw.split(","):
+        item = item.strip()
+        if item.isdigit():
+            port = int(item)
+            if 1 <= port <= 65535:
+                extra.add(port)
+    return ALLOWED_LOCAL_AI_PORTS | frozenset(extra)
+
+
+def _is_private_or_special_ip(address) -> bool:
+    if isinstance(address, ipaddress.IPv4Address) and address in _FAKE_IP_NETWORK:
+        return False  # fake-ip 占位地址：真实解析由本地代理完成，且该网段不可路由
+    if (not address.is_global or address.is_private or address.is_loopback
+            or address.is_link_local or address.is_multicast
+            or address.is_reserved or address.is_unspecified):
+        return True
+    if str(address).startswith("169.254."):
+        return True
+    return False
+
+
+def _resolve_verified_public_ip(host: str, port: int = 443) -> str:
+    """解析主机名并要求所有结果均为公网地址；解析失败 fail-closed 拒绝。"""
+    import ipaddress
+    import socket
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError("无法解析模型接口主机名，已拒绝连接") from exc
+    if not infos:
+        raise ValueError("无法解析模型接口主机名，已拒绝连接")
+    first_public = None
+    for info in infos:
+        try:
+            address = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            continue
+        if _is_private_or_special_ip(address):
+            raise ValueError("模型接口地址不能指向内网/本机地址；如确需内网网关，请设置 NOVEL_HELPER_ALLOW_PRIVATE_AI=1")
+        if first_public is None:
+            first_public = str(address)
+    if first_public is None:
+        raise ValueError("无法解析有效的公网模型接口地址")
+    return first_public
+
+
 def _targets_private_network(host: str) -> bool:
-    """解析主机名，判断是否指向内网/本机/链路本地/云元数据地址。"""
+    """解析主机名，判断是否指向内网/本机/链路本地/云元数据地址（解析失败 fail-closed）。"""
     import ipaddress
     import socket
 
     try:
         infos = socket.getaddrinfo(host, None)
     except OSError:
-        return False
+        return True
+    if not infos:
+        return True
     for info in infos:
         try:
             address = ipaddress.ip_address(info[4][0])
         except ValueError:
             continue
-        if not address.is_global:
-            return True
-        # 云元数据/链路本地常见地址（部分实现下 is_global 仍为 False，兜底明确判断）
-        if str(address).startswith("169.254."):
+        if _is_private_or_special_ip(address):
             return True
     return False
 
@@ -84,29 +141,46 @@ def _local_proxy_fake_ip(host):
     except (ValueError,OSError):return False
 
 
-def _assert_no_ssrf(base_url: str, registered=False) -> None:
-    """阻止“读取模型列表”被用来探测内网/本机服务（SSRF）。
+def _assert_no_ssrf(base_url: str, registered=False, *, allow_loopback: bool = True) -> str | None:
+    """阻止“读取模型列表”被用来探测内网/本机服务（SSRF）及 DNS Rebinding。
 
     远程接口本来要求 HTTPS 公网主机；如需内网自建网关，可由运维显式设置
-    NOVEL_HELPER_ALLOW_PRIVATE_AI=1 放行。
+    NOVEL_HELPER_ALLOW_PRIVATE_AI=1 放行。返回已校验的公网 IP（若适用）供调用方固定连接。
     """
     if os.getenv("NOVEL_HELPER_ALLOW_PRIVATE_AI", "").strip().lower() in {"1", "true", "yes", "on"}:
-        return
+        return None
     parts = urlsplit(base_url)
-    if parts.scheme == "http":
-        return  # 仅允许 localhost/127.0.0.1，已由 validate_url 限制
     hostname = (parts.hostname or "").lower()
+    is_loopback = hostname in {"127.0.0.1", "localhost", "::1"}
+    if is_loopback:
+        if not allow_loopback:
+            raise ValueError("局域网设备不允许探测宿主机本机模型地址")
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        if not registered and port not in _allowed_local_ai_ports():
+            raise ValueError(f"本机模型探测仅允许常见本地模型端口（如 Ollama 11434），已拒绝端口 {port}")
+        return None
+    if parts.scheme == "http":
+        raise ValueError("远程接口必须使用 HTTPS，避免明文传输密钥")
     # 测试/文档保留域名不是真实可路由目标，放行以便离线测试。
-    if hostname in {"localhost", "testserver"} or hostname.endswith((".test", ".invalid", ".example", ".localhost")):
-        return
-    if hostname and _targets_private_network(hostname):
-        if registered and parts.scheme=='https' and _local_proxy_fake_ip(hostname):return
-        raise ValueError("模型接口地址不能指向内网/本机地址；如确需内网网关，请设置 NOVEL_HELPER_ALLOW_PRIVATE_AI=1")
+    if hostname == "testserver" or hostname.endswith((".test", ".invalid", ".example", ".localhost")):
+        return None
+    if hostname:
+        try:
+            return _resolve_verified_public_ip(hostname, parts.port or 443)
+        except ValueError:
+            if registered and parts.scheme == "https" and _local_proxy_fake_ip(hostname):
+                return None
+            raise
+    return None
 
 
-def discover(base_url, key, saved, registered=False):
+def _redact_secret(text: str, *keys: str) -> str:
+    return model_roles.redact_credentials(text, keys)
+
+
+def discover(base_url, key, saved, registered=False, *, allow_loopback=True):
     base_url = validate_url(base_url)
-    _assert_no_ssrf(base_url,registered=registered)
+    pinned_ip = _assert_no_ssrf(base_url, registered=registered, allow_loopback=allow_loopback)
     secret = resolved_key(base_url, key, saved)
     AIService, _ = services()
     endpoint = AIService(base_url=base_url, api_key=secret, model="discovery")._endpoint_url("models")
@@ -115,10 +189,24 @@ def discover(base_url, key, saved, registered=False):
         headers["Authorization"] = "Bearer " + secret
     try:
         deadline = time.monotonic() + 20
-        host = (urlsplit(base_url).hostname or "").lower()
+        parsed_ep = urlsplit(endpoint)
+        host = (parsed_ep.hostname or "").lower()
         is_loopback = host in {"127.0.0.1", "localhost", "::1"}
+        has_proxy = any(os.getenv(k) for k in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"))
+        request_url = endpoint
+        request_extensions = {}
+        if pinned_ip and not is_loopback and not has_proxy and parsed_ep.scheme == "https":
+            # 固定已校验公网 IP 并保留原始 Host 与 SNI，消除 DNS Rebinding TOCTOU 窗口。
+            ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+            netloc = f"{ip_host}:{parsed_ep.port}" if parsed_ep.port else ip_host
+            request_url = parsed_ep._replace(netloc=netloc).geturl()
+            headers["Host"] = parsed_ep.netloc
+            request_extensions["sni_hostname"] = host.encode("ascii")
         with httpx.Client(timeout=15, follow_redirects=False, trust_env=not is_loopback) as client:
-            with client.stream("GET", endpoint, headers=headers) as response:
+            stream_kwargs = {"headers": headers}
+            if request_extensions:
+                stream_kwargs["extensions"] = request_extensions
+            with client.stream("GET", request_url, **stream_kwargs) as response:
                 status = response.status_code
                 if status != 200:
                     reasons = {401:"密钥无效或未授权",403:"账号没有读取模型列表的权限",404:"接口未提供模型列表，可手动填写模型 ID",429:"请求过于频繁，请稍后重试"}
@@ -162,8 +250,8 @@ def converse(project, title, message, saved, revision):
         if revision != doc["revision"]:
             raise ValueError("创作约定已被更新，请重新载入后继续沟通")
         selected=model_roles.connection("E",saved)
-        base_url,key=selected["base_url"],selected["api_key"]
-        message = message.replace(key, "[redacted]")
+        credentials = [selected["api_key"], *model_roles.secrets(saved)]
+        message = _redact_secret(message, *credentials)
         chapter = writer_runner.next_chapter_id(project)
         outline = writer_runner._find_outline(project, chapter)[:4000]
         prompt = (f"你是作者的小说策划搭档。作品：{title}。请使用中文，帮助作者明确小说具体怎么写；"
@@ -183,23 +271,23 @@ def converse(project, title, message, saved, revision):
         for item in reversed(doc["history"][-12:]):
             if total + len(item["content"]) > 18000:
                 break
-            recent.insert(0, {"role": item["role"], "content": item["content"]})
+            recent.insert(0, {"role": item["role"], "content": _redact_secret(item["content"], *credentials)})
             total += len(item["content"])
         ai = model_roles.service('E',saved) if saved.get('provider_schema')==1 else AIService(**selected)
         ai.timeout = 25
         try:
-            raw = asyncio.run(asyncio.wait_for(ai.chat([{"role":"system","content":prompt}, *recent,
+            raw = asyncio.run(asyncio.wait_for(ai.chat([{"role":"system",
+                "content":_redact_secret(prompt, *credentials)}, *recent,
                 {"role":"user","content":message}], temperature=0.6, max_tokens=2200), timeout=35))
         except Exception as exc:
             raise ValueError("AI 沟通失败或超时；请检查已保存的模型连接，原有约定与对话未改变") from exc
         raw = str(raw or "").strip()
         if not raw or raw.startswith("[ERROR]"):
             raise ValueError("AI 没有返回有效回复，原有约定未改变")
-        # Defense against accidental credential echo in an external response.
-        raw = raw.replace(key, "[redacted]")
         proposal = {}
         try:
             parsed = json.loads(raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip())
+            parsed = model_roles.redact_credentials(parsed, credentials)
             reply = parsed.get("reply", "")
             if not isinstance(reply, str) or not reply.strip():
                 raise ValueError()
@@ -209,7 +297,9 @@ def converse(project, title, message, saved, revision):
                 proposal = {k:normalized[k] for k in suggested}
                 brief_service.validate_brief({**doc["brief"], **proposal})
         except (ValueError, TypeError, AttributeError):
-            reply, proposal = raw, {}
+            escaped = [json.dumps(key, ensure_ascii=ascii_only)[1:-1]
+                       for key in credentials if isinstance(key, str) and key for ascii_only in (True, False)]
+            reply, proposal = _redact_secret(raw, *credentials, *escaped), {}
         reply = reply[:12000]
         doc["history"] = [*doc["history"], {"role":"user","content":message},
             {"role":"assistant","content":reply,"proposal":proposal}][-40:]

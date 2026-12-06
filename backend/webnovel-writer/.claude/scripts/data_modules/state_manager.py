@@ -15,11 +15,76 @@ v5.1 变更:
 
 import copy
 import json
+import logging
+import os
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
-import filelock
+
+try:
+    import filelock
+except ImportError:
+    filelock = None
+
+_logger = logging.getLogger(__name__)
+_PROCESS_STATE_LOCK = threading.RLock()
+
+
+@contextmanager
+def _acquire_state_lock(lock_path: Path, timeout: float = 10.0):
+    """统一跨进程+同进程 state.json.lock 锁（优先 filelock，缺失时回退标准库 flock/msvcrt）。"""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _PROCESS_STATE_LOCK:
+        if filelock is not None:
+            fl = filelock.FileLock(str(lock_path), timeout=timeout)
+            try:
+                with fl:
+                    yield
+                return
+            except filelock.Timeout:
+                raise RuntimeError("无法获取 state.json 文件锁，请稍后重试") from None
+        # 标准库跨进程文件锁回退
+        fp = open(lock_path, "a+", encoding="utf-8")
+        deadline = time.monotonic() + timeout
+        try:
+            if os.name == "nt":
+                import msvcrt
+                while True:
+                    try:
+                        fp.seek(0)
+                        msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("无法获取 state.json 文件锁，请稍后重试") from None
+                        time.sleep(0.05)
+            else:
+                import fcntl
+                while True:
+                    try:
+                        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("无法获取 state.json 文件锁，请稍后重试") from None
+                        time.sleep(0.05)
+            yield
+        finally:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fp.seek(0)
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            fp.close()
 
 from .config import get_config
 
@@ -225,6 +290,7 @@ class StateManager:
                 self._pending_progress_chapter is not None,
                 self._pending_progress_words_delta != 0,
                 self._pending_state_merges,
+                self._pending_sqlite_data.get("chapter") is not None,
             ]
         )
         if not has_pending:
@@ -232,9 +298,8 @@ class StateManager:
 
         self.config.ensure_dirs()
 
-        lock = filelock.FileLock(str(self._lock_path), timeout=10)
-        try:
-            with lock:
+        with _acquire_state_lock(self._lock_path, timeout=10.0):
+            if True:
                 import json
                 disk_state = json.loads(self.config.state_file.read_text(encoding='utf-8-sig')) if self.config.state_file.exists() else {}
                 if not isinstance(disk_state, dict):raise ValueError('状态文件损坏，拒绝覆盖')
@@ -336,14 +401,15 @@ class StateManager:
                     if merge_key in self._state:
                         disk_state[merge_key] = copy.deepcopy(self._state[merge_key])
 
-                # 原子写入（锁已持有，不再二次加锁）
-                atomic_write_json(self.config.state_file, disk_state, use_lock=False, backup=True)
-
-                # v5.1: 同步到 SQLite（必须在清空 pending 之前调用）
+                # 先同步 SQLite：若 SQLite 写入失败则抛出异常且不裁剪 state.json、不清空 pending，避免永久丢数据
                 self._sync_to_sqlite()
 
-                # 同步内存为磁盘最新快照，并清空增量队列
+                # SQLite 同步成功后再原子写入裁剪后的 state.json（锁已持有，不再二次加锁）
+                atomic_write_json(self.config.state_file, disk_state, use_lock=False, backup=True)
+
+                # 两者均成功后同步内存为磁盘最新快照，并清空增量队列
                 self._state = disk_state
+                self._clear_pending_sqlite_data()
                 self._pending_entity_patches.clear()
                 self._pending_alias_entries.clear()
                 self._pending_state_changes.clear()
@@ -353,9 +419,6 @@ class StateManager:
                 self._pending_progress_chapter = None
                 self._pending_progress_words_delta = 0
                 self._pending_state_merges.clear()
-
-        except filelock.Timeout:
-            raise RuntimeError("无法获取 state.json 文件锁，请稍后重试")
 
     def _sync_to_sqlite(self):
         """v5.1: 同步待处理数据到 SQLite"""
@@ -370,31 +433,25 @@ class StateManager:
         processed_appearances = set()
 
         if chapter is not None:
-            try:
-                self._sql_state_manager.process_chapter_entities(
-                    chapter=chapter,
-                    entities_appeared=sqlite_data.get("entities_appeared", []),
-                    entities_new=sqlite_data.get("entities_new", []),
-                    state_changes=sqlite_data.get("state_changes", []),
-                    relationships_new=sqlite_data.get("relationships_new", [])
-                )
-                # 标记已处理的出场记录
-                for entity in sqlite_data.get("entities_appeared", []):
-                    if entity.get("id"):
-                        processed_appearances.add((entity.get("id"), chapter))
-                for entity in sqlite_data.get("entities_new", []):
-                    eid = entity.get("suggested_id") or entity.get("id")
-                    if eid:
-                        processed_appearances.add((eid, chapter))
-            except Exception:
-                pass  # SQLite 同步失败时静默降级，不影响主流程
+            self._sql_state_manager.process_chapter_entities(
+                chapter=chapter,
+                entities_appeared=sqlite_data.get("entities_appeared", []),
+                entities_new=sqlite_data.get("entities_new", []),
+                state_changes=sqlite_data.get("state_changes", []),
+                relationships_new=sqlite_data.get("relationships_new", [])
+            )
+            # 标记已处理的出场记录
+            for entity in sqlite_data.get("entities_appeared", []):
+                if entity.get("id"):
+                    processed_appearances.add((entity.get("id"), chapter))
+            for entity in sqlite_data.get("entities_new", []):
+                eid = entity.get("suggested_id") or entity.get("id")
+                if eid:
+                    processed_appearances.add((eid, chapter))
 
         # 方式2: 通过 add_entity/update_entity 等直接调用收集的数据
         # 这些数据存储在 _pending_entity_patches 等变量中
         self._sync_pending_patches_to_sqlite(processed_appearances)
-
-        # 清空
-        self._clear_pending_sqlite_data()
 
     def _sync_pending_patches_to_sqlite(self, processed_appearances: set = None):
         """v5.1: 同步 _pending_entity_patches 等到 SQLite
@@ -412,7 +469,7 @@ class StateManager:
         # 元数据字段（不应写入 current_json）
         METADATA_FIELDS = {"canonical_name", "tier", "desc", "is_protagonist", "is_archived"}
 
-        try:
+        if True:
             from .sql_state_manager import EntityData
             from .index_manager import EntityMeta
 
@@ -542,9 +599,6 @@ class StateManager:
                     chapter=rel.get("chapter", 0)
                 )
 
-        except Exception:
-            pass  # SQLite 同步失败时静默降级
-
     def _clear_pending_sqlite_data(self):
         """清空待同步的 SQLite 数据"""
         self._pending_sqlite_data = {
@@ -667,7 +721,7 @@ class StateManager:
                     result[eid] = {**e, "type": type_name}
         return result
 
-    def add_entity(self, entity: EntityState) -> bool:
+    def add_entity(self, entity: EntityState, *, _queue_sqlite: bool = True) -> bool:
         """添加新实体 (v5.0 entities_v3 格式)"""
         entity_type = entity.type
         if entity_type not in self.ENTITY_TYPES:
@@ -695,20 +749,21 @@ class StateManager:
         }
         self._state["entities_v3"][entity_type][entity.id] = v3_entity
 
-        # 记录实体补丁（新建：仅填充缺失字段，避免覆盖并发写入）
-        patch = self._pending_entity_patches.get((entity_type, entity.id))
-        if patch is None:
-            patch = _EntityPatch(entity_type=entity_type, entity_id=entity.id)
-            self._pending_entity_patches[(entity_type, entity.id)] = patch
-        patch.replace = True
-        patch.base_entity = v3_entity
+        if _queue_sqlite:
+            # 记录实体补丁（新建：仅填充缺失字段，避免覆盖并发写入）
+            patch = self._pending_entity_patches.get((entity_type, entity.id))
+            if patch is None:
+                patch = _EntityPatch(entity_type=entity_type, entity_id=entity.id)
+                self._pending_entity_patches[(entity_type, entity.id)] = patch
+            patch.replace = True
+            patch.base_entity = v3_entity
 
-        # v5.1: 注册别名到 index.db (通过 SQLStateManager)
-        if self._sql_state_manager:
-            self._sql_state_manager._index_manager.register_alias(entity.name, entity.id, entity_type)
-            for alias in entity.aliases:
-                if alias:
-                    self._sql_state_manager._index_manager.register_alias(alias, entity.id, entity_type)
+            # v5.1: 注册别名到 index.db (通过 SQLStateManager)
+            if self._sql_state_manager:
+                self._sql_state_manager._index_manager.register_alias(entity.name, entity.id, entity_type)
+                for alias in entity.aliases:
+                    if alias:
+                        self._sql_state_manager._index_manager.register_alias(alias, entity.id, entity_type)
 
         return True
 
@@ -720,7 +775,7 @@ class StateManager:
         if self._sql_state_manager:
             self._sql_state_manager._index_manager.register_alias(alias, entity_id, entity_type)
 
-    def update_entity(self, entity_id: str, updates: Dict[str, Any], entity_type: str = None) -> bool:
+    def update_entity(self, entity_id: str, updates: Dict[str, Any], entity_type: str = None, *, _queue_sqlite: bool = True) -> bool:
         """更新实体属性 (v5.0)"""
         # v5.1: entities_v3 已迁移到 index.db，内存/state.json 中可能不存在该字段
         entities_v3 = self._state.setdefault("entities_v3", {})
@@ -741,35 +796,36 @@ class StateManager:
 
         for key, value in updates.items():
             if key == "attributes" and isinstance(value, dict):
-                # v5.0: attributes 存在 current 字段
                 if entity is not None:
                     entity.setdefault("current", {}).update(value)
-                # 记录补丁（current 增量，锁内写入 SQLite）
-                patch = self._pending_entity_patches.get((entity_type, entity_id))
-                if patch is None:
-                    patch = _EntityPatch(entity_type=entity_type, entity_id=entity_id)
-                    self._pending_entity_patches[(entity_type, entity_id)] = patch
-                patch.current_updates.update(value)
+                if _queue_sqlite:
+                    patch = self._pending_entity_patches.get((entity_type, entity_id))
+                    if patch is None:
+                        patch = _EntityPatch(entity_type=entity_type, entity_id=entity_id)
+                        self._pending_entity_patches[(entity_type, entity_id)] = patch
+                    patch.current_updates.update(value)
             elif key == "current" and isinstance(value, dict):
                 if entity is not None:
                     entity.setdefault("current", {}).update(value)
-                patch = self._pending_entity_patches.get((entity_type, entity_id))
-                if patch is None:
-                    patch = _EntityPatch(entity_type=entity_type, entity_id=entity_id)
-                    self._pending_entity_patches[(entity_type, entity_id)] = patch
-                patch.current_updates.update(value)
+                if _queue_sqlite:
+                    patch = self._pending_entity_patches.get((entity_type, entity_id))
+                    if patch is None:
+                        patch = _EntityPatch(entity_type=entity_type, entity_id=entity_id)
+                        self._pending_entity_patches[(entity_type, entity_id)] = patch
+                    patch.current_updates.update(value)
             else:
                 if entity is not None:
                     entity[key] = value
-                patch = self._pending_entity_patches.get((entity_type, entity_id))
-                if patch is None:
-                    patch = _EntityPatch(entity_type=entity_type, entity_id=entity_id)
-                    self._pending_entity_patches[(entity_type, entity_id)] = patch
-                patch.top_updates[key] = value
+                if _queue_sqlite:
+                    patch = self._pending_entity_patches.get((entity_type, entity_id))
+                    if patch is None:
+                        patch = _EntityPatch(entity_type=entity_type, entity_id=entity_id)
+                        self._pending_entity_patches[(entity_type, entity_id)] = patch
+                    patch.top_updates[key] = value
 
         return True
 
-    def update_entity_appearance(self, entity_id: str, chapter: int, entity_type: str = None):
+    def update_entity_appearance(self, entity_id: str, chapter: int, entity_type: str = None, *, _queue_sqlite: bool = True):
         """更新实体出场章节"""
         if not entity_type:
             entity_type = self.get_entity_type(entity_id)
@@ -793,15 +849,16 @@ class StateManager:
                 entity["first_appearance"] = chapter
             entity["last_appearance"] = chapter
 
-        # 记录补丁：锁内应用 first=min(non-zero), last=max
-        patch = self._pending_entity_patches.get((entity_type, entity_id))
-        if patch is None:
-            patch = _EntityPatch(entity_type=entity_type, entity_id=entity_id)
-            self._pending_entity_patches[(entity_type, entity_id)] = patch
-        if patch.appearance_chapter is None:
-            patch.appearance_chapter = chapter
-        else:
-            patch.appearance_chapter = max(int(patch.appearance_chapter), int(chapter))
+        if _queue_sqlite:
+            # 记录补丁：锁内应用 first=min(non-zero), last=max
+            patch = self._pending_entity_patches.get((entity_type, entity_id))
+            if patch is None:
+                patch = _EntityPatch(entity_type=entity_type, entity_id=entity_id)
+                self._pending_entity_patches[(entity_type, entity_id)] = patch
+            if patch.appearance_chapter is None:
+                patch.appearance_chapter = chapter
+            else:
+                patch.appearance_chapter = max(int(patch.appearance_chapter), int(chapter))
 
     # ==================== 状态变化记录 ====================
 
@@ -812,7 +869,9 @@ class StateManager:
         old_value: Any,
         new_value: Any,
         reason: str,
-        chapter: int
+        chapter: int,
+        *,
+        _queue_sqlite: bool = True,
     ):
         """记录状态变化"""
         if "state_changes" not in self._state:
@@ -828,10 +887,11 @@ class StateManager:
         )
         change_dict = asdict(change)
         self._state["state_changes"].append(change_dict)
-        self._pending_state_changes.append(change_dict)
+        if _queue_sqlite:
+            self._pending_state_changes.append(change_dict)
 
         # 同时更新实体属性
-        self.update_entity(entity_id, {"attributes": {field: new_value}})
+        self.update_entity(entity_id, {"attributes": {field: new_value}}, _queue_sqlite=_queue_sqlite)
 
     def get_state_changes(self, entity_id: Optional[str] = None) -> List[Dict]:
         """获取状态变化历史"""
@@ -848,7 +908,9 @@ class StateManager:
         to_entity: str,
         rel_type: str,
         description: str,
-        chapter: int
+        chapter: int,
+        *,
+        _queue_sqlite: bool = True,
     ):
         """添加关系"""
         rel = Relationship(
@@ -864,7 +926,8 @@ class StateManager:
             self._state["structured_relationships"] = []
         rel_dict = asdict(rel)
         self._state["structured_relationships"].append(rel_dict)
-        self._pending_structured_relationships.append(rel_dict)
+        if _queue_sqlite:
+            self._pending_structured_relationships.append(rel_dict)
 
     def get_relationships(self, entity_id: Optional[str] = None) -> List[Dict]:
         """获取关系列表"""
@@ -984,13 +1047,12 @@ class StateManager:
         # v5.1: 记录章节号用于 SQLite 同步
         self._pending_sqlite_data["chapter"] = chapter
 
-        # 处理出场实体
+        # 处理出场实体（统一走 _pending_sqlite_data 单一路径入库，避免双写重复）
         for entity in result.get("entities_appeared", []):
             entity_id = entity.get("id")
             entity_type = entity.get("type")
             if entity_id:
-                self.update_entity_appearance(entity_id, chapter, entity_type)
-                # v5.1: 缓存用于 SQLite 同步
+                self.update_entity_appearance(entity_id, chapter, entity_type, _queue_sqlite=False)
                 self._pending_sqlite_data["entities_appeared"].append(entity)
 
         # 处理新实体
@@ -1006,9 +1068,8 @@ class StateManager:
                     first_appearance=chapter,
                     last_appearance=chapter
                 )
-                if not self.add_entity(new_entity):
+                if not self.add_entity(new_entity, _queue_sqlite=False):
                     warnings.append(f"实体已存在: {entity_id}")
-                # v5.1: 缓存用于 SQLite 同步
                 self._pending_sqlite_data["entities_new"].append(entity)
 
         # 处理状态变化
@@ -1019,9 +1080,9 @@ class StateManager:
                 old_value=change.get("old"),
                 new_value=change.get("new"),
                 reason=change.get("reason", ""),
-                chapter=chapter
+                chapter=chapter,
+                _queue_sqlite=False,
             )
-            # v5.1: 缓存用于 SQLite 同步
             self._pending_sqlite_data["state_changes"].append(change)
 
         # 处理关系
@@ -1031,9 +1092,9 @@ class StateManager:
                 to_entity=rel.get("to", ""),
                 rel_type=rel.get("type", ""),
                 description=rel.get("description", ""),
-                chapter=chapter
+                chapter=chapter,
+                _queue_sqlite=False,
             )
-            # v5.1: 缓存用于 SQLite 同步
             self._pending_sqlite_data["relationships_new"].append(rel)
 
         # 处理消歧不确定项（不影响实体写入，但必须对 Writer 可见）

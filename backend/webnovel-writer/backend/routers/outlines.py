@@ -1,7 +1,8 @@
- 
+
 # Copyright (c) 2025 左岚. All rights reserved.
 """大纲管理 API"""
 
+import logging
 import os
 import re
 import tempfile
@@ -14,6 +15,7 @@ from services.activity_logger import get_logger
 from dependencies import get_project_root
 
 router = APIRouter()
+_logger = logging.getLogger(__name__)
 
 
 def _write_text_atomic(path: Path, content: str) -> None:
@@ -64,19 +66,19 @@ class CheckContinuityRequest(BaseModel):
 async def get_outlines(root: Path = Depends(get_project_root)):
     """获取大纲列表"""
     outline_dir = root / "大纲"
-    
+
     if not outline_dir.exists():
         return {"outlines": [], "total_outline": None}
-    
+
     outlines = []
     total_outline = None
-    
+
     # 读取总纲
     total_file = outline_dir / "总纲.md"
     if total_file.exists():
         content = total_file.read_text(encoding="utf-8")
         total_outline = {"id": "total", "title": "总纲", "content": content}
-    
+
     # 读取卷大纲（按卷号去重，保留内容更多的文件）
     seen_volumes = {}
     for f in sorted(outline_dir.glob("第*卷*.md")):
@@ -98,7 +100,7 @@ async def get_outlines(root: Path = Depends(get_project_root)):
             "content": content,
             "continuity": continuity  # 连续性检查信息
         })
-    
+
     return {"outlines": outlines, "total_outline": total_outline}
 
 
@@ -116,19 +118,19 @@ def parse_outline_chapters(content: str) -> List[dict]:
 
         # 模式1: Markdown 标题 + 冒号格式 "## 第1章：标题"
         re.compile(r"^\s*#{1,4}\s*第\s*(\d+)\s*章[：:]\s*(.+?)\s*$", re.MULTILINE),
-        
+
         # 模式2: Markdown 标题 + 书名号格式 "### 第61章《标题》"
         re.compile(r"^\s*#{1,4}\s*第\s*(\d+)\s*章《(.+?)》\s*$", re.MULTILINE),
-        
+
         # 模式3: 列表项 + 加粗格式 "- **第121章：标题**"
         re.compile(r"^\s*[-*]\s*\*{2}第\s*(\d+)\s*章[：:]\s*([^\*]+?)\*{2}\s*$", re.MULTILINE),
-        
+
         # 模式4: 纯加粗格式 "**第1章：标题**"
         re.compile(r"^\s*\*{2}第\s*(\d+)\s*章[：:]\s*([^\*]+?)\*{2}\s*$", re.MULTILINE),
-        
+
         # 模式5: 纯文本格式 "第1章：标题" 或 "第1章 标题"
         re.compile(r"^\s*第\s*(\d+)\s*章[：:\s]\s*(.+?)\s*$", re.MULTILINE),
-        
+
         # 模式6: 中文数字格式 "第一章 标题"
         re.compile(r"^\s*(?:#{1,4}\s*|\*{2})?第\s*([零一二三四五六七八九十百千万]+)\s*章[：:\s《]\s*(.+?)(?:\*{2}|》)?\s*$", re.MULTILINE),
     ]
@@ -145,21 +147,21 @@ def parse_outline_chapters(content: str) -> List[dict]:
         for m in pattern.finditer(content):
             try:
                 raw_num = m.group(1)
-                
+
                 # 尝试判断是否是中文数字
                 if any(c in "零一二三四五六七八九十百千万" for c in raw_num):
                     chap_num = chinese_to_arabic(raw_num)
                 else:
                     chap_num = int(raw_num)
-                    
+
                 # 避免重复 (如果多种模式匹配到了同一行，或者不同模式匹配了同一个章节号)
                 if chap_num in seen_ids:
                     continue
-                
+
                 chap_title = m.group(2).strip()
                 # 去掉可能残留的 markdown 标记 (如 **, [], 等)
                 chap_title = re.sub(r"[\*\[\]]", "", chap_title).strip()
-                
+
                 chapters.append({
                     "id": f"chapter_{chap_num}",
                     "chapter": chap_num,
@@ -168,9 +170,10 @@ def parse_outline_chapters(content: str) -> List[dict]:
                     "children": []
                 })
                 seen_ids.add(chap_num)
-            except:
+            except (ValueError, TypeError, IndexError) as exc:
+                _logger.debug("解析大纲章节号失败: %s", exc)
                 continue
-    
+
     # 按章节号排序
     chapters.sort(key=lambda x: x["chapter"])
     return chapters
@@ -204,9 +207,9 @@ def check_chapter_continuity(chapters: List[dict]) -> dict:
 async def get_outline_tree(root: Path = Depends(get_project_root)):
     """获取大纲树状结构"""
     outline_dir = root / "大纲"
-    
+
     tree = []
-    
+
     # 读取总纲
     total_file = outline_dir / "总纲.md"
     if total_file.exists():
@@ -216,7 +219,7 @@ async def get_outline_tree(root: Path = Depends(get_project_root)):
             "type": "total",
             "children": []
         })
-    
+
     # 读取卷大纲并构建树（按卷号去重，保留内容更多的文件）
     seen_volumes = {}
     for f in sorted(outline_dir.glob("第*卷*.md")):
@@ -269,7 +272,7 @@ async def get_outline_tree(root: Path = Depends(get_project_root)):
             "type": "volume",
             "children": chapters
         })
-    
+
     return {"tree": tree}
 
 
@@ -277,18 +280,18 @@ async def get_outline_tree(root: Path = Depends(get_project_root)):
 async def get_volume_outline(volume: int, root: Path = Depends(get_project_root)):
     """获取卷大纲详情"""
     outline_dir = root / "大纲"
-    
+
     # 查找卷大纲文件（与列表页相同的去重规则，避免“看到的”和“编辑的”不是同一文件）
     outline_file = _pick_volume_file(outline_dir, volume)
-    
+
     if not outline_file:
         raise HTTPException(status_code=404, detail=f"未找到第{volume}卷大纲")
-    
+
     content = outline_file.read_text(encoding="utf-8")
-    
+
     # 解析章节列表
     chapters_data = parse_outline_chapters(content)
-    
+
     # 转换为前端需要的简单格式
     chapters = []
     for c in chapters_data:
@@ -296,7 +299,7 @@ async def get_volume_outline(volume: int, root: Path = Depends(get_project_root)
         # 但这里的 title 已经是 "第X章 标题"
         # 我们可以保留原样或者做转换，这里保持原有 API返回格式: {chapter: int, title: str}
         # parse_outline_chapters 返回的 title 是完整标题
-        # 我们从 title 中把纯标题提取出来? 
+        # 我们从 title 中把纯标题提取出来?
         # parse_outline_chapters title 格式: f"第{chap_num}章 {chap_title}"
         # 简单起见，提取出 chap_title
         clean_title = c["title"].replace(f"第{c['chapter']}章 ", "")
@@ -304,7 +307,7 @@ async def get_volume_outline(volume: int, root: Path = Depends(get_project_root)
             "chapter": c["chapter"],
             "title": clean_title
         })
-    
+
     return {
         "volume": volume,
         "title": outline_file.stem,
@@ -318,10 +321,10 @@ async def update_total_outline(data: OutlineUpdate, root: Path = Depends(get_pro
     """更新总纲"""
     outline_dir = root / "大纲"
     outline_dir.mkdir(parents=True, exist_ok=True)
-    
+
     outline_file = outline_dir / "总纲.md"
     _write_text_atomic(outline_file, data.content)
-    
+
     # 记录活动
     logger = get_logger(root)
     if logger:
@@ -330,23 +333,25 @@ async def update_total_outline(data: OutlineUpdate, root: Path = Depends(get_pro
             action="updated",
             title="更新全书总纲"
         )
-    
+
     return {"success": True, "path": str(outline_file)}
 
 
 @router.put("/{volume}")
 async def update_volume_outline(volume: int, data: OutlineUpdate, root: Path = Depends(get_project_root)):
     """更新卷大纲"""
+    if volume < 1 or volume > 1000:
+        raise HTTPException(status_code=400, detail="卷号必须在 1 到 1000 之间")
     outline_dir = root / "大纲"
     outline_dir.mkdir(parents=True, exist_ok=True)
-    
+
     # 查找或创建卷大纲文件（同卷多文件时写回列表页实际展示的那一份）
     outline_file = _pick_volume_file(outline_dir, volume)
     if not outline_file:
         outline_file = outline_dir / f"第{volume}卷-详细大纲.md"
-    
+
     _write_text_atomic(outline_file, data.content)
-    
+
     # 记录活动
     logger = get_logger(root)
     if logger:

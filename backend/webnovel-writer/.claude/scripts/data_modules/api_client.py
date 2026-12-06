@@ -19,16 +19,79 @@ Data Modules - API 客户端 (v5.0 OpenAI 兼容接口)
 
 import asyncio
 import aiohttp
+import ipaddress
 import math
+import os
+import socket
 import time
 import hashlib
+import weakref
+from urllib.parse import urlsplit
 from typing import List, Dict, Any, Optional
 from dataclasses import dataclass
 
 from .config import get_config
-_EMBED_AUTH_BLOCKED = set()
-# 触发 401/403 封锁时使用的凭据 (base_url, api_key)；凭据变化后需解除封锁，避免永久毒化
-_EMBED_AUTH_BLOCKED_CREDENTIAL = None
+
+# 按凭据指纹隔离的 401/403 熔断表（带 TTL，避免多配置互相污染）
+_EMBED_AUTH_BLOCKED: Dict[tuple, float] = {}
+_AUTH_BLOCK_TTL = 300.0
+_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "metadata"})
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+# Clash/mihomo 等本地 fake-ip 代理把域名解析到 RFC 2544 基准网段 198.18.0.0/15，
+# 真实解析由代理完成；该网段不可路由，放行不构成 SSRF。
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _check_ip_allowed(ip_obj, *, allow_loopback: bool, allow_private: bool) -> None:
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _FAKE_IP_NET:
+        return
+    if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
+        raise ValueError(f"拒绝访问受限/云元数据地址: {ip_obj}")
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
+        raise ValueError(f"拒绝访问受限内网/元数据网段地址: {ip_obj}")
+    if ip_obj.is_loopback:
+        if not allow_loopback:
+            raise ValueError(f"拒绝访问回环地址: {ip_obj}")
+        return
+    if ip_obj.is_private or ip_obj.is_reserved:
+        if not allow_private:
+            raise ValueError(f"拒绝访问私网地址: {ip_obj}")
+
+
+def validate_upstream_url(url: str, *, allow_loopback: bool = True, allow_private: Optional[bool] = None) -> str:
+    """校验 Embedding/Rerank 上游 URL，阻断 SSRF（非 http/https、云元数据及未授权私网）。"""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("上游 URL 不能为空")
+    parts = urlsplit(cleaned)
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"不支持的 URL 协议: {parts.scheme!r}")
+    host = (parts.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("上游 URL 缺少主机名")
+    if host in _METADATA_HOSTS:
+        raise ValueError(f"拒绝访问云元数据主机: {host}")
+    if allow_private is None:
+        allow_private = os.getenv("WEBNOVEL_ALLOW_PRIVATE_UPSTREAM", "").strip().lower() in ("1", "true", "yes", "on")
+    if host == "localhost":
+        if not allow_loopback:
+            raise ValueError("拒绝访问本地回环地址: localhost")
+        return cleaned
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        _check_ip_allowed(ip_obj, allow_loopback=allow_loopback, allow_private=allow_private)
+        return cleaned
+    try:
+        infos = socket.getaddrinfo(host, parts.port or (443 if parts.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+        for _fam, _type, _proto, _canon, sockaddr in infos:
+            resolved_ip = ipaddress.ip_address(sockaddr[0])
+            _check_ip_allowed(resolved_ip, allow_loopback=allow_loopback, allow_private=allow_private)
+    except socket.gaierror:
+        pass
+    return cleaned
 from pathlib import Path
 import sys
 _combined_root = Path(__file__).resolve().parents[4]
@@ -41,21 +104,21 @@ else:
     _retrieval_health = None
 
 
-def _clear_stale_auth_block(config) -> None:
-    """配置中的 api_key/base_url 与封锁时不同 → 说明凭据已更换，清除旧的 401/403 封锁"""
-    global _EMBED_AUTH_BLOCKED, _EMBED_AUTH_BLOCKED_CREDENTIAL
-    if not _EMBED_AUTH_BLOCKED or _EMBED_AUTH_BLOCKED_CREDENTIAL is None:
-        return
-    if (config.embed_base_url, config.embed_api_key) != _EMBED_AUTH_BLOCKED_CREDENTIAL:
-        _EMBED_AUTH_BLOCKED.clear()
-        _EMBED_AUTH_BLOCKED_CREDENTIAL = None
+def _purge_expired_auth_blocks() -> None:
+    now = time.time()
+    expired = [k for k, ts in _EMBED_AUTH_BLOCKED.items() if now - ts > _AUTH_BLOCK_TTL]
+    for k in expired:
+        _EMBED_AUTH_BLOCKED.pop(k, None)
+
+
+def _is_auth_blocked(auth_identity: tuple) -> bool:
+    _purge_expired_auth_blocks()
+    return auth_identity in _EMBED_AUTH_BLOCKED
 
 
 def _mark_embed_auth_blocked(config, auth_identity) -> None:
-    """记录 401/403 封锁，同时保存当时的凭据快照供 _clear_stale_auth_block 比对"""
-    global _EMBED_AUTH_BLOCKED_CREDENTIAL
-    _EMBED_AUTH_BLOCKED.add(auth_identity)
-    _EMBED_AUTH_BLOCKED_CREDENTIAL = (config.embed_base_url, config.embed_api_key)
+    """按凭据指纹记录 401/403 封锁（带 TTL）。"""
+    _EMBED_AUTH_BLOCKED[auth_identity] = time.time()
 
 
 @dataclass
@@ -75,20 +138,48 @@ class EmbeddingAPIClient:
 
     def __init__(self, config=None):
         self.config = config or get_config()
-        self.sem = asyncio.Semaphore(self.config.embed_concurrency)
+        self._sem: Optional[asyncio.Semaphore] = None
+        self._sem_loop: Optional[asyncio.AbstractEventLoop] = None
         self.stats = APIStats()
         self._warmed_up = False
         self._session: Optional[aiohttp.ClientSession] = None
+        self._session_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    @property
+    def sem(self) -> asyncio.Semaphore:
+        return self._get_sem()
+
+    def _get_sem(self) -> asyncio.Semaphore:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._sem is None or self._sem_loop is not loop:
+            self._sem = asyncio.Semaphore(self.config.embed_concurrency)
+            self._sem_loop = loop
+        return self._sem
 
     async def _get_session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
+        loop = asyncio.get_running_loop()
+        if self._session is None or self._session.closed or self._session_loop is not loop:
+            if self._session is not None and not self._session.closed and self._session_loop is loop:
+                await self._session.close()
             connector = aiohttp.TCPConnector(limit=200, limit_per_host=100)
             self._session = aiohttp.ClientSession(connector=connector, trust_env=False)
+            self._session_loop = loop
         return self._session
 
     async def close(self):
         if self._session and not self._session.closed:
             await self._session.close()
+        self._session = None
+        self._session_loop = None
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        await self.close()
 
     def _build_headers(self) -> Dict[str, str]:
         """构建请求头"""
@@ -98,26 +189,19 @@ class EmbeddingAPIClient:
         return headers
 
     def _build_url(self) -> str:
-        """构建请求 URL"""
-        base_url = self.config.embed_base_url.rstrip("/")
+        """构建请求 URL（含 SSRF 协议与目标地址校验）"""
+        base_url = validate_upstream_url(self.config.embed_base_url).rstrip("/")
         if self.config.embed_api_type == "openai":
-            # OpenAI 兼容: /v1/embeddings
-            # 已经是 embeddings 端点：直接使用
             if base_url.endswith("/embeddings"):
                 return base_url
-            # 角色/LLM 配置里的地址常常已经带端点路径（如 .../v1/chat/completions），
-            # 先剥离已知后缀（与 integration/costs.py provider() 一致），否则会拼出
-            # .../chat/completions/v1/embeddings 这类无效地址
             for suffix in ("/chat/completions", "/models", "/rerank"):
                 if base_url.endswith(suffix):
                     base_url = base_url[:-len(suffix)]
                     break
-            # /v1、/openai 视为已带版本前缀（同 costs.py）
             if base_url.endswith(("/v1", "/openai")):
                 return f"{base_url}/embeddings"
             return f"{base_url}/v1/embeddings"
         else:
-            # Modal 自定义接口: 直接使用配置的 URL
             return base_url
 
     def _build_payload(self, texts: List[str]) -> Dict[str, Any]:
@@ -158,15 +242,16 @@ class EmbeddingAPIClient:
             return None
         auth_identity=(self.config.embed_base_url,self.config.embed_model,
                        hashlib.sha256(str(self.config.embed_api_key or '').encode()).hexdigest())
-        _clear_stale_auth_block(self.config)
-        if auth_identity in _EMBED_AUTH_BLOCKED:return None
+        if _is_auth_blocked(auth_identity):
+            return None
 
         timeout = self.config.cold_start_timeout if not self._warmed_up else self.config.normal_timeout
         max_retries = getattr(self.config, 'api_max_retries', 3)
         base_delay = getattr(self.config, 'api_retry_delay', 1.0)
 
-        async with self.sem:
-            if auth_identity in _EMBED_AUTH_BLOCKED:return None
+        async with self._get_sem():
+            if _is_auth_blocked(auth_identity):
+                return None
             start = time.time()
             session = await self._get_session()
 
@@ -181,7 +266,8 @@ class EmbeddingAPIClient:
                         url,
                         json=payload,
                         headers=headers,
-                        timeout=aiohttp.ClientTimeout(total=timeout)
+                        timeout=aiohttp.ClientTimeout(total=timeout),
+                        allow_redirects=False,
                     ) as resp:
                         if resp.status == 200:
                             text = await resp.text()
@@ -295,27 +381,54 @@ class RerankAPIClient:
 
     def __init__(self, config=None):
         self.config = config or get_config()
-        self.sem = asyncio.Semaphore(self.config.rerank_concurrency)
+        self._sem: Optional[asyncio.Semaphore] = None
+        self._sem_loop: Optional[asyncio.AbstractEventLoop] = None
         self.stats = APIStats()
         self._warmed_up = False
         self._session: Optional[aiohttp.ClientSession] = None
-        # embedding 模式下复用 Embedding 客户端
+        self._session_loop: Optional[asyncio.AbstractEventLoop] = None
         if self.config.rerank_api_type == "embedding":
             self._embed_client = EmbeddingAPIClient(self.config)
         else:
             self._embed_client = None
 
+    @property
+    def sem(self) -> asyncio.Semaphore:
+        return self._get_sem()
+
+    def _get_sem(self) -> asyncio.Semaphore:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._sem is None or self._sem_loop is not loop:
+            self._sem = asyncio.Semaphore(self.config.rerank_concurrency)
+            self._sem_loop = loop
+        return self._sem
+
     async def _get_session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
+        loop = asyncio.get_running_loop()
+        if self._session is None or self._session.closed or self._session_loop is not loop:
+            if self._session is not None and not self._session.closed and self._session_loop is loop:
+                await self._session.close()
             connector = aiohttp.TCPConnector(limit=200, limit_per_host=100)
             self._session = aiohttp.ClientSession(connector=connector, trust_env=False)
+            self._session_loop = loop
         return self._session
 
     async def close(self):
         if self._session and not self._session.closed:
             await self._session.close()
+        self._session = None
+        self._session_loop = None
         if self._embed_client:
             await self._embed_client.close()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        await self.close()
 
     def _build_headers(self) -> Dict[str, str]:
         """构建请求头"""
@@ -325,17 +438,19 @@ class RerankAPIClient:
         return headers
 
     def _build_url(self) -> str:
-        """构建请求 URL"""
-        base_url = self.config.rerank_base_url.rstrip("/")
+        """构建请求 URL（含 SSRF 协议与目标地址校验及后缀规范化）"""
+        base_url = validate_upstream_url(self.config.rerank_base_url).rstrip("/")
         if self.config.rerank_api_type == "openai":
-            # Jina/Cohere 兼容: /v1/rerank
-            if not base_url.endswith("/rerank"):
-                if base_url.endswith("/v1"):
-                    return f"{base_url}/rerank"
-                return f"{base_url}/v1/rerank"
-            return base_url
+            if base_url.endswith("/rerank"):
+                return base_url
+            for suffix in ("/chat/completions", "/models", "/embeddings"):
+                if base_url.endswith(suffix):
+                    base_url = base_url[:-len(suffix)]
+                    break
+            if base_url.endswith(("/v1", "/openai")):
+                return f"{base_url}/rerank"
+            return f"{base_url}/v1/rerank"
         else:
-            # Modal 自定义接口
             return base_url
 
     def _build_payload(self, query: str, documents: List[str], top_n: Optional[int]) -> Dict[str, Any]:
@@ -444,7 +559,7 @@ class RerankAPIClient:
         max_retries = getattr(self.config, 'api_max_retries', 3)
         base_delay = getattr(self.config, 'api_retry_delay', 1.0)
 
-        async with self.sem:
+        async with self._get_sem():
             start = time.time()
             session = await self._get_session()
 
@@ -459,7 +574,8 @@ class RerankAPIClient:
                         url,
                         json=payload,
                         headers=headers,
-                        timeout=aiohttp.ClientTimeout(total=timeout)
+                        timeout=aiohttp.ClientTimeout(total=timeout),
+                        allow_redirects=False,
                     ) as resp:
                         if resp.status == 200:
                             data = await resp.json()
@@ -553,6 +669,12 @@ class ModalAPIClient:
         await self._embed_client.close()
         await self._rerank_client.close()
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        await self.close()
+
     # ==================== 预热 ====================
 
     async def warmup(self):
@@ -615,14 +737,19 @@ class ModalAPIClient:
                       f"{stats.errors} errors")
 
 
-# 全局客户端
-_client: Optional[ModalAPIClient] = None
+# 按事件循环隔离的客户端缓存，防止跨 asyncio.run() 复用导致不同循环 Session 报错
+_clients_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, ModalAPIClient]" = weakref.WeakKeyDictionary()
 
 
 def get_client(config=None) -> ModalAPIClient:
-    global _client
     if config is not None:
         return ModalAPIClient(config)
-    if _client is None:
-        _client = ModalAPIClient()
-    return _client
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return ModalAPIClient()
+    client = _clients_by_loop.get(loop)
+    if client is None:
+        client = ModalAPIClient()
+        _clients_by_loop[loop] = client
+    return client

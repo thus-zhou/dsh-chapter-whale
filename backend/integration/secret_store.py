@@ -9,15 +9,19 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
-import sys
+import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 STORE_NAME = "secrets.dpapi"
 BACKUP_NAME = "secrets.dpapi.bak"
 SCHEMA = 1
+GENERATION = "secret_store_generation"
+_UNAVAILABLE = "_protected_endpoints_unavailable"
 
 Protect = Callable[[bytes], bytes]
 Unprotect = Callable[[bytes], bytes]
@@ -33,11 +37,14 @@ class SecretCorrupt(RuntimeError):
     """受保护存储无法解密或结构损坏。"""
 
 
+class SecretGenerationMismatch(SecretCorrupt):
+    """The config does not refer to either preserved credential generation."""
+
+
 def _windows_codec() -> Tuple[Protect, Unprotect]:
     if os.name != "nt":
         raise SecretUnavailable("only Windows DPAPI is available")
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from integration.credential_codec import transform
+    from .credential_codec import transform
 
     return (lambda raw: transform(raw, True), lambda raw: transform(raw, False))
 
@@ -54,37 +61,40 @@ def store_path(root: Path) -> Path:
     return Path(root) / STORE_NAME
 
 
-def status(root: Path, codec_pair: Optional[Tuple[Protect, Unprotect]] = _UNSET) -> Dict[str, Any]:
+def status(root: Path, codec_pair: Optional[Tuple[Protect, Unprotect]] = _UNSET, *, config=None) -> Dict[str, Any]:
     pair = codec() if codec_pair is _UNSET else codec_pair
     exists = store_path(root).is_file()
-    if pair is None:
+    if (config is not None and config.get("secret_store") == "plaintext-acl") or (pair is None and not exists):
         return {"mode": "plaintext-acl", "available": False, "store": False,
                 "detail": "当前系统没有可用的凭据保护；密钥保存在仅当前用户可读的配置文件中"}
     if not exists:
         return {"mode": "dpapi", "available": True, "store": False,
                 "detail": "系统凭据保护可用；尚未迁移旧密钥"}
+    try:
+        if pair is None or (config is not None and _UNAVAILABLE in config):
+            raise SecretUnavailable("原有密钥暂不可读")
+        generation = config.get(GENERATION, "") if config is not None else _UNSET
+        _decrypt(root, pair, generation)
+    except (SecretCorrupt, SecretUnavailable):
+        return {"mode": "dpapi", "available": False, "store": True, "detail": "受保护密钥暂不可读，原密文仍保留"}
     return {"mode": "dpapi", "available": True, "store": True, "detail": "密钥保存在系统凭据保护下"}
 
 
-def _raw_store(root: Path) -> Dict[str, str]:
-    path = store_path(root)
-    if not path.is_file():
-        return {}
+def _read_document(path: Path) -> Dict[str, Any]:
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise SecretCorrupt("受保护凭据文件无法解析") from error
     if not isinstance(doc, dict) or doc.get("schema_version") != SCHEMA:
         raise SecretCorrupt("受保护凭据文件版本不受支持")
-    values = doc.get("secrets")
-    if not isinstance(values, dict):
+    if not isinstance(doc.get("secrets"), dict):
         raise SecretCorrupt("受保护凭据文件结构损坏")
-    return {str(key): str(value) for key, value in values.items()}
+    return doc
 
 
-def _decrypt(root: Path, pair: Tuple[Protect, Unprotect]) -> Dict[str, str]:
+def _decode(values: Dict[str, str], pair: Tuple[Protect, Unprotect]) -> Dict[str, str]:
     result = {}
-    for key, blob in _raw_store(root).items():
+    for key, blob in values.items():
         try:
             result[key] = pair[1](base64.b64decode(blob, validate=True)).decode("utf-8")
         except Exception as error:
@@ -92,26 +102,89 @@ def _decrypt(root: Path, pair: Tuple[Protect, Unprotect]) -> Dict[str, str]:
     return result
 
 
+def _record(doc, generation):
+    if generation is _UNSET or doc.get("generation", "") == generation:
+        return doc
+    prior = doc.get("previous")
+    if isinstance(prior, dict) and prior.get("generation", "") == generation:
+        if not isinstance(prior.get("secrets"), dict):
+            raise SecretCorrupt("上一版受保护凭据文件结构损坏")
+        return prior
+    return None
+
+
+def _decrypt(root: Path, pair: Tuple[Protect, Unprotect], generation=_UNSET, config=None) -> Dict[str, str]:
+    path = store_path(root)
+    if not path.is_file():
+        return {}
+    record = _record(_read_document(path), generation)
+    if record is None:
+        raise SecretGenerationMismatch("原有密钥版本与配置不一致")
+    secrets = _decode(record["secrets"], pair)
+    bindings = record.get("endpoints")
+    if config is not None and bindings is not None:
+        endpoints = _endpoints(config)
+        return {name: value for name, value in secrets.items() if _same_endpoint(name, endpoints, bindings)}
+    return secrets
+
+
 def _write_atomic(path: Path, payload: Dict[str, Any]) -> None:
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-    os.replace(temporary, path)
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(raw)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
-def _persist(root: Path, pair: Tuple[Protect, Unprotect], values: Dict[str, str]) -> None:
+def _persist(root: Path, pair: Tuple[Protect, Unprotect], values: Dict[str, str], previous, config) -> str:
     encrypted = {key: base64.b64encode(pair[0](value.encode("utf-8"))).decode("ascii") for key, value in values.items()}
-    _write_atomic(store_path(root), {"schema_version": SCHEMA, "cipher": "dpapi", "secrets": encrypted})
-    if _decrypt(root, pair) != values:
+    if _decode(encrypted, pair) != values:
+        raise SecretCorrupt("新凭据无法完整解密，已保留原文件")
+    generation = uuid.uuid4().hex
+    endpoints = _endpoints(config)
+    bindings = {name: endpoints[name] for name in encrypted}
+    document = {"schema_version": SCHEMA, "cipher": "dpapi", "generation": generation,
+                "secrets": encrypted, "endpoints": bindings}
+    if previous is not None:
+        document["previous"] = {key: previous[key] for key in ("generation", "secrets", "endpoints")
+                                if key in previous}
+    _write_atomic(store_path(root), document)
+    if _decrypt(root, pair, generation) != values:
         raise SecretCorrupt("凭据写入后无法读回")
+    return generation
 
 
-def backup(root: Path, pair: Tuple[Protect, Unprotect]) -> Optional[Path]:
-    """受保护备份：只复制加密块，不复制明文。"""
+def _previous_record(root, config, pair):
+    path = store_path(root)
+    if not path.is_file() or (config.get("secret_store") == "plaintext-acl" and not config.get(GENERATION)):
+        return None
+    previous = _record(_read_document(path), config.get(GENERATION, ""))
+    if previous is None:
+        raise SecretGenerationMismatch("原有密钥版本与配置不一致")
+    _decode(previous["secrets"], pair)
+    return previous
+
+
+def backup(root: Path, pair: Tuple[Protect, Unprotect], generation=_UNSET) -> Optional[Path]:
+    """受保护备份：仅在当前存储可正常解密校验时复制加密块，避免损坏文件覆盖良备。"""
     source = store_path(root)
     if not source.is_file():
         return None
+    record = _record(_read_document(source), generation)
+    if record is None:
+        return None
+    _decode(record["secrets"], pair)
+    payload = {"schema_version": SCHEMA, "cipher": "dpapi", "secrets": record["secrets"]}
+    if record.get("generation"):
+        payload["generation"] = record["generation"]
+    if "endpoints" in record:
+        payload["endpoints"] = record["endpoints"]
     target = Path(root) / BACKUP_NAME
-    _write_atomic(target, json.loads(source.read_text(encoding="utf-8")))
+    _write_atomic(target, payload)
     return target
 
 
@@ -125,6 +198,51 @@ def _paths(config: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
                 if isinstance(value, dict):
                     slots[f"{name}:{key}"] = value
     return slots
+
+
+def _endpoints(config):
+    default_url = config.get("base_url") or "https://api.openai.com/v1"
+    endpoints = {}
+    for name, slot in _paths(config).items():
+        address = str(slot.get("base_url") or default_url).strip().rstrip("/")
+        protocol = str(slot.get("protocol") or "openai_compatible")
+        endpoints[name] = hashlib.sha256(f"{protocol}\0{address}".encode("utf-8")).hexdigest()
+    return endpoints
+
+
+def _same_endpoint(name, endpoints, bindings):
+    return isinstance(bindings, dict) and name in endpoints and bindings.get(name) == endpoints[name]
+
+
+def rebind_endpoints(root, original, updated, changed_slots, write_config):
+    """Commit changed bindings for a verified runtime move without exposing the keys."""
+    path = store_path(root)
+    if original.get("secret_store") == "plaintext-acl" or not path.is_file():
+        write_config(updated)
+        return
+    record = _record(_read_document(path), original.get(GENERATION, ""))
+    if record is None:
+        raise SecretCorrupt("原有密钥版本与配置不一致")
+    previous_bindings = record.get("endpoints")
+    if previous_bindings is None:
+        write_config(updated)
+        return
+    if not isinstance(previous_bindings, dict):
+        raise SecretCorrupt("受保护密钥地址绑定无效")
+    original_endpoints, updated_endpoints = _endpoints(original), _endpoints(updated)
+    bindings = dict(previous_bindings)
+    for name in changed_slots:
+        if name in record["secrets"] and _same_endpoint(name, original_endpoints, previous_bindings):
+            bindings[name] = updated_endpoints[name]
+    if bindings == previous_bindings:
+        write_config(updated)
+        return
+    generation = uuid.uuid4().hex
+    _write_atomic(path, {"schema_version": SCHEMA, "cipher": "dpapi", "generation": generation,
+                         "secrets": record["secrets"], "endpoints": bindings,
+                         "previous": {"generation": record.get("generation", ""),
+                                      "secrets": record["secrets"], "endpoints": previous_bindings}})
+    write_config({**updated, GENERATION: generation})
 
 
 def collect(config: Dict[str, Any]) -> Dict[str, str]:
@@ -153,12 +271,17 @@ def strip(config: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def load(root: Path, config: Dict[str, Any], codec_pair: Optional[Tuple[Protect, Unprotect]] = _UNSET) -> Dict[str, Any]:
+    if config.get("secret_store") == "plaintext-acl":
+        return config
     pair = codec() if codec_pair is _UNSET else codec_pair
     if pair is None:
+        if store_path(root).is_file():
+            config[_UNAVAILABLE] = _endpoints(config)
         return config
     try:
-        secrets = _decrypt(root, pair)
+        secrets = _decrypt(root, pair, config.get(GENERATION, ""), config)
     except SecretCorrupt:
+        config[_UNAVAILABLE] = _endpoints(config)
         return config
     return attach(config, secrets)
 
@@ -171,38 +294,103 @@ def save(root: Path, config: Dict[str, Any], write_config: Callable[[Dict[str, A
     返回 ``migrated=False``，绝不清空已有密钥。
     """
     pair = codec() if codec_pair is _UNSET else codec_pair
+    unavailable = config.get(_UNAVAILABLE)
+    if isinstance(unavailable, dict):
+        config = {key: value for key, value in config.items() if key != _UNAVAILABLE}
+        supplied = collect(config)
+        for name, endpoint in _endpoints(config).items():
+            if name in unavailable and name not in supplied and unavailable[name] != endpoint:
+                raise SecretUnavailable("受保护密钥暂不可读。更换接口地址时请填写该接口的新密钥")
+        if pair is not None:
+            try:
+                secrets = _decrypt(root, pair, config.get(GENERATION, ""), config)
+            except SecretCorrupt:
+                pair = None
+            else:
+                config = attach(json.loads(json.dumps(config)), secrets)
+        if pair is None:
+            if supplied:
+                raise SecretUnavailable("原有受保护密钥暂不可读，请在系统凭据保护恢复后再保存新密钥")
+            write_config(config)
+            return {"mode": "dpapi", "migrated": False, "stored": 0,
+                    "detail": "系统凭据保护暂不可用，已保留原有密钥绑定"}
     secrets = collect(config)
-    if pair is None or not secrets:
+    if pair is None:
+        fallback = {**config, "secret_store": "plaintext-acl"}
+        write_config(fallback)
+        return {"mode": "plaintext-acl", "migrated": False,
+                "stored": len(secrets), "detail": status(root, pair, config=fallback)["detail"]}
+    if not secrets and not store_path(root).is_file():
         write_config(config)
-        return {"mode": "plaintext-acl" if pair is None else "dpapi", "migrated": False,
-                "stored": len(secrets), "detail": status(root, pair)["detail"]}
+        return {"mode": "dpapi", "migrated": False, "stored": 0, "detail": status(root, pair)["detail"]}
+    corrupt_existing = False
     try:
-        existing = _decrypt(root, pair) if store_path(root).is_file() else {}
+        previous = _previous_record(root, config, pair)
+    except SecretGenerationMismatch:
+        raise
     except SecretCorrupt:
-        existing = {}
-    merged = {**existing, **secrets}
+        corrupt_existing = True
+        previous = None
     try:
-        backup(root, pair)
-        _persist(root, pair, merged)
+        if previous is not None:
+            backup(root, pair, previous.get("generation", ""))
+        if corrupt_existing and not secrets:
+            raise SecretCorrupt("受保护凭据文件无法确认，已保留原记录")
+        generation = _persist(root, pair, secrets, previous, config)
     except Exception:
-        write_config(config)
+        write_config({**config, "secret_store": "plaintext-acl"})
         return {"mode": "plaintext-acl", "migrated": False, "stored": 0,
                 "detail": "凭据保护暂不可用，已保留明文配置"}
-    write_config(strip(json.loads(json.dumps(config))))
-    return {"mode": "dpapi", "migrated": True, "stored": len(secrets), "detail": "密钥已迁移到系统凭据保护"}
+    # The atomic config write commits this generation. During the gap between
+    # files, readers of the old config can only select its old encrypted data.
+    write_config(strip(json.loads(json.dumps({**config, GENERATION: generation}))))
+    return {"mode": "dpapi", "migrated": bool(secrets), "stored": len(secrets),
+            "detail": "密钥已迁移到系统凭据保护" if secrets else "当前没有已配置的密钥"}
 
 
 def restore_backup(root: Path, write_config: Callable[[Dict[str, Any]], None],
-                   codec_pair: Optional[Tuple[Protect, Unprotect]] = _UNSET) -> Dict[str, Any]:
-    """用受保护备份恢复存储；返回恢复后的密钥键名，不返回明文。"""
+                   codec_pair: Optional[Tuple[Protect, Unprotect]] = _UNSET,
+                   existing_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """用受保护备份恢复存储；保留非密钥配置，返回恢复后的密钥键名，不返回明文。"""
     pair = codec() if codec_pair is _UNSET else codec_pair
     if pair is None:
         raise SecretUnavailable("当前系统没有可用的凭据保护")
     source = Path(root) / BACKUP_NAME
     if not source.is_file():
         raise SecretCorrupt("没有可用的凭据备份")
-    payload = json.loads(source.read_text(encoding="utf-8"))
-    _write_atomic(store_path(root), payload)
-    values = _decrypt(root, pair)
-    write_config({})
+    payload = _read_document(source)
+    values = _decode(payload["secrets"], pair)
+    if isinstance(existing_config, dict):
+        config_doc = json.loads(json.dumps(existing_config))
+    else:
+        config_file = Path(root) / "ai_config.json"
+        config_doc = {}
+        if config_file.is_file():
+            try:
+                loaded = json.loads(config_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    config_doc = loaded
+            except (OSError, ValueError):
+                config_doc = {}
+    endpoints = _endpoints(config_doc)
+    if any(not _same_endpoint(name, endpoints, payload.get("endpoints")) for name in values):
+        raise SecretUnavailable("备份密钥的原接口与当前设置不匹配或无法验证，现有凭据未更改")
+    try:
+        previous = _previous_record(root, config_doc, pair)
+        active = _decrypt(root, pair, config_doc.get(GENERATION, ""), config_doc)
+    except SecretGenerationMismatch:
+        # An explicit verified backup restore may repair a config that lost its
+        # generation. Preserve the actual active ciphertext as the prior record
+        # and carry across only keys bound to the current configured endpoints.
+        previous = _read_document(store_path(root))
+        active = _decrypt(root, pair, previous.get("generation", ""), config_doc)
+    except SecretCorrupt:
+        previous = None
+        active = {}
+    config_doc[GENERATION] = _persist(root, pair, {**active, **values}, previous, config_doc)
+    config_doc["secret_store"] = "dpapi"
+    for name, slot in _paths(config_doc).items():
+        if name in values:
+            slot["api_key"] = ""
+    write_config(config_doc)
     return {"restored": sorted(values), "count": len(values)}

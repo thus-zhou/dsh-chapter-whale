@@ -262,11 +262,55 @@ test('P2-25 文档先跑发行门禁再跑 backend 测试，并明确清理 inte
   });
 });
 
-test('P3-4 README 平台说明与 0.7.5 一致', async () => {
+test('P3-4 README 平台说明与 0.8.0 一致，且发行口径不含 0.9.5/0.95', async () => {
   const readme = await readFile(join(REPO, 'README.md'), 'utf8');
-  assert.match(readme, /当前(?:分支)? `0\.7\.5` 插件正式声明支持/);
-  assert.doesNotMatch(readme, /当前 `0\.7\.4` 插件正式声明支持/);
-  assert.match(readme, /当前(?:分支)?版本为 `0\.7\.5`/);
+  assert.match(readme, /当前(?:分支)? `0\.8\.0` 插件正式声明支持/);
+  assert.doesNotMatch(readme, /当前 `0\.7\.[45]` 插件正式声明支持/);
+  assert.doesNotMatch(readme, /releases\/download\/v0\.7\.4\//);
+  assert.match(readme, /当前(?:分支)?版本为 `0\.8\.0`/);
+  for (const rel of ['package.json', 'README.md', 'CHANGELOG.md', 'RELEASE_STATUS.md']) {
+    const content = await readFile(join(REPO, rel), 'utf8');
+    assert.doesNotMatch(content, /0\.9\.5|0\.95/, `${rel} 不得将本版本标为 0.9.5/0.95`);
+  }
+});
+
+test('E-06 build-runtime --manifest-only 默认保留既有 runtime version (0.7.0)', {
+  skip: !pythonBinary() && 'python3/python not found',
+  timeout: 60_000,
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cw-manifest-only-'));
+  try {
+    for (const tree of ['manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish', 'vendor']) {
+      await mkdir(join(root, 'backend', tree), { recursive: true });
+    }
+    await mkdir(join(root, 'scripts'), { recursive: true });
+    await mkdir(join(root, 'runtime', 'python'), { recursive: true });
+    await mkdir(join(root, 'runtime', 'browsers'), { recursive: true });
+    await writeFile(join(root, 'backend', 'manager', 'app.py'), 'print("manager")\n');
+    await writeFile(join(root, 'backend', 'integration', 'writer_runner.py'), 'print("writer")\n');
+    await writeFile(join(root, 'backend', 'fanqie_auto_publish', 'publication_safety.py'), 'print("safety")\n');
+    await writeFile(join(root, 'backend', 'webnovel-writer', 'skill.md'), '# skill\n');
+    await writeFile(join(root, 'backend', 'vendor', 'ofm.py'), 'print("ofm")\n');
+    await writeFile(join(root, 'runtime', 'python', 'python.exe'), 'interpreter');
+    await writeFile(join(root, 'runtime', 'browsers', 'marker.txt'), 'ok\n');
+    await writeFile(join(root, 'package.json'), JSON.stringify({
+      name: 'dsh-chapter-whale', version: '0.8.0', license: 'GPL-3.0-only',
+    }));
+    await writeFile(join(root, 'runtime-manifest.json'), JSON.stringify({
+      version: '0.7.0', packageVersion: '0.7.5', buildId: '0'.repeat(64), files: {},
+    }, null, 2) + '\n');
+    await copyFile(join(REPO, 'scripts', 'build-runtime.py'), join(root, 'scripts', 'build-runtime.py'));
+
+    const res = spawnSync(pythonBinary(), [join(root, 'scripts', 'build-runtime.py'), '--manifest-only'], {
+      cwd: root, encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const updated = JSON.parse(await readFile(join(root, 'runtime-manifest.json'), 'utf8'));
+    assert.equal(updated.version, '0.7.0');
+    assert.equal(updated.packageVersion, '0.8.0');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 function pythonBinary() {

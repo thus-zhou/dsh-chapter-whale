@@ -1,5 +1,5 @@
 """Immutable role routing with explicit, budgeted fallback connections."""
-import os
+import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from . import costs
@@ -38,11 +38,46 @@ class ProviderClient:
         return value if value.get('provider_id') else self._config['default_binding']
     def _options(self):
         binding=self._binding()
-        return [binding,*binding.get('fallbacks',[])]
+        options=[binding,*binding.get('fallbacks',[])]
+        # Privacy is a hard boundary: a fallback may only move to an equal or
+        # stricter domain.  Filtering here covers every retry/fallback path,
+        # not only explicit override_binding calls.
+        try:
+            from .model_gateway import privacy_of, privacy_allowed
+            source=privacy_of(self._config,binding)
+            options=[item for item in options if privacy_allowed(source,privacy_of(self._config,item))]
+        except Exception:
+            # P2-B11: fail-closed on privacy evaluation errors; never fall back
+            # to unfiltered bindings that could cross privacy domains.
+            return [binding]
+        return options
     def _project(self):
         from pathlib import Path
         value=costs.META.get().get('project')
-        return str(Path(value).resolve()).casefold() if value else None
+        return str(Path(value).resolve()) if value else None
+    PROBE_MAX_PAYLOAD_CHARS = 1024
+    def _probe_payload_bounded(self, messages):
+        try:
+            return len(json.dumps(messages, ensure_ascii=False, default=str)) <= self.PROBE_MAX_PAYLOAD_CHARS
+        except (TypeError, ValueError):
+            return False
+    def _authorize_project(self, item, messages, message):
+        """A project-bearing call is always checked, whatever ``stage`` says.
+
+        ``stage='probe'`` only permits a project-less, small connection probe;
+        it is never an authorization bypass for a book's prose (B3-03).
+        """
+        from .providers import permits_project
+        meta=costs.META.get()
+        project=meta.get('project')
+        if project:
+            if not permits_project(item, project):
+                raise ValueError(message)
+            return
+        if str(meta.get('stage') or '')!='probe':
+            raise ValueError(message)
+        if not self._probe_payload_bounded(messages):
+            raise ValueError('连接测试仅允许无作品的小型探测请求，已停止发送')
     def _remember(self,index,client):
         object.__setattr__(self,'_client',client)
         object.__setattr__(self,'_pinned',index if index>0 else None)
@@ -82,7 +117,7 @@ class ProviderClient:
         base=item.get('base_url')
         if base and getattr(client,'base_url',None)!=base:client.base_url=base
     @contextmanager
-    def _scope(self,binding,fallback,messages,max_tokens):
+    def _scope(self,binding,fallback,messages,max_tokens,client=None):
         item=self._config['providers'][binding['provider_id']]
         if item.get('protocol')=='ofm_standalone':
             from . import ofm_runtime
@@ -96,39 +131,33 @@ class ProviderClient:
                 # already set ``_client`` to this binding's client before
                 # entering the scope; touching ``_primary`` here would rewrite
                 # a *paid* primary to the OFM port and send its key there.
-                live = self._client
+                live = client if client is not None else self._client
                 if live is not None and getattr(live, 'base_url', None) != live_base:
                     live.base_url = live_base
                 ofm_runtime.persist_service_url(live_base)
             if ofm_token_saver_enabled(ofm_runtime.HOME/'settings.json'):
                 raise ValueError('独立服务提示词压缩已开启，已停止发送原始创作材料')
             project=costs.META.get().get('project')
-            permitted={str(Path(x).resolve()).casefold() for x in item.get('allowed_projects',[])}
-            if costs.META.get().get('stage')!='probe' and (not project or str(Path(project).resolve()).casefold() not in permitted):raise ValueError('此作品未授权独立免费渠道处理正文与记忆')
+            self._authorize_project(item,messages,'此作品未授权独立免费渠道处理正文与记忆')
         if item.get('protocol') in {'dsh_local','dsh_channel'}:
             if item.get('protocol')=='dsh_channel':
                 from .free_channels import verify_endpoint
                 verify_endpoint(item['base_url'])
             else:
                 from .providers import verify_dsh_gateway
-                verify_dsh_gateway(item['base_url'])
+                verified_base = verify_dsh_gateway(item['base_url'])
+                live = client if client is not None else self._client
+                if isinstance(verified_base, str) and live is not None and getattr(live, "base_url", None) != verified_base:
+                    live.base_url = verified_base
             from pathlib import Path
             from .free_channels import home as dsh_home, token_saver_enabled
-            meta=costs.META.get()
-            permitted={str(Path(x).resolve()).casefold() for x in item.get('allowed_projects',[])}
-            if meta.get('stage')!='probe' and (not meta.get('project') or str(Path(meta['project']).resolve()).casefold() not in permitted):
-                raise ValueError('此作品尚未授权免费渠道处理正文与记忆')
+            self._authorize_project(item,messages,'此作品尚未授权免费渠道处理正文与记忆')
             from .writer_runner import strict_json
             settings=strict_json(dsh_home()/'our-free-model/settings.json',{})
             if token_saver_enabled(settings):
                 raise ValueError('dsh 提示词压缩已开启或状态未知，已停止发送原始创作材料')
-        price=item.get('pricing',{}).get(binding['model_id'])
-        if item.get('protocol')=='free_pool':price={'input':'0','output':'0','cached':'0','currency':'CNY'}
-        if binding['model_id'] in item.get('free_models',[]):
-            price={'input':'0','output':'0','cached':'0','currency':'CNY','revision':item.get('revision',0)}
-        reservation=None;db=costs.META.get().get('db') or os.getenv('NOVEL_HELPER_COST_DB')
-        if price is None and item.get('legacy_pricing') and db:
-            price=costs.price_for(costs.pricing(db),costs.provider(item['base_url']),binding['model_id'],item['id'])
+        reservation=None;db=costs.ledger_path()
+        price=costs.provider_price(item,binding['model_id'],db,provider_id=binding['provider_id'])
         if fallback:
             # Explicit chains only; neither model names nor a missing quote imply free.
             from .retry_budget import extension
@@ -157,11 +186,12 @@ class ProviderClient:
             from decimal import Decimal
             free=bool(price and price.get('currency') in {'CNY','USD'} and all(Decimal(str(price.get(k,price.get('input','-1'))))==0 for k in ('input','output','cached')))
             from .resource_policy import public as resource_policy
-            if not free and resource_policy(self._config)['fallback_cost_limit_cny'] is not None:
+            fallback_limit = resource_policy(self._config)['fallback_cost_limit_cny']
+            if not free and fallback_limit is not None:
                 from .fallback_budget import reserve
-                try:reservation=reserve(db,project,price,messages,max_tokens)
+                try:reservation=reserve(db,project,price,messages,max_tokens,limit_cny=fallback_limit)
                 except ValueError as exc:
-                    if '20元' in str(exc) and self._config['providers'][self._binding()['provider_id']].get('protocol')=='free_pool':
+                    if '自动回退预算不足' in str(exc) and self._config['providers'][self._binding()['provider_id']].get('protocol')=='free_pool':
                         from .free_pool import PoolWait,next_day
                         raise PoolWait('今日20元付费回退预算已用完，等待免费额度恢复',next_day()) from None
                     raise
@@ -184,10 +214,9 @@ class ProviderClient:
         from .failure_info import details
         for index,binding in self._candidates():
             client=self._primary if index==0 else self._factory(binding)
-            object.__setattr__(self,'_client',client)
             try:
                 inputs={'messages':messages,'tools':kwargs['tools']} if 'tools' in kwargs else messages
-                with self._scope(binding,index>0,inputs,kwargs.get('max_tokens',4000)):
+                with self._scope(binding,index>0,inputs,kwargs.get('max_tokens',4000),client=client):
                     self._apply_live_base(binding,client)
                     result=await getattr(client,method)(messages,*args,**kwargs)
                 self._remember(index,client);return result
@@ -200,13 +229,13 @@ class ProviderClient:
                 self._failed(index,binding,detail)
                 if detail.get('failure_kind')=='recovery_cooldown' or index>0 and detail.get('failure_kind')=='free_pool_wait':raise
                 if index==len(self._options())-1 or not (detail.get('retryable') is True or detail.get('failure_kind') in {'authentication','configuration_or_access'}):raise
+        raise RuntimeError('no_model_candidate')
     async def chat_stream(self,messages,temperature=0.7,max_tokens=16000):
         from .failure_info import details
         for index,binding in self._candidates():
             client=self._primary if index==0 else self._factory(binding);emitted=False
-            object.__setattr__(self,'_client',client)
             try:
-                with self._scope(binding,index>0,messages,max_tokens):
+                with self._scope(binding,index>0,messages,max_tokens,client=client):
                     self._apply_live_base(binding,client)
                     async for chunk in client.chat_stream(messages,temperature=temperature,max_tokens=max_tokens):
                         if str(chunk).startswith('[ERROR]'):raise RuntimeError(str(chunk))
@@ -221,3 +250,4 @@ class ProviderClient:
                 self._failed(index,binding,detail)
                 if detail.get('failure_kind')=='recovery_cooldown' or index>0 and detail.get('failure_kind')=='free_pool_wait':raise
                 if emitted or index==len(self._options())-1 or not (detail.get('retryable') is True or detail.get('failure_kind') in {'authentication','configuration_or_access'}):raise
+        raise RuntimeError('no_model_candidate')

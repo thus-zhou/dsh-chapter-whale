@@ -3,8 +3,9 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from integration import workflow
+from integration import quality_gate, workflow
 
 
 class WorkflowTest(unittest.TestCase):
@@ -79,6 +80,26 @@ class WorkflowTest(unittest.TestCase):
         }, ensure_ascii=False), encoding="utf-8", newline="\n")
         state = workflow.state(self.root)
         self.assertTrue(self.step(state, "results")["done"])
+
+    def test_body_count_uses_distinct_chapters_and_real_files(self):
+        self.chapter(2)
+        body = self.root / "正文"
+        (body / "第2章-重号.md").write_text("待处理的另一份正文", encoding="utf-8")
+        (body / "第3章-大写后缀.MD").write_text("已存正文", encoding="utf-8")
+        (body / "第7章-只是目录.md").mkdir()
+        state = workflow.state(self.root)
+        self.assertEqual(state["counts"]["chapters"], 2)
+        self.assertEqual(state["chapter"], 4)
+        self.assertIn("最新第 3 章", self.step(state, "writing")["detail"])
+
+    def test_result_uses_status_bound_to_same_report_snapshot(self):
+        self.chapter(1)
+        public = {"report": {"report_id": "older"}, "status": {"stale_reason": "body_changed"}}
+        with patch.object(quality_gate, "public_report", return_value=public), \
+                patch.object(quality_gate, "status", return_value={"valid": True}) as second_read:
+            state = workflow.state(self.root)
+        self.assertIn("报告已过期", self.step(state, "results")["detail"])
+        second_read.assert_not_called()
 
     def test_state_is_read_only(self):
         self.brief(genre="悬疑", premise="创意", style="短句")

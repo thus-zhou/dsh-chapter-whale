@@ -137,6 +137,9 @@ def _candidates(project, chapter, doc=None):
     rows, stale = [], 0
     cache = {}
     for item in doc.get("items", []):
+        if item.get("status") == "needs_review":
+            stale += 1
+            continue
         if item.get("status") != "active":
             continue
         source = item.get("source") or {}
@@ -293,7 +296,7 @@ def search(project, chapter, query="", **kwargs):
     except (OSError, ValueError) as exc:
         if isinstance(exc, ValueError) and "章号" in str(exc):
             raise
-        fallback = plan(project, chapter, query, trace=False, **{**kwargs, "budget": kwargs.get("budget")})
+        fallback = plan(project, chapter, query, **{**kwargs, "trace": False})
         fallback["fallback"] = {"reason": "index_unavailable", "detail": str(exc)[:120]}
         fallback["mode"] = "text_fallback"
         return fallback

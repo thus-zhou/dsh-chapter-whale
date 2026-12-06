@@ -4,9 +4,11 @@ are the only success evidence. Unknown DOM layouts require human verification.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import sys
+import tempfile
 import time
 import uuid
 import traceback
@@ -18,11 +20,11 @@ from datetime import datetime, timezone
 from playwright.sync_api import sync_playwright
 try:
     from .publication_safety import (PublicationBlocked, account_lock, archive_confirmed,
-        atomic_json, body_digest, digest_file, journal_path, normalized_body,
+        atomic_json, body_digest, chapter_text_paths, digest_file, journal_path, normalized_body,
         queue_lock, read_json_strict, utc_now, validate_origin_plan)
 except ImportError:
     from publication_safety import (PublicationBlocked, account_lock, archive_confirmed,
-        atomic_json, body_digest, digest_file, journal_path, normalized_body,
+        atomic_json, body_digest, chapter_text_paths, digest_file, journal_path, normalized_body,
         queue_lock, read_json_strict, utc_now, validate_origin_plan)
 
 STATE_FILE, CHAPTERS_DIR, UPLOADED_DIR = "state.json", "chapters", "uploaded"
@@ -70,6 +72,24 @@ def check_submission_deadline():
         raise PublicationBlocked('word_goal_date_expired_before_submit')
 
 
+def _secure_debug_dir() -> Path:
+    """P3-C15: 调试截图与弹窗快照统一写入受控临时目录而非相对 CWD。"""
+    suffix = str(os.getuid()) if hasattr(os, "getuid") else "user"
+    folder = Path(tempfile.gettempdir()) / f"fanqie-auto-publish-debug-{suffix}"
+    folder.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(folder, 0o700)
+        except OSError:
+            pass
+    return folder
+
+
+def _css_attr_escape(value: str) -> str:
+    """P3-C15: 转义 CSS 属性选择器字符串值，防止双引号或反斜杠破坏选择器。"""
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\a ").replace("\r", "")
+
+
 def capture_failure_diagnostics(adapter):
     """Best-effort screenshot of the failing page; never masks the real error."""
     try:
@@ -77,11 +97,15 @@ def capture_failure_diagnostics(adapter):
         if page is None or page.is_closed():
             page=getattr(adapter,'page',None)
         if page is None:return None
-        folder=Path(__file__).resolve().parent/'.publication'/'debug'
-        folder.mkdir(parents=True,exist_ok=True)
+        folder=_secure_debug_dir()
         stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
         image=folder/f'failure-{stamp}.png'
         page.screenshot(path=str(image))
+        if os.name != "nt":
+            try:
+                os.chmod(image, 0o600)
+            except OSError:
+                pass
         return {'screenshot':str(image),'url':getattr(page,'url','')}
     except Exception:
         return None
@@ -134,7 +158,8 @@ def parse_chapter(path):
     if not match or int(match[1]) <= 0:
         raise PublicationBlocked("invalid_chapter_filename")
     chapter_id, title = int(match[1]), match[2].strip()
-    lines = path.read_text(encoding="utf-8").splitlines()
+    raw = path.read_bytes()
+    lines = raw.decode("utf-8").splitlines()
     if lines:
         heading = re.fullmatch(rf"\s*第\s*0*{chapter_id}\s*章[\s：:]*(.*)", lines[0])
         if heading:
@@ -146,7 +171,7 @@ def parse_chapter(path):
     if not title or not body:
         raise PublicationBlocked("empty_title_or_body")
     return {"chapter_id": chapter_id, "title": title, "body": body,
-            "body_sha256": body_digest(body), "file_sha256": digest_file(path)}
+            "body_sha256": body_digest(body), "file_sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def platform_word_count(row):
@@ -303,8 +328,7 @@ class FanqieDOM:
         typo_advisory = (allow_settings and self.allow_typo_advisory and len(visible) == 1 and
                          '检测到你还有错别字未修改，是否确定提交？' in visible[0].inner_text())
         if visible and not (settings_panel or typo_advisory):
-            path=Path('.publication')/'debug'
-            path.mkdir(parents=True,exist_ok=True)
+            path=_secure_debug_dir()
             atomic_json(path/'last-dialog.json',{'url':page.url,'dialogs':[d.inner_text()[:2500] for d in visible]})
             page.screenshot(path=str(path/'last-dialog.png'),full_page=True)
             raise PublicationBlocked("unexpected_dialog")
@@ -442,7 +466,7 @@ class FanqieDOM:
         tab=unique_visible(tabs,'active_chapter_tab_missing')
         panel_id=tab.get_attribute('aria-controls')
         if panel_id:
-            panel=self.page.locator('[id="'+panel_id+'"]')
+            panel=self.page.locator('[id="'+_css_attr_escape(panel_id)+'"]')
             return unique_visible(panel,'active_chapter_panel_missing')
         return self.page
 
@@ -515,7 +539,7 @@ class FanqieDOM:
         for _ in range(existing["page"] - 1):
             if not self.advance_page():raise PublicationBlocked('pagination_missing')
         if existing.get('row_link'):
-            rows=self.page.locator('tr').filter(has=self.page.locator('a[href="'+existing['row_link']+'"]'))
+            rows=self.page.locator('tr').filter(has=self.page.locator('a[href="'+_css_attr_escape(existing['row_link'])+'"]'))
         else:rows=self.rows(chapter["chapter_id"])
         return unique_visible(rows, "chapter_row_missing")
 
@@ -608,7 +632,7 @@ class FanqieDOM:
             self.dismiss_onboarding(self.editor,allow_cloud=False)
             dialogs=self.editor.locator(ACTIVE_DIALOGS).filter(visible=True)
             if dialogs.count()>1:
-                path=Path('.publication')/'debug';path.mkdir(parents=True,exist_ok=True)
+                path=_secure_debug_dir()
                 atomic_json(path/'last-dialog.json',{'url':self.editor.url,'dialogs':dialogs.evaluate_all("els=>els.map(e=>({tag:e.tagName,cls:e.className,role:e.getAttribute('role'),text:e.innerText.slice(0,2500)}))")})
                 self.editor.screenshot(path=str(path/'last-dialog.png'),full_page=True)
                 raise PublicationBlocked('unexpected_dialog')
@@ -678,7 +702,7 @@ class FanqieDOM:
         self.publish_button = unique_visible(panel.get_by_role("button", name=re.compile(r'^确认(发布|提交)$')), "publish_button_missing")
 
     def _watch_publish_api(self):
-        """Track the real publication request and the platform's business reply.
+        """Watch the platform's publication business reply.
 
         Fanqie answers business rejections (duplicate title, forbidden words,
         rate limits) with HTTP 200 and ``{"code": -3011, ...}`` while the
@@ -686,16 +710,11 @@ class FanqieDOM:
         therefore turns an immediately actionable rejection into a 30 second
         silent timeout (2026-10-19, chapter 31).
         """
-        seen = {"request": False, "rejection": None}
-
-        def on_request(request):
-            if "/api/author/publish_article" in request.url:
-                seen["request"] = True
+        seen = {"rejection": None}
 
         def on_response(response):
             if "/api/author/publish_article" not in response.url:
                 return
-            seen["request"] = True
             try:
                 payload = response.json()
             except Exception:
@@ -704,8 +723,15 @@ class FanqieDOM:
                 seen["rejection"] = str(payload.get("message") or payload.get("code"))[:300]
 
         observed=self.editor if self.editor is not None and not self.editor.is_closed() else self.page
-        observed.on("request", on_request)
         observed.on("response", on_response)
+
+        def cleanup():
+            try:
+                observed.remove_listener("response", on_response)
+            except Exception:
+                pass
+
+        seen["_cleanup"] = cleanup
         return seen
 
     def _click_publish_button_synthetically(self):
@@ -723,57 +749,61 @@ class FanqieDOM:
         )
 
     def submit(self):
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
         self.stage_detail = "submit.click"
         self.guard(self.editor, allow_settings=True)
         seen = self._watch_publish_api()
-        self.platform_message = None
-        # The click can return while the submission request is still in flight.
-        # Do not navigate away (and abort that request) or inspect a half-removed
-        # modal. A closed panel is only a transition signal, never proof of
-        # publication; list status and the complete body are checked below.
-        synthetic_sent = False
         try:
-            self.publish_button.click(timeout=CLICK_TIMEOUT_MS)
-        except Exception:
-            if not seen['request']:
-                synthetic_sent = True
-                try:
+            self.platform_message = None
+            # The click can return while the submission request is still in flight.
+            # Do not navigate away (and abort that request) or inspect a half-removed
+            # modal. A closed panel is only a transition signal, never proof of
+            # publication; list status and the complete body are checked below.
+            try:
+                self.publish_button.click(timeout=CLICK_TIMEOUT_MS, trial=True)
+            except PlaywrightTimeoutError:
+                synthetic = True
+            else:
+                synthetic = False
+            check_submission_deadline()
+            try:
+                # Pick one dispatch method before sending any click. A timeout
+                # or delayed request event after dispatch never authorizes another.
+                if synthetic:
                     self._click_publish_button_synthetically()
+                else:
+                    self.publish_button.click(timeout=CLICK_TIMEOUT_MS)
+            except Exception:
+                pass
+            deadline = time.monotonic() + SUBMIT_TRANSITION_TIMEOUT_MS / 1000
+            while time.monotonic() < deadline:
+                if seen["rejection"]:
+                    self.platform_message = seen["rejection"]
+                    raise PublicationBlocked("platform_rejected_submission")
+                try:
+                    if not self.publish_button.is_visible():
+                        return
                 except Exception:
-                    pass
-        started = time.monotonic()
-        deadline = started + SUBMIT_TRANSITION_TIMEOUT_MS / 1000
-        while time.monotonic() < deadline:
+                    return
+                (self.editor or self.page).wait_for_timeout(200)
             if seen["rejection"]:
                 self.platform_message = seen["rejection"]
                 raise PublicationBlocked("platform_rejected_submission")
+            # 公告浮层可能在点击之后才弹出并盖住面板；先清理一次已识别公告，
+            # 再给剩余时间。仍不消失则按“结果不明”处理，绝不重复点击提交。
             try:
-                if not self.publish_button.is_visible():
-                    return
-            except Exception:
-                return
-            # 少数环境里编辑器外层会吞掉 Playwright 的鼠标事件；6 秒内没有
-            # 任何发布请求时补一次合成事件。只补一次，绝不重复提交。
-            if not synthetic_sent and not seen["request"] and time.monotonic() - started > 6:
-                synthetic_sent = True
-                try:
-                    self._click_publish_button_synthetically()
-                except Exception:
-                    pass
-            (self.editor or self.page).wait_for_timeout(200)
-        if seen["rejection"]:
-            self.platform_message = seen["rejection"]
-            raise PublicationBlocked("platform_rejected_submission")
-        # 公告浮层可能在点击之后才弹出并盖住面板；先清理一次已识别公告，
-        # 再给剩余时间。仍不消失则按“结果不明”处理，绝不重复点击提交。
-        try:
-            self.dismiss_onboarding(self.editor or self.page)
-            self.publish_button.wait_for(state="hidden", timeout=5000)
-        except Exception as exc:
-            if seen["rejection"]:
-                self.platform_message = seen["rejection"]
-                raise PublicationBlocked("platform_rejected_submission") from exc
-            raise PublicationBlocked("submission_transition_timeout") from exc
+                self.dismiss_onboarding(self.editor or self.page)
+                self.publish_button.wait_for(state="hidden", timeout=5000)
+            except Exception as exc:
+                if seen["rejection"]:
+                    self.platform_message = seen["rejection"]
+                    raise PublicationBlocked("platform_rejected_submission") from exc
+                raise PublicationBlocked("submission_transition_timeout") from exc
+        finally:
+            cleanup = seen.get("_cleanup")
+            if callable(cleanup):
+                cleanup()
 
     def verify_published(self, chapter, deadline_seconds=3600, reconcile=False):
         # The platform explicitly advertises review taking up to one hour.
@@ -842,6 +872,7 @@ def publish_batch(adapter, files, destination, book, account, volume=None, ai_us
     if report:
         atomic_json(report, result)
     stage = "init"
+    entry = None
     try:
         stage = "queue_parse"
         numbers = [parse_chapter(p)["chapter_id"] for p in files]
@@ -853,6 +884,7 @@ def publish_batch(adapter, files, destination, book, account, volume=None, ai_us
         stage = "prepare"
         adapter.prepare(book)
         for source in files:
+            entry = None
             source = Path(source)
             stage = "chapter_parse"
             chapter = parse_chapter(source)
@@ -921,8 +953,7 @@ def publish_batch(adapter, files, destination, book, account, volume=None, ai_us
         if diagnostics:result['diagnostics']=diagnostics
         platform_message=getattr(adapter,'platform_message',None)
         if platform_message:result['detail']=platform_message
-        if result["chapters"]:
-            entry = result["chapters"][-1]
+        if entry is not None:
             if reason not in {"previous_attempt_requires_reconciliation", "attempt_identity_conflict"}:
                 if entry["state"] == "submitting":
                     entry["state"] = "unconfirmed"
@@ -934,7 +965,7 @@ def publish_batch(adapter, files, destination, book, account, volume=None, ai_us
                 entry["error_type"] = result['error_type']
                 if diagnostics:entry["diagnostics"] = diagnostics
                 if platform_message:entry["platform_message"] = platform_message
-                atomic_json(journal_path(files[len(result["chapters"]) - 1]), entry)
+                atomic_json(journal, entry)
     else:
         result["exit_code"] = 0
     finally:
@@ -999,9 +1030,10 @@ def reconcile_batch(adapter,files,destination,book,account,report=None,origin_pl
 
 def select_plan(args):
     root = Path(CHAPTERS_DIR)
-    if list(root.glob("*.txt")):
+    if chapter_text_paths(root):
         raise PublicationBlocked("unassigned_queue_files")
-    books = sorted((p for p in root.iterdir() if p.is_dir() and list(p.glob("*.txt"))), key=lambda p: p.name.casefold()) if root.is_dir() else []
+    books = sorted((p for p in root.iterdir() if chapter_text_paths(p)),
+                   key=lambda p: p.name.casefold()) if root.is_dir() else []
     if args.queue_book or args.book:
         choices = [p for p in books if p.name == (args.queue_book or args.book)]
         if len(choices) != 1:
@@ -1016,7 +1048,7 @@ def select_plan(args):
         folder = books[index]
     if folder.is_symlink() or folder.resolve().parent != root.resolve():
         raise PublicationBlocked("unsafe_queue_path")
-    files = list(folder.glob("*.txt"))
+    files = chapter_text_paths(folder)
     if any(p.is_symlink() for p in files):
         raise PublicationBlocked("unsafe_queue_file")
     files.sort(key=lambda p: (parse_chapter(p)["chapter_id"], p.name.casefold()))
@@ -1035,7 +1067,10 @@ def select_plan(args):
     if volume is not None:
         name = "一二三四五六七八九十"[volume - 1] if volume <= 10 else str(volume)
         destination /= f"第{name}卷"
-    archived_ids = {parse_chapter(p)["chapter_id"] for p in (Path(UPLOADED_DIR) / folder.name).rglob("*.txt")}
+    archived = chapter_text_paths(Path(UPLOADED_DIR) / folder.name, recursive=True)
+    if any(path.is_symlink() for path in archived):
+        raise PublicationBlocked("unsafe_archive_file")
+    archived_ids = {parse_chapter(path)["chapter_id"] for path in archived}
     if getattr(args, "plan", None) and getattr(args, "reconcile_only", False):
         return args.book or folder.name, files, destination, volume
     if archived_ids.intersection(ids[:count]):

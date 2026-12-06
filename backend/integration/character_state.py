@@ -111,6 +111,8 @@ def upsert_person(project, *, name, aliases=None, profile=None, origin="", perso
         item = doc["persons"].get(person) if person else (_find(doc, name) or None)
         if person and not item:
             raise KeyError("人物不存在")
+        if person and (named := _find(doc, name)) and named["id"] != person:
+            raise ValueError("名称已被其他人物使用，未合并")
         for alias in aliases:
             other = _find(doc, alias)
             if other and (not item or other["id"] != item["id"]):
@@ -178,8 +180,8 @@ def relate(project, *, source, target, kind, direction, chapter, event, quote, s
                "direction": direction, "chapter": int(chapter), "event": _text(event, 400),
                "evidence": {"sha256": sha256, "quote": _text(quote, 800)}, "created_at": bridge.now_iso()}
         for old in doc["relations"]:
-            if (old["source"], old["target"], old["kind"], old["chapter"], old["event"]) == \
-                    (row["source"], row["target"], row["kind"], row["chapter"], row["event"]):
+            if all(old.get(key) == row[key]
+                   for key in ("source", "target", "kind", "chapter", "event", "direction", "evidence")):
                 return {"status": "reused", "relation": old}
         doc["relations"].append(row)
         _commit(project, doc, "relation_added")

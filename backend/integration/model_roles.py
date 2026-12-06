@@ -1,6 +1,7 @@
 """Immutable per-run A–E routing. Credentials never enter model prompts."""
 import json
 import os
+import re
 import sys
 import copy
 from contextlib import contextmanager
@@ -11,6 +12,7 @@ from . import costs
 
 ROLES = {"A":"规划", "B":"初稿", "C":"润色", "D":"审查", "E":"执行"}
 RUN_CONFIG = ContextVar('novel_run_config', default=None)
+_CONFIG_ROOT = ContextVar('novel_config_root', default=None)
 
 
 @contextmanager
@@ -27,8 +29,19 @@ def execution_snapshot():
     finally:RUN_CONFIG.reset(token)
 
 
+@contextmanager
+def config_root(root):
+    token = _CONFIG_ROOT.set(Path(root))
+    try:
+        yield
+    finally:
+        _CONFIG_ROOT.reset(token)
+
+
 def config_path():
-    return Path(os.getenv("NOVEL_HELPER_AI_CONFIG", str(Path(__file__).resolve().parents[1]/"integration_data"/"ai_config.json")))
+    override = os.getenv("NOVEL_HELPER_AI_CONFIG")
+    root = _CONFIG_ROOT.get() or Path(os.getenv("NOVEL_HELPER_ROOT") or Path(__file__).resolve().parents[1])
+    return Path(override) if override else root / "integration_data" / "ai_config.json"
 
 
 def load_config():
@@ -122,12 +135,38 @@ def service(role, config=None, fallback=None):
 
 
 def secrets(config):
-    values=[config.get("api_key","")]
+    values = [config.get("api_key"), os.getenv("AI_API_KEY")]
     for item in config.get("roles",{}).values():
         if isinstance(item,dict):values.append(item.get("api_key",""))
     for item in config.get('providers', {}).values():
         if isinstance(item, dict):values.append(item.get('api_key', ''))
-    return [v for v in values if isinstance(v,str) and v]
+    return [value for value in values if isinstance(value, str) and value]
+
+
+def redact_credentials(value, credentials):
+    keys = sorted({key for key in credentials if isinstance(key, str) and key},
+                  key=lambda key: (-len(key), key))
+    if not keys:
+        return value
+    return _redact_output(value, re.compile("|".join(map(re.escape, keys))))
+
+
+def _redact_output(value, pattern):
+    if isinstance(value, str):
+        return pattern.sub("[redacted]", value)
+    if isinstance(value, list):
+        return [_redact_output(item, pattern) for item in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            clean_key = pattern.sub("[redacted]", key)
+            if clean_key in result:
+                raise ValueError("模型返回的结构化字段在脱敏后冲突")
+            result[clean_key] = _redact_output(item, pattern)
+        return result
+    if type(value) in (int, float) and pattern.fullmatch(str(value)):
+        return "[redacted]"
+    return value
 
 
 class RoleRouter:
@@ -156,9 +195,18 @@ def _prompt_text(value,limit,config):
     from .resource_policy import public as resource_policy
     return value if resource_policy(config)['provider_managed_tokens'] else value[:limit]
 
-GATE_TIMEOUT = max(30, int(os.getenv("NOVEL_HELPER_GATE_TIMEOUT", "300")))
-GATE_MAX_TOKENS = max(256, int(os.getenv("NOVEL_HELPER_GATE_TOKENS", "8192")))
-GATE_MEMORY_CHARS = max(0, int(os.getenv("NOVEL_HELPER_GATE_MEMORY_CHARS", "12000")))
+
+def _gate_setting(name, default, minimum):
+    value = os.getenv(name)
+    try:
+        return max(minimum, int(value)) if value is not None else default
+    except ValueError:
+        return default
+
+
+GATE_TIMEOUT = _gate_setting("NOVEL_HELPER_GATE_TIMEOUT", 300, 30)
+GATE_MAX_TOKENS = _gate_setting("NOVEL_HELPER_GATE_TOKENS", 8192, 256)
+GATE_MEMORY_CHARS = _gate_setting("NOVEL_HELPER_GATE_MEMORY_CHARS", 12000, 0)
 
 
 class _OutputBudgetExceeded(ValueError):
@@ -195,15 +243,13 @@ async def _json_chat(role, prompt, config, budget, timeout, response_format, rea
     if isinstance(metadata, dict) and metadata.get('finish_reason') == 'length':
         # 不能对“已付费但被截断”的响应重复原样请求：由 json_call 升预算后重试。
         raise _OutputBudgetExceeded(budget)
-    for secret in secrets(config):
-        raw = str(raw).replace(secret, "[redacted]")
     text = str(raw or "").strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
     if not text:
         raise ValueError('模型返回空内容')
     result = json.loads(text)
     if not isinstance(result, dict):
         raise ValueError('模型返回的不是 JSON 对象')
-    return result
+    return redact_credentials(result, secrets(config))
 
 
 async def json_call(role,prompt,config=None,max_tokens=6000,timeout=120,response_format=None,reasoning_effort=None):

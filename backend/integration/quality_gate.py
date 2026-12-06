@@ -36,9 +36,10 @@ def judge(review, config=None, body=None, project=None):
 
     `body` 给出时并入本地文风定位（local_style）：只作并列证据，不改变模型结论与门槛判定。
     """
-    parsed = (review or {}).get("quality") if isinstance(review, dict) else None
-    computed = score.compute(parsed if parsed is not None else (review or {}).get("raw_review", ""), values(config))
-    verdict = (review or {}).get("review_decision") if isinstance(review, dict) else None
+    review = review if isinstance(review, dict) else {}
+    parsed = review.get("quality")
+    computed = score.compute(parsed if parsed is not None else review.get("raw_review", ""), values(config))
+    verdict = review.get("review_decision")
     reasons, failures, restricted = [], [], []
     if computed["blocking"]:
         reasons.append("blocking_issue")
@@ -75,7 +76,7 @@ def judge(review, config=None, body=None, project=None):
                  "advisory_only": found["advisory_only"], "skipped": False}
     reader_advice = {"count": 0, "cards": [], "skipped": True}
     if project is not None:
-        chapter = (review or {}).get("chapter") if isinstance(review, dict) else None
+        chapter = review.get("chapter")
         if isinstance(chapter, int) and chapter > 0:
             from . import observation
             cards = observation.active_cards(project, chapter, work_id=observation.current_work_id(project))
@@ -202,7 +203,7 @@ def history(project, chapter):
             doc["path"] = str(path)
             records.append(doc)
     records.sort(key=lambda item: (item.get("sequence", 0) if type(item.get("sequence", 0)) is int else 0,
-                                  item.get("created_at", "")), reverse=True)
+                                  str(item.get("created_at") or "")), reverse=True)
     return records
 
 
@@ -229,11 +230,21 @@ def status(project, chapter, record=None, body_sha256=None, contract_hash=None, 
     if not record:
         return {"valid": False, "stale_reason": "no_report", "recompute_only": False}
     raw, digest = _current_digests(project, chapter)
-    if body_sha256 is None:
-        body_sha256 = raw
+    recorded_digest = record.get("body_sha256")
+    if not isinstance(recorded_digest, str) or not recorded_digest:
+        return {"valid": False, "stale_reason": "body_unbound", "recompute_only": False}
     bound = {value for value in (raw, digest, body_sha256) if value}
-    if bound and record.get("body_sha256") and record["body_sha256"] not in bound:
+    if not bound:
+        return {"valid": False, "stale_reason": "body_missing", "recompute_only": False}
+    if recorded_digest not in bound:
         return {"valid": False, "stale_reason": "body_changed", "recompute_only": False}
+    recorded_version = record.get("version_id")
+    if isinstance(recorded_version, str) and recorded_version.startswith("ver_"):
+        from . import chapter_versions
+
+        current = chapter_versions.current_version(project, chapter) or {}
+        if current.get("version_id") != recorded_version:
+            return {"valid": False, "stale_reason": "version_changed", "recompute_only": False}
     if contract_hash is None:
         try:
             from . import bridge
@@ -257,7 +268,9 @@ def public_report(project, chapter, config=None):
     record = latest(project, chapter)
     if not record:
         return {"chapter_id": int(chapter), "report": None, "status": {"valid": False, "stale_reason": "no_report"}}
-    review = record.get("review") or {}
+    review = record.get("review")
+    if not isinstance(review, dict):
+        review = {}
     # 永远按当前配置重算：报告的分数是证据，能否通过由现在的门槛决定。
     result = judge(review, config)
     computed = result.get("computed") or {}

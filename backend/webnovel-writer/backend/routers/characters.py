@@ -1,4 +1,4 @@
- 
+
 """角色管理 API - 查看和编辑角色库中的角色文件"""
 
 import json
@@ -16,10 +16,32 @@ class CharacterUpdate(BaseModel):
 
 
 def _setting_file(root: Path, path: str) -> Path:
-    file_path = (root / path).resolve()
-    if not file_path.is_relative_to((root / "设定集").resolve()):
+    if not path or "\0" in path:
+        raise HTTPException(status_code=400, detail="无效的文件路径")
+    raw_path = root / path
+    if raw_path.is_symlink():
+        raise HTTPException(status_code=403, detail="拒绝访问符号链接文件")
+    settings_root = (root / "设定集").resolve()
+    file_path = raw_path.resolve()
+    if not file_path.is_relative_to(settings_root):
         raise HTTPException(status_code=403, detail="无权访问此文件")
     return file_path
+
+
+def _validate_character_name(name: str) -> str:
+    """严格校验角色名，禁止路径分隔符、.. 与控制字符。"""
+    cleaned = (name or "").strip()
+    if (
+        not cleaned
+        or len(cleaned) > 100
+        or "\0" in cleaned
+        or ".." in cleaned
+        or re.search(r'[\\/:*?"<>|]', cleaned)
+        or Path(cleaned).name != cleaned
+        or cleaned.rstrip(" .") != cleaned
+    ):
+        raise HTTPException(status_code=400, detail="无效的角色名")
+    return cleaned
 
 
 def _normalize_name(value: str) -> str:
@@ -80,7 +102,7 @@ async def list_characters(root: Path = Depends(get_project_root)):
     """获取世界观设定库列表（角色/宝物/功法/势力/地点）"""
     settings_dir = root / "设定集"
     char_lib = settings_dir / "角色库"
-    
+
     result = {
         "实时状态": None,
         "主角卡": None,
@@ -93,7 +115,7 @@ async def list_characters(root: Path = Depends(get_project_root)):
         "势力库": [],
         "地点库": []
     }
-    
+
     # 读取实时状态文件
     status_file = settings_dir / "实时状态.md"
     if status_file.exists():
@@ -111,7 +133,7 @@ async def list_characters(root: Path = Depends(get_project_root)):
             "path": str(protagonist_file.relative_to(root)),
             "size": protagonist_file.stat().st_size
         }
-    
+
     # 读取角色库
     if char_lib.exists():
         # 读取活跃角色表
@@ -122,7 +144,7 @@ async def list_characters(root: Path = Depends(get_project_root)):
                 "path": str(roster_file.relative_to(root)),
                 "size": roster_file.stat().st_size
             }
-        
+
         # 读取各角色分类目录
         for category in ["主要角色", "次要角色", "反派角色"]:
             cat_dir = char_lib / category
@@ -133,7 +155,7 @@ async def list_characters(root: Path = Depends(get_project_root)):
                         "path": str(f.relative_to(root)),
                         "size": f.stat().st_size
                     })
-    
+
     # 读取其他设定库（兼容旧目录“物品库”）
     lib_mapping = {
         "宝物库": ["宝物库", "物品库"],
@@ -157,7 +179,7 @@ async def list_characters(root: Path = Depends(get_project_root)):
                     "path": str(f.relative_to(root)),
                     "size": f.stat().st_size
                 })
-    
+
     total = sum(len(v) for _, v in result.items() if isinstance(v, list))
     total += sum(1 for k in ["实时状态", "主角卡", "活跃角色表"] if result.get(k))
     return {"categories": result, "total": total}
@@ -166,13 +188,10 @@ async def list_characters(root: Path = Depends(get_project_root)):
 async def get_character_file(path: str, root: Path = Depends(get_project_root)):
     """读取角色文件内容"""
     file_path = _setting_file(root, path)
-    
+
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="文件不存在")
-    
-    if not str(file_path).startswith(str(root / "设定集")):
-        raise HTTPException(status_code=403, detail="无权访问此文件")
-    
+
     return {
         "name": file_path.stem,
         "path": path,
@@ -183,13 +202,10 @@ async def get_character_file(path: str, root: Path = Depends(get_project_root)):
 async def update_character_file(path: str, data: CharacterUpdate, root: Path = Depends(get_project_root)):
     """更新角色文件内容"""
     file_path = _setting_file(root, path)
-    
-    if not str(file_path).startswith(str(root / "设定集")):
-        raise HTTPException(status_code=403, detail="无权修改此文件")
-    
+
     file_path.parent.mkdir(parents=True, exist_ok=True)
     file_path.write_text(data.content, encoding="utf-8")
-    
+
     return {"success": True, "path": path}
 
 @router.post("/create")
@@ -204,14 +220,14 @@ async def create_character(
 
     if not name.strip() or re.search(r'[\\/:*?"<>|]', name) or name.rstrip(" .") != name:
         raise HTTPException(status_code=400, detail="无效的角色名")
-    
+
     char_dir = root / "设定集" / "角色库" / category
     char_dir.mkdir(parents=True, exist_ok=True)
-    
+
     file_path = char_dir / f"{name}.md"
     if file_path.exists():
         raise HTTPException(status_code=400, detail="角色已存在")
-    
+
     template = f"""# {name}
 
 ## 基本信息
@@ -238,7 +254,7 @@ async def create_character(
 *手动创建*
 """
     file_path.write_text(template, encoding="utf-8")
-    
+
     return {
         "success": True,
         "path": str(file_path.relative_to(root)),
@@ -248,6 +264,7 @@ async def create_character(
 @router.get("/profile")
 async def get_character_profile(name: str, root: Path = Depends(get_project_root)):
     """获取角色详细档案，包括关联的宝物、势力、功法"""
+    safe_name = _validate_character_name(name)
     settings_dir = root / "设定集"
     char_lib = settings_dir / "角色库"
     protagonist_name = _extract_protagonist_name(root, settings_dir)
@@ -255,13 +272,19 @@ async def get_character_profile(name: str, root: Path = Depends(get_project_root
     # 1. 找到角色文件并读取内容（精确 + 容错匹配）
     char_content = None
     char_category = None
-    resolved_name = name
+    resolved_name = safe_name
     category_dirs = ["主要角色", "次要角色", "反派角色"]
 
-    # 精确匹配
+    # 精确匹配（强制边界断言 + 拒绝符号链接）
     for category in category_dirs:
-        f = char_lib / category / f"{name}.md"
-        if f.exists():
+        cat_dir = (char_lib / category).resolve()
+        raw_f = char_lib / category / f"{safe_name}.md"
+        if raw_f.is_symlink():
+            raise HTTPException(status_code=403, detail="拒绝访问符号链接文件")
+        f = raw_f.resolve()
+        if not f.is_relative_to(cat_dir):
+            raise HTTPException(status_code=403, detail="无权访问此文件")
+        if f.is_file():
             char_content = f.read_text(encoding="utf-8")
             char_category = category
             resolved_name = f.stem
@@ -545,19 +568,16 @@ async def get_relationships(root: Path = Depends(get_project_root)):
 async def delete_character(path: str, root: Path = Depends(get_project_root)):
     """删除角色文件"""
     file_path = _setting_file(root, path)
-    
-    if not str(file_path).startswith(str(root / "设定集")):
-        raise HTTPException(status_code=403, detail="无权删除此文件")
-    
-    if "活跃角色.md" in path:
+
+    if file_path.name == "活跃角色.md":
         raise HTTPException(status_code=403, detail="不能删除活跃角色表")
-    if path.endswith("主角卡.md"):
+    if file_path.name == "主角卡.md":
         raise HTTPException(status_code=403, detail="不能删除主角卡")
-    if path.endswith("实时状态.md"):
+    if file_path.name == "实时状态.md":
         raise HTTPException(status_code=403, detail="不能删除实时状态")
-    
+
     if file_path.exists():
         file_path.unlink()
         return {"success": True}
-    
+
     raise HTTPException(status_code=404, detail="文件不存在")

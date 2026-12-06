@@ -2,7 +2,10 @@
 import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
+from threading import Event
+from unittest.mock import patch
 
 from integration import style_profile, style_stats, studio
 from integration import writer_runner as writer
@@ -43,6 +46,13 @@ class StyleStatsTests(unittest.TestCase):
     def test_summary_marks_program_statistics(self):
         rows = style_stats.summary(style_stats.statistics(SAMPLE_A))
         self.assertTrue(any("程序统计" in row for row in rows))
+
+    def test_excerpt_uses_same_line_endings_as_sample_plan(self):
+        text = "开头。\r\n" * 19000 + "最后一句。\r\n"
+        plan = style_stats.sample_plan(text)
+        last = next(segment for segment, entry in zip(style_stats.excerpt(text, plan), plan)
+                    if entry["label"] == "结尾")
+        self.assertTrue(last.endswith("最后一句。\n"))
 
 
 class StyleProfileTests(unittest.TestCase):
@@ -97,6 +107,75 @@ class StyleProfileTests(unittest.TestCase):
     def test_invalid_strength_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "0 到 100"):
             style_profile.options(self.project, strength=101)
+
+    def test_strength_zero_is_reported_consistently(self):
+        record = studio.upload(self.project, "样本.txt", SAMPLE_A.encode())
+        style_profile.after_learn(self.project, record["id"], guide="短句。")
+        style_profile.options(self.project, strength=0)
+        self.assertEqual(style_profile.public(self.project)["strength"], 0)
+        self.assertIn("参考强度 0/100", style_profile.public(self.project)["instruction"])
+
+    def test_author_overrides_reach_writing_prompt_without_learned_samples(self):
+        style_profile.options(self.project, overrides={"语言": "对话克制"})
+        self.assertIn("语言：对话克制", studio.brief_service().load_guidance(self.project))
+        style_profile.options(self.project, enabled=False)
+        self.assertNotIn("对话克制", studio.brief_service().load_guidance(self.project))
+
+    def test_crlf_sample_can_be_learned_without_changing_its_identity(self):
+        raw = SAMPLE_A.replace("\n", "\r\n").encode()
+        record = studio.upload(self.project, "样本.txt", raw)
+        with patch.object(studio.roles, "load_config", return_value={}), \
+                patch.object(studio.roles, "connection", return_value={"base_url": "fixture", "model": "stub"}), \
+                patch.object(studio.roles, "json_call", side_effect=[
+                    {"analysis": "短句推进。"}, {"guide": "保留留白。", "brief": {"style": "短句"}}]):
+            result = studio.learn(self.project, record["id"], 1)
+        sample = self.project / ".webnovel" / "samples" / f"{record['id']}.txt"
+        self.assertEqual(sample.read_bytes(), raw)
+        self.assertEqual(result["status"], "learned")
+        self.assertEqual(result["sample"]["sha256"], record["sha256"])
+
+    def test_rebuild_does_not_keep_identity_or_guide_for_changed_sample_bytes(self):
+        record = studio.upload(self.project, "样本.txt", SAMPLE_A.encode())
+        style_profile.after_learn(self.project, record["id"], guide="旧样本技法。")
+        sample = self.project / ".webnovel" / "samples" / f"{record['id']}.txt"
+        sample.write_text(SAMPLE_B, encoding="utf-8")
+
+        rebuilt = style_profile.rebuild(self.project)
+
+        self.assertNotIn(record["id"], rebuilt["samples"])
+        self.assertNotIn("旧样本技法", style_profile.effective(self.project)["guide"])
+
+    def test_profile_edit_does_not_discard_a_concurrent_learning_result(self):
+        record = studio.upload(self.project, "样本.txt", SAMPLE_A.encode())
+        editing, resume, learning = Event(), Event(), Event()
+        read = style_profile.read
+
+        def pause_when_reading(project):
+            doc = read(project)
+            if not editing.is_set():
+                editing.set()
+                self.assertTrue(resume.wait(5))
+            return doc
+
+        def learn():
+            learning.set()
+            style_profile.after_learn(self.project, record["id"], guide="写完的技法。")
+
+        with patch.object(style_profile, "read", side_effect=pause_when_reading), \
+                ThreadPoolExecutor(max_workers=2) as workers:
+            first = workers.submit(style_profile.options, self.project, strength=82)
+            self.assertTrue(editing.wait(5))
+            second = workers.submit(learn)
+            try:
+                self.assertTrue(learning.wait(5))
+                wait([second], timeout=0.5)
+            finally:
+                resume.set()
+            first.result(timeout=5)
+            second.result(timeout=5)
+        final = style_profile.effective(self.project)
+        self.assertEqual(final["strength"], 82)
+        self.assertEqual(final["guide"], "写完的技法。")
 
     def test_merged_statistics_are_weighted_by_characters(self):
         first = studio.upload(self.project, "a.txt", SAMPLE_A.encode("utf-8"))

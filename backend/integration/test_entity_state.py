@@ -72,6 +72,16 @@ class EntityStateTest(unittest.TestCase):
         es.record_item(self.project, entity="刀", holder="影卫", chapter=2, quote=Q, sha256=SHA[2],
                        event="林砚猜测刀在影卫手里", status="guess", discovery="inferred")
         self.assertEqual(es.holder_at(self.project, "刀", 3)["confidence"], "guess")
+        self.assertIn("猜测，未证实", es.holder_rows(self.project, 3)[0])
+
+    def test_confirming_a_guess_with_the_same_evidence_upgrades_confidence(self):
+        event = {"entity": "钥匙", "holder": "林砚", "chapter": 1, "quote": Q, "sha256": SHA[1],
+                 "knowers": ["林砚"], "event": "收下钥匙"}
+        es.record_item(self.project, **event, status="guess")
+        self.assertEqual(es.record_item(self.project, **event, status="confirmed")["status"], "saved")
+        self.assertEqual(es.holder_at(self.project, "钥匙", 2)["confidence"], "confirmed")
+        self.assertEqual(es.item_knowledge(self.project, "林砚", "钥匙", 2)["confidence"], "confirmed")
+        self.assertNotIn("猜测", es.holder_rows(self.project, 2)[0])
 
     def test_omniscient_narration_is_not_character_knowledge(self):
         es.record_item(self.project, entity="黄铜钥匙", holder="林砚", chapter=1, quote=Q, sha256=SHA[1],

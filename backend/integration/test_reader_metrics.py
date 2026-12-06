@@ -85,12 +85,20 @@ class ReaderMetricsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             rm.parse_csv("x" * (rm.MAX_BYTES + 1))
 
+    def test_csv_keeps_quoted_commas_and_physical_line_numbers(self):
+        payload = "\n" + HEADER + "\n" + row(source='"export, original\nsecond line"') + "\n" + row()
+        parsed = rm.parse_csv(payload)
+        self.assertEqual(parsed["rows"][0]["source"], "export, original\nsecond line")
+        self.assertEqual([item["_line"] for item in parsed["rows"]], ["4", "6"])
+        with self.assertRaisesRegex(ValueError, "重复列名"):
+            rm.parse_csv(HEADER.rstrip() + ",source\n")
+
     # --- 行校验 -------------------------------------------------------------
     def test_zero_and_unknown_are_different(self):
         zero = rm.normalize_row({
             "platform": "fanqie", "work_id": "b", "chapter_id": "3", "metric": "comments",
             "window_start": "2026-11-01", "window_end": "2026-11-02",
-            "observed_at": "2026-11-03T00:00:00Z", "value": "0", "unit": "count",
+            "observed_at": "2026-11-03T00:00:00Z", "value": 0, "unit": "count",
             "denominator": "", "source": "manual",
         })
         self.assertEqual(zero["value"], 0)
@@ -117,6 +125,8 @@ class ReaderMetricsTest(unittest.TestCase):
             ("window_end", "2026-10-31"),
             ("source", ""),
             ("chapter_id", "十二"),
+            ("chapter_id", "0"),
+            ("observed_at", "0001-01-01T00:00:00+08:00"),
             ("unit", "count"),
         ]
         for field, value in cases:
@@ -206,6 +216,25 @@ class ReaderMetricsTest(unittest.TestCase):
             rm.commit(self.project, token=plan["token"])
         self.assertIn("数据在这期间变了", str(ctx.exception))
 
+    def test_preview_tokens_keep_independent_confirmations(self):
+        mixed = rm.preview(self.project, rm.parse_csv(csv(row(), row(chapter=2, value="")))["rows"])
+        clean = rm.preview(self.project, rm.parse_csv(csv(row()))["rows"])
+        self.assertNotEqual(mixed["token"], clean["token"])
+        with self.assertRaisesRegex(ValueError, "整批未写入"):
+            rm.commit(self.project, token=mixed["token"])
+        self.assertEqual(rm.commit(self.project, token=clean["token"])["added"], 1)
+
+    def test_duplicates_and_conflicts_are_detected_within_the_same_file(self):
+        parsed = rm.parse_csv(csv(row(), row(), row(value="71")))
+        plan = rm.preview(self.project, parsed["rows"])
+        self.assertEqual(plan["counts"]["valid"], 1)
+        self.assertEqual(plan["counts"]["duplicate"], 1)
+        self.assertEqual(plan["counts"]["rejected"], 1)
+        with self.assertRaises(ValueError):
+            rm.commit(self.project, token=plan["token"])
+        self.assertEqual(rm.commit(self.project, token=plan["token"], allow_partial=True)["added"], 1)
+        self.assertEqual(rm.rows_for(self.project)[0]["value"], 62.5)
+
     def test_preview_stages_plan_but_writes_no_observation(self):
         plan = rm.preview(self.project, rm.parse_csv(csv(row()))["rows"], work_id="demo-book")
         self.assertEqual(rm.rows_for(self.project), [])
@@ -220,6 +249,7 @@ class ReaderMetricsTest(unittest.TestCase):
         self.assertEqual(traced["batch"]["id"], result["batch"])
         self.assertEqual(traced["caliber_version"], rm.CALIBER_VERSION)
         self.assertEqual(traced["batch"]["filename"], "a.csv")
+        self.assertEqual(traced["row"]["source_line"], 2)
         with self.assertRaises(ValueError):
             rm.trace(self.project, "nope")
 
@@ -280,6 +310,17 @@ class ReaderMetricsTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["value"], 62.5)
         self.assertEqual(rows[0]["batch"], first["batch"])
+
+    def test_removed_middle_batch_cannot_be_restored_by_a_later_undo(self):
+        _, first = self.import_rows(row(value="62"))
+        _, middle = self.import_rows(row(value="66"))
+        _, last = self.import_rows(row(value="70"))
+        rm.remove_batch(self.project, middle["batch"])
+        self.assertEqual(rm.rows_for(self.project)[0]["value"], 70)
+        rm.remove_batch(self.project, last["batch"])
+        restored = rm.rows_for(self.project)[0]
+        self.assertEqual(restored["value"], 62)
+        self.assertEqual(restored["batch"], first["batch"])
 
     # --- 评论 ---------------------------------------------------------------
     def test_comments_are_sanitized_and_flagged(self):

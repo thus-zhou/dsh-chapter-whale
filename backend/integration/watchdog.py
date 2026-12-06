@@ -56,14 +56,25 @@ def manager_health(port):
     try:
         opener = build_opener(ProxyHandler({}))
         with opener.open(f"http://127.0.0.1:{port}/api/health", timeout=HEALTH_TIMEOUT) as response:
-            return json.load(response)
+            value = json.load(response)
+            return value if isinstance(value, dict) else None
     except (OSError, ValueError):
         return None
 
 
-def manager_ready(port):
-    health = manager_health(port)
-    return bool(health) and health.get("service") == run_description.SERVICE_NAME
+def _manager_matches(health, *, root=None, pid=None):
+    if not health or health.get("service") != run_description.SERVICE_NAME:
+        return False
+    if pid is not None and (type(health.get("pid")) is not int or health["pid"] != pid):
+        return False
+    observed_root = health.get("root")
+    return root is None or (isinstance(observed_root, str) and bool(observed_root)
+                            and run_description.normalize_path(observed_root)
+                            == run_description.normalize_path(root))
+
+
+def manager_ready(port, *, root=None, pid=None):
+    return _manager_matches(manager_health(port), root=root, pid=pid)
 
 
 def port_in_use(port):
@@ -118,10 +129,10 @@ def start_manager(root, port, python=""):
         err.close()
     deadline = time.monotonic() + START_TIMEOUT
     while time.monotonic() < deadline:
-        if manager_ready(port):
-            return {"pid": child.pid, "port": port, "python": python}
         if child.poll() is not None:
             raise RuntimeError(f"管理服务启动后立即退出（退出码 {child.returncode}），请检查 {log_dir} 下的日志")
+        if manager_ready(port, root=root, pid=child.pid):
+            return {"pid": child.pid, "port": port, "python": python}
         time.sleep(.5)
     raise RuntimeError("管理服务启动后未通过健康检查，请看 integration_data/logs 下的日志")
 
@@ -160,9 +171,8 @@ def check(root=None, port=None, mode=None):
             _write_state(status="error", reason=verdict["kind"], message=verdict["message"],
                          port=port, mode=mode, service={})
             raise RuntimeError(verdict["message"])
-        healthy = bool(health) and health.get("service") == run_description.SERVICE_NAME
         started = None
-        if not healthy:
+        if not _manager_matches(health):
             if port_in_use(port):
                 message = f"{port} 端口已有服务但健康检查未通过；保留现有进程，未盲目改端口"
                 _write_state(status="error", reason="port_conflict", message=message,
@@ -173,8 +183,13 @@ def check(root=None, port=None, mode=None):
                 return _write_state(status="waiting_for_host", reason="host_owned_manager",
                                     message=message, port=port, mode=mode, service={})
             started = start_manager(root, port, service_python(root, description))
+            health = manager_health(port)
+            if not _manager_matches(health, root=root, pid=started["pid"]):
+                message = "无法确认刚启动的管理服务，已暂停恢复逐章执行器"
+                _write_state(status="error", reason="manager_identity_lost", message=message,
+                             port=port, mode=mode, service={})
+                raise RuntimeError(message)
 
-        health = manager_health(port) or {}
         description = run_description.describe(
             root, mode=mode, owner="plugin" if mode == "dsh_managed" else "watchdog",
             port=port, health=health, python=service_python(root, description),

@@ -143,6 +143,22 @@ class ResolverTests(unittest.TestCase):
 
 
 class CodecRuntimeTests(unittest.TestCase):
+    @unittest.skipUnless(WINDOWS, 'DPAPI 仅在 Windows 上可用')
+    def test_codec_round_trips_at_plaintext_size_limit(self):
+        from integration import credential_codec
+
+        sample = b'x' * credential_codec.MAX_INPUT
+        encrypted = codec_call('encrypt', sample)
+        self.assertEqual(encrypted.returncode, 0)
+        self.assertGreater(len(encrypted.stdout), credential_codec.MAX_INPUT)
+        decrypted = codec_call('decrypt', encrypted.stdout)
+        self.assertEqual(decrypted.returncode, 0)
+        self.assertEqual(digest_of(decrypted.stdout), digest_of(sample))
+
+        oversized = codec_call('encrypt', sample + b'x')
+        self.assertNotEqual(oversized.returncode, 0)
+        self.assertEqual(len(oversized.stdout), 0)
+
     def test_credential_runtime_pins_running_interpreter_and_neighbour_script(self):
         if not WINDOWS:
             self.skipTest('DPAPI 仅在 Windows 上可用')
@@ -168,8 +184,10 @@ class CodecRuntimeTests(unittest.TestCase):
     def test_non_windows_keeps_the_unsupported_boundary(self):
         if WINDOWS:
             self.skipTest('仅在非 Windows 上验证不支持边界')
-        with self.assertRaises(ValueError):
-            ofm_runtime.ensure_started()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(ofm_runtime, 'DATA', Path(tmp)):
+                with self.assertRaises(ValueError):
+                    ofm_runtime.ensure_started()
 
 
 class CredentialRoundTripTests(unittest.TestCase):
@@ -277,6 +295,21 @@ class StartupOrderTests(unittest.TestCase):
         self.assertTrue(spawned and spawned[-1][-1] == 'probe', spawned)
         self.assertFalse((self.root / 'ofm-control.json').exists())
         self.assertFalse((self.root / 'ofm-home' / 'channel-credentials.json').exists())
+
+    def test_listener_owner_probe_accepts_the_configured_desktop_runtime_path(self):
+        executable = self.root / "trusted desktop runtime.exe"
+        executable.touch()
+        with patch.dict(os.environ, {"NOVEL_HELPER_NODE": "",
+                                    "NOVEL_HELPER_NODE_ELECTRON": str(executable)}), \
+                patch.object(ofm_runtime.subprocess, "run",
+                             return_value=subprocess.CompletedProcess([], 0)) as run:
+            ofm_runtime._verify_windows_listener(1234, 18900)
+        command = run.call_args.args[0][-1]
+        self.assertIn("$known -notcontains $p.ExecutablePath", command)
+        self.assertIn("$_.OwningProcess -eq 1234", command)
+        self.assertIn("$_.LocalAddress -eq '127.0.0.1'", command)
+        trusted = json.loads(run.call_args.kwargs["env"]["NOVEL_HELPER_OFM_EXPECTED_RUNTIMES"])
+        self.assertEqual(trusted, [str(executable.resolve())])
 
 
 if __name__ == '__main__':

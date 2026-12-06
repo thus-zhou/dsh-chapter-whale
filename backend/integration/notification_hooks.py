@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -58,8 +59,7 @@ def on_run_finished(job_id: str, job: Dict[str, Any], record: Dict[str, Any]) ->
         mode = str(record.get("publication_mode") or job.get("publication_mode") or "draft_only")
         if status not in {"success", "needs_revision", "blocked", "failed", "metadata_pending", "waiting"}:
             return summary
-        db = connection()
-        try:
+        with closing(connection()) as db, notifications._transaction(db, immediate=True):
             recipients = [item for item in notifications.list_recipients(db)
                           if item.get("enabled", True)]
             payload = {
@@ -116,8 +116,6 @@ def on_run_finished(job_id: str, job: Dict[str, Any], record: Dict[str, Any]) ->
                 summary["queued"] += len(rows)
             summary["state"] = "recorded"
             return summary
-        finally:
-            db.close()
     except Exception as exc:  # noqa: BLE001 - 通知失败绝不回滚章节
         summary["state"] = "failed"
         summary["error"] = notifications.redact_error(f"{type(exc).__name__}: {exc}")
@@ -127,20 +125,15 @@ def on_run_finished(job_id: str, job: Dict[str, Any], record: Dict[str, Any]) ->
 def resolve(job_id: str, note: str = "") -> List[Dict[str, Any]]:
     """作者手动恢复后关闭该任务打开的 incident，并投递恢复事件。"""
     resolved: List[Dict[str, Any]] = []
-    db = connection()
-    try:
+    with closing(connection()) as db, notifications._transaction(db, immediate=True):
         recipients = [item for item in notifications.list_recipients(db) if item.get("enabled", True)]
-        for incident in notifications.list_incidents(db, status="open", limit=100):
-            if incident.get("job_id") != job_id:
-                continue
+        for incident in notifications.list_incidents(db, status="open", limit=None, job_id=job_id):
             result = notifications.resolve_incident(db, incident["id"], note=note)
             if result.get("resolved"):
                 notifications.enqueue(db, incident["id"], EVENT_RESOLVED,
-                                      {"reason": note[:400], "job_id": job_id}, recipients,
+                                      {}, recipients,
                                       store_without_recipients=True)
             resolved.append(result)
-    finally:
-        db.close()
     return resolved
 
 

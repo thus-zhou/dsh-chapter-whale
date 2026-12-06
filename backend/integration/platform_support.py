@@ -158,6 +158,8 @@ def _manifest_fields(manifest):
 
 def verify_manifest(manifest, *, expect_target=None, archive_name=""):
     """清单自洽性检查：必填字段、平台、架构、归档名一致。"""
+    if not isinstance(manifest, dict):
+        return {"ok": False, "target": "", "problems": ["manifest_not_object"]}
     problems = []
     missing = _manifest_fields(manifest or {})
     for key in missing:
@@ -276,6 +278,8 @@ def verify_archive(path, *, expect_target=None):
             problems.append(f"manifest_unreadable:{error}")
     check = verify_manifest(manifest, expect_target=expect_target, archive_name=path.name)
     problems.extend(check["problems"])
+    if not isinstance(manifest, dict):
+        manifest = {}
     target = check["target"] or str(expect_target or "")
     payload = {name: data for name, data in members.items() if name not in manifests}
     files, aggregate = _payload_digest(payload)

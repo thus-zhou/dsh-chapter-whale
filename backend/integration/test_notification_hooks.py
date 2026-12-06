@@ -108,6 +108,76 @@ class NotificationHookTest(unittest.TestCase):
         self.assertEqual(summary["state"], "failed")
         self.assertIn("磁盘只读", summary["error"])
 
+    def test_failed_enqueue_does_not_leave_an_incident_without_outbox_recovery(self):
+        record = self.record(status='blocked')
+        with patch.object(notifications, 'enqueue', side_effect=OSError('outbox unavailable')):
+            self.assertEqual(hooks.on_run_finished('tide', self.job, record)['state'], 'failed')
+        db = hooks.connection()
+        try:
+            self.assertEqual(notifications.list_incidents(db), [])
+            notifications.add_recipient(db, 'https://hooks.example.com/chapter-whale', 'synthetic')
+            self.assertEqual(hooks.on_run_finished('tide', self.job, record)['queued'], 1)
+            with patch.object(notifications, 'enqueue', side_effect=OSError('outbox unavailable')):
+                with self.assertRaises(OSError):
+                    hooks.resolve('tide')
+            self.assertEqual(len(notifications.list_incidents(db, status='open')), 1)
+            self.assertTrue(hooks.resolve('tide')[0]['resolved'])
+            self.assertEqual(len(notifications.list_outbox(db)), 2)
+        finally:
+            db.close()
+
+    def test_resolution_note_stays_in_local_incident(self):
+        hooks.on_run_finished("tide", self.job, self.record(status="blocked"))
+        note = f"已检查 {self.root / 'private-book'}"
+        hooks.resolve("tide", note=note)
+
+        db = hooks.connection()
+        try:
+            [incident] = notifications.list_incidents(db)
+            self.assertEqual(incident["payload"]["resolution_note"], note)
+            [event] = [item for item in notifications.list_events(db)
+                       if item["event_type"] == "incident.resolved"]
+            self.assertEqual(event["payload"]["reason"], "故障已恢复")
+            self.assertNotIn(note, event["payload"].values())
+        finally:
+            db.close()
+
+    def test_legacy_resolution_payload_is_cleaned_before_send(self):
+        db = hooks.connection()
+        try:
+            recipient = notifications.add_recipient(db, "https://hooks.example.com/chapter-whale")
+            hooks.on_run_finished("tide", self.job, self.record(status="blocked"))
+            hooks.resolve("tide")
+            [event] = [item for item in notifications.list_events(db)
+                       if item["event_type"] == "incident.resolved"]
+            [row] = [item for item in notifications.list_outbox(db)
+                     if item["event_id"] == event["event_id"]]
+            note = f"旧版保留的备注 {self.root / 'private-book'}"
+            legacy = {**event["payload"], "reason": note, "resolution_note": note}
+            db.execute("UPDATE events SET payload = ? WHERE event_id = ?",
+                       (json.dumps(legacy, ensure_ascii=False), event["event_id"]))
+
+            with patch.object(notifications, "_send", return_value={"status": 204}) as send:
+                result = notifications.deliver(db, row, recipient["id"])
+            self.assertEqual(result["state"], "sent")
+            body = send.call_args.args[2]["body"]
+            self.assertEqual(body["reason"], "故障已恢复")
+            self.assertNotIn("resolution_note", body)
+            self.assertNotIn(note, body.values())
+        finally:
+            db.close()
+
+    def test_resolution_finds_the_job_beyond_the_latest_global_incidents(self):
+        db = hooks.connection()
+        try:
+            notifications.open_incident(db, 'job.paused', 'tide', 'project', 'book', {})
+            for number in range(100):
+                notifications.open_incident(db, 'job.paused', f'other-{number}', 'project', 'book', {})
+            self.assertTrue(hooks.resolve('tide')[0]['resolved'])
+            self.assertEqual(len(notifications.list_incidents(db, status='open', limit=None)), 100)
+        finally:
+            db.close()
+
     def test_metadata_pending_records_paused_event(self):
         summary = hooks.on_run_finished("tide", self.job,
             self.record(status="metadata_pending", next_action="补同步当前正文"))

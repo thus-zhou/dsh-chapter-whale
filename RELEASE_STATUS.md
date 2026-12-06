@@ -1,4 +1,18 @@
-# 码章鲸 0.7.5 验证与发布记录
+# 码章鲸验证与发布记录
+
+## 0.8.0 候选版本
+
+[PR #4](https://github.com/thus-zhou/dsh-chapter-whale/pull/4) 的候选版本为 `0.8.0`（本版本严格作为 `0.8.0` 发布），功能和修复见 [更新日志](CHANGELOG.md)。源码清单包含 `1189` 个受管后端文件（完整清单共 `3442` 项），`buildId` 为 `283365ac73efbb2c08eebdf5871be17dc5f4cdaf71dce92289934e2909fe1fa4`。
+
+- **干净源码门禁（`node scripts/check-release.mjs --local`）**：`1189` 个文件与清单一致，跳过 `2253` 个缺席 `runtime` 项，`buildId` 复算一致。
+- **Node / 面板与宿主桥契约（`npm test`）**：共 `225` 项，`224 pass / 0 fail / 1 skipped`（Windows 11，POSIX-only 用例跳过）。
+- **发行与文档回归（`node --test scripts/test-release-fix.mjs`）**：共 `8` 项，`7 pass / 0 fail / 1 skipped`。
+- **后端集成层（`python -B -X utf8 -m unittest discover -s backend/integration -t backend`）**：共 `1721` 项，全部通过（`0 fail / 0 error / 24 skipped`）。
+- **后端管理层（`python -B -X utf8 -m unittest discover -s backend/manager -t backend`）**：共 `290` 项，全部通过（`0 fail / 0 error / 1 skipped`）。
+
+Windows 轻量包安装 `0.8.0` 的后端代码，并复用已发布的 [v0.7.0 固定 Python 与浏览器运行时](https://github.com/thus-zhou/dsh-chapter-whale/releases/tag/v0.7.0)。公开渠道与 `market/*` 清单当前保留已发布的 `0.7.5`，待 `0.8.0` GitHub Release 与 npm 发布完成后同步。
+
+## 0.7.5 已发布版本
 
 0.7.5 在 `feat/v0.7.5` 分支完成对 0.7.4 用户反馈 9 大问题的修复、界面四工作区收敛、免费渠道自愈与「最多 2 次自动审查转人工复核」闭环重构。逐项修复和回归证据见 [复测记录](docs/retest-0.7.5.md)，行为变更见 [更新日志](CHANGELOG.md)。
 
@@ -9,11 +23,11 @@ Windows 轻量插件复用 [v0.7.0 固定 Python 与浏览器运行时](https://
 - **Node / 面板与宿主桥契约（`npm test`）**：共 125 项，`109 pass / 0 fail / 16 skipped`（Linux；Windows/macOS 条件用例跳过）。
 - **后端集成层（`python -B -X utf8 -m unittest discover -s backend/integration -t backend`）**：共 `828` 项，全部通过（`0 fail / 0 error / 8 skipped`）。
 - **后端管理层（`python -B -X utf8 -m unittest discover -s backend/manager -t backend`）**：共 `187` 项，全部通过（`0 fail / 0 error`）。
-- **干净源码门禁（`node scripts/check-release.mjs --local`）**：1168 个文件通过，跳过 2253 个缺席 runtime 项，buildId `9f1cc34920fe1c62b5579e0b3e3e5d9708df20ed728b49a21290cc38e4625e2a`。
-- **完整包门禁（HEAD 源码 + 真实 v0.7.0 runtime）**：3421 个文件全部通过，`downloadRuntime()` 用真实归档字节复现成功。
+- **干净源码门禁（`node scripts/check-release.mjs --local`）**：1189 个文件通过，跳过 2253 个缺席 runtime 项，buildId `c083e97a720615efa8f0b9ce135de7b9e9675f45ca6509ff5e73ba3eaa4a50b2`。
+- **完整包门禁（HEAD 源码 + 真实 v0.7.0 runtime）**：3442 个文件全部通过，`downloadRuntime()` 用真实归档字节复现成功。
 
-> `--local` 的 1168 与完整包的 3421 不是同一个口径；前者不校验缺席的 runtime 项，不能单独证明运行时归档对齐。
-> `buildId` 覆盖 `backend/` 与 `runtime/` 受管文件（3421 项），不包含 `client.js`、`index.js`、`managed-runtime.mjs` 等根入口；这些文件由客户端/宿主契约测试覆盖。
+> `--local` 的 1189 与完整包的 3442 不是同一个口径；前者不校验缺席的 runtime 项，不能单独证明运行时归档对齐。
+> `buildId` 覆盖 `backend/` 与 `runtime/` 受管文件（3442 项），不包含 `client.js`、`index.js`、`managed-runtime.mjs` 等根入口；这些文件由客户端/宿主契约测试覆盖。
 
 ## 公开发布与 CI 验证状态
 

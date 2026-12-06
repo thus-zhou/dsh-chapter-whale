@@ -110,6 +110,20 @@ class ContinuityCase(unittest.TestCase):
         self.assertIn("无法保证绝对无影响", report["unknown"])
         self.assertEqual(len(memory.read(self.root)["items"]), 1)
 
+    def test_removed_chapter_invalidates_foreshadow_evidence(self):
+        item = self._foreshadow()
+        continuity.transition(self.root, item['id'], self._revision(), 'resolved', chapter=1,
+                              quote='他把怀表停在七点二十。', sha256=self.sha1)
+        continuity.build_index(self.root)
+        (self.root / '正文' / '第1章-测试.md').unlink()
+        self.assertIn('source_stale', [row['kind'] for row in continuity.conflicts(self.root)])
+        impact = continuity.impact(self.root)
+        self.assertEqual(impact['removed'], [1])
+        self.assertEqual(impact['affected'], 1)
+        rebuilt = continuity.rebuild(self.root)
+        self.assertTrue(rebuilt['needs_review'])
+        self.assertEqual([row['id'] for row in rebuilt['stale']], [item['id']])
+
     def test_rebuild_marks_stale_without_deleting(self):
         item = self._foreshadow()
         continuity.transition(self.root, item["id"], self._revision(), "planted", chapter=1,

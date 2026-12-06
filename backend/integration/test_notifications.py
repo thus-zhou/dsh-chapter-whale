@@ -13,6 +13,7 @@ import tempfile
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 try:
     from integration import notifications
@@ -113,6 +114,16 @@ class NotificationTestCase(unittest.TestCase):
         self.db = notifications.connect(self.path)
         self.addCleanup(self.db.close)
         self.sleeper = NoSleep()
+        resolver = patch.object(socket, "getaddrinfo", side_effect=self.fixture_addresses)
+        resolver.start()
+        self.addCleanup(resolver.stop)
+
+    @staticmethod
+    def fixture_addresses(host, *_args, **_kwargs):
+        address = {"hooks.example.com": "93.184.216.34", "127.0.0.1": "127.0.0.1"}.get(host)
+        if address is None:
+            raise socket.gaierror(socket.EAI_NONAME, "unknown fixture host")
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, 0))]
 
     # ------------------------------------------------------------------ #
     # 便捷构造
@@ -256,14 +267,22 @@ class NotificationTestCase(unittest.TestCase):
         self.assertEqual(notifications.list_events(self.db)[0]["sent_count"], 1)
 
     def test_accepted_codes_mark_sent(self):
-        """只有 200/201/202 才算送达。"""
+        """成功状态包含常见的 204 空响应，不能把它重新排队。"""
         recipient = self.make_recipient()
-        for index, status in enumerate((200, 201, 202)):
+        for index, status in enumerate((200, 201, 202, 204, 205)):
             row = self.queue(recipient, dedupe_key=f"accepted-{status}")
             result = self.deliver(row, recipient["id"], FakeOpener(FakeResponse(status)), seconds=10 + index)
             self.assertEqual(result["state"], "sent")
             self.assertEqual(result["response_code"], status)
             self.assertIsNotNone(result["sent_at"])
+
+    def test_invalid_recipient_ports_and_addresses_are_rejected(self):
+        for url in ("https://hooks.example.com:0/hook", "https://hooks.example.com:65536/hook",
+                    "https://hooks.example.com:bad/hook", "https://[not-an-ip]/hook"):
+            with self.subTest(url=url), self.assertRaises(notifications.UnsafeTarget):
+                notifications.add_recipient(self.db, url)
+        self.assertEqual(notifications.list_recipients(self.db), [])
+        self.assertEqual(notifications.mask_url("https://[not-an-ip]/hook"), "••••")
 
     def test_throttle_honours_retry_after_seconds(self):
         """429 按 Retry-After 秒数安排下一次尝试。"""
@@ -286,6 +305,45 @@ class NotificationTestCase(unittest.TestCase):
         self.assertEqual(notifications.parse_retry_after("999999", at(0)), 86400.0)
         self.assertEqual(notifications.parse_retry_after("not-a-date", at(0)), None)
         self.assertEqual(notifications.parse_retry_after("", at(0)), None)
+
+    def test_malformed_retry_after_falls_back_to_normal_backoff(self):
+        recipient = self.make_recipient()
+        invalid = ("²", "Fri, 31 Dec 9999 23:59:59 -0100")
+        for index, header in enumerate(invalid):
+            with self.subTest(header=header):
+                row = self.queue(recipient, dedupe_key=f"invalid-retry-after-{index}")
+                response = FakeResponse(429, headers={"Retry-After": header})
+                result = self.deliver(row, recipient["id"], FakeOpener(response), seconds=10)
+                self.assertEqual(result["state"], "pending")
+                self.assertGreater(offset(result["next_attempt_at"]), 10)
+                self.assertTrue(response.closed)
+
+    def test_long_retry_after_is_capped_without_losing_successful_delivery(self):
+        self.assertEqual(notifications.parse_retry_after("9" * 5000, at(0)), 86400.0)
+        self.assertEqual(notifications.parse_retry_after("0" * 5000 + "5", at(0)), 5.0)
+        recipient = self.make_recipient()
+        row = self.queue(recipient)
+        response = FakeResponse(204, headers={"Retry-After": "²"})
+        result = self.deliver(row, recipient["id"], FakeOpener(response), seconds=10)
+        self.assertEqual(result["state"], "sent")
+
+    def test_retry_after_wait_starts_when_response_is_received(self):
+        recipient = self.make_recipient()
+        row = self.queue(recipient)
+        clock = [at(10)]
+        original_now = notifications._now
+
+        def current_time(value=None):
+            return clock[0] if value is None else original_now(value)
+
+        def respond(_request, _timeout):
+            clock[0] = at(20)
+            return FakeResponse(429, headers={"Retry-After": "5"})
+
+        with patch.object(notifications, "_now", side_effect=current_time):
+            result = notifications.deliver(self.db, row, recipient["id"], opener=FakeOpener(respond))
+        self.assertEqual(result["state"], "pending")
+        self.assertEqual(offset(result["next_attempt_at"]), 25)
 
     def test_server_error_backoff_grows_and_caps(self):
         """5xx 为临时失败：2**attempts 秒退避，带 0..20% 抖动，封顶 1 小时。"""
@@ -466,14 +524,91 @@ class NotificationTestCase(unittest.TestCase):
         self.assertEqual([item["id"] for item in reclaimed], [row["id"]])
         self.assertEqual(reclaimed[0]["lease_owner"], "worker-b")
 
-        # 崩溃在“已发出”之后：attempts>0 的过期租约只能转 unknown
+        # 本次租约已经开始投递，因此过期后转人工核对。
         self.db.execute(
-            "UPDATE outbox SET state = 'leased', attempts = 1, lease_owner = 'worker-c', lease_until = ?"
+            "UPDATE outbox SET state = 'leased', attempts = 1, lease_started = 1,"
+            " lease_owner = 'worker-c', lease_until = ?"
             " WHERE id = ?",
             (notifications._iso(at(20)), row["id"]),
         )
         self.assertEqual(notifications.claim(self.db, "worker-d", now=at(200)), [])
         self.assertEqual(notifications.list_outbox(self.db, state="unknown")[0]["id"], row["id"])
+
+    def test_reclaimed_lease_skips_old_worker(self):
+        recipient = self.make_recipient()
+        self.queue(recipient)
+        [original] = notifications.claim(self.db, "worker-a", lease_seconds=5, now=at(10))
+        [replacement] = notifications.claim(self.db, "worker-b", now=at(20))
+        opener = FakeOpener()
+
+        skipped = self.deliver(original, recipient["id"], opener, seconds=21)
+        self.assertTrue(skipped.get("skipped"))
+        self.assertEqual(skipped["lease_owner"], "worker-b")
+        self.assertEqual(opener.calls, [])
+        self.assertEqual(self.deliver(replacement, recipient["id"], opener, seconds=22)["state"], "sent")
+        self.assertEqual(len(opener.calls), 1)
+
+    def test_unused_retry_lease_can_be_reclaimed(self):
+        recipient = self.make_recipient()
+        row = self.queue(recipient)
+        pending = self.deliver(row, recipient["id"], FakeOpener(FakeResponse(500)), seconds=10)
+        moment = offset(pending["next_attempt_at"])
+        [retry] = notifications.claim(self.db, "worker-a", lease_seconds=5, now=at(moment))
+        self.assertEqual(retry["attempts"], 1)
+        reclaimed = notifications.claim(self.db, "worker-b", now=at(moment + 6))
+        self.assertEqual([item["id"] for item in reclaimed], [row["id"]])
+        self.assertEqual(reclaimed[0]["attempts"], 1)
+
+    def test_inflight_lease_cannot_start_a_second_delivery(self):
+        recipient = self.make_recipient()
+        self.queue(recipient)
+        [claimed] = notifications.claim(self.db, "worker-a", now=at(10))
+        second_opener = FakeOpener()
+        duplicates = []
+
+        def first_request(_request, _timeout):
+            duplicates.append(self.deliver(claimed, recipient["id"], second_opener, seconds=12))
+            return FakeResponse(200)
+
+        final = self.deliver(claimed, recipient["id"], FakeOpener(first_request), seconds=11)
+        self.assertTrue(duplicates[0].get("skipped"))
+        self.assertEqual(second_opener.calls, [])
+        self.assertEqual(final["attempts"], 1)
+        self.assertEqual(final["state"], "sent")
+
+    def test_late_delivery_does_not_override_manual_result(self):
+        recipient = self.make_recipient()
+        pending = self.queue(recipient)
+
+        def confirm_failed(_request, _timeout):
+            notifications.mark_unknown(self.db, pending["id"], now=at(12))
+            notifications.resolve_unknown(self.db, pending["id"], "failed", note="人工复核", now=at(13))
+            return FakeResponse(200)
+
+        summary = notifications.run_once(self.db, "worker-a", opener=FakeOpener(confirm_failed), now=at(11))
+        self.assertEqual(summary, {"sent": 0, "retry": 0, "dead": 0, "unknown": 0})
+        [current] = notifications.list_outbox(self.db)
+        self.assertEqual(current["state"], "failed")
+        self.assertEqual(current["last_error"], "人工复核")
+        self.assertEqual(notifications.list_events(self.db)[0]["delivery_state"], "failed")
+
+    def test_upgrade_keeps_legacy_inflight_delivery_unknown(self):
+        recipient = self.make_recipient()
+        self.queue(recipient)
+        [claimed] = notifications.claim(self.db, "legacy-worker", lease_seconds=5, now=at(10))
+        columns = {item["name"] for item in self.db.execute("PRAGMA table_info(outbox)")}
+        if "lease_started" in columns:
+            self.db.execute("ALTER TABLE outbox DROP COLUMN lease_started")
+        self.db.execute("UPDATE outbox SET attempts = 1 WHERE id = ?", (claimed["id"],))
+        newer = notifications.connect(self.path)
+        self.addCleanup(newer.close)
+
+        columns = {item["name"] for item in newer.execute("PRAGMA table_info(outbox)")}
+        self.assertIn("lease_started", columns)
+        self.assertEqual(notifications.claim(newer, "worker-b", now=at(20)), [])
+        [current] = notifications.list_outbox(newer)
+        self.assertEqual(current["state"], "unknown")
+        self.assertEqual(current["attempts"], 1)
 
     # ------------------------------------------------------------------ #
     # 载荷脱敏
@@ -695,6 +830,16 @@ class NotificationTestCase(unittest.TestCase):
         self.assertEqual(result["state"], "dead")
         self.assertEqual(len(opener.calls), 1)
         self.assertIn("https", result["last_error"])
+
+    def test_malformed_redirect_stops_without_retrying_or_following(self):
+        recipient = self.make_recipient()
+        for index, location in enumerate(("https://hooks.example.com:65536/next", "https://[not-an-ip]/next")):
+            with self.subTest(location=location):
+                row = self.queue(recipient, dedupe_key=f"invalid-redirect-{index}")
+                opener = FakeOpener(FakeResponse(307, headers={"Location": location}))
+                result = self.deliver(row, recipient["id"], opener, seconds=10 + index)
+                self.assertEqual(result["state"], "dead")
+                self.assertEqual(len(opener.calls), 1)
 
     def test_redirect_chain_is_capped(self):
         """最多跟随 3 跳，第 4 个重定向落 dead。"""

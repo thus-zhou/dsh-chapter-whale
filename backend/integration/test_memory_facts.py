@@ -117,6 +117,42 @@ class FactsCase(unittest.TestCase):
         self.assertEqual(items[0]["claim"], "body_fact")
         self.assertEqual(items[0]["valid_from"], 1)
 
+    def test_unchanged_fact_is_rebound_after_body_edit_and_legacy_loss(self):
+        for legacy_loss in (False, True):
+            with self.subTest(legacy_loss=legacy_loss), TemporaryDirectory() as folder:
+                project = Path(folder)
+                (project / "正文").mkdir()
+                source = project / "正文" / "第1章-测试.md"
+                source.write_text(BODY, encoding="utf-8", newline="\n")
+                mem.save_candidates(project, 1, self._candidates())
+                self.assertEqual(mem.commit_candidates(project, 1)["added"], 1)
+                source.write_text(BODY + "\n补写一段。\n", encoding="utf-8", newline="\n")
+                new_hash = mem.current_digest(project, 1)
+                path = Path(mem.save_candidates(project, 1, self._candidates())["path"])
+                if legacy_loss:
+                    doc = mem.read(project)
+                    doc["chapters"]["1"].update(sha256=new_hash, facts=0)
+                    bridge.write_json_atomic(mem._path(project), doc)
+                    candidates = json.loads(path.read_text(encoding="utf-8"))
+                    candidates["state"] = "committed"
+                    bridge.write_json_atomic(path, candidates)
+                self.assertEqual(mem.commit_candidates(project, 1)["added"], 1)
+                self.assertEqual(mem.commit_candidates(project, 1)["status"], "reused")
+                view = mem.public(project)
+                self.assertEqual(view["chapters"]["1"]["facts"], 1)
+                self.assertEqual([item["source"]["sha256"] for item in view["items"]
+                                  if item["freshness"] == "current"], [new_hash])
+
+    def test_context_truncation_markers_fit_in_the_budget(self):
+        self._write([_legacy_item(self.sha, content="长" * 800)])
+        with mock.patch.object(mem, "entity_block", return_value="物" * 600), \
+                mock.patch.object(mem, "reader_advice_block", return_value="评" * 600):
+            result = mem.context(self.root, "B", 3, budget=250, names=[])
+        self.assertLessEqual(len(result["text"]), 250)
+        self.assertIn("物品与事件因上下文预算被截断", result["text"])
+        self.assertEqual(result["omitted_breakdown"]["budget"], 1)
+        self.assertTrue({"entity_state", "reader_advice"} <= {row["reason"] for row in result["restricted"]})
+
     def test_interrupted_commit_is_recoverable(self):
         mem.save_candidates(self.root, 1, self._candidates(), self.sha)
         (self.root / "正文" / "第1章-测试.md").write_text(BODY + "\n新段落。\n", encoding="utf-8", newline="\n")

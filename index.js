@@ -19,7 +19,9 @@
  * to report state and spawns the manager the user configured.
  */
 import Schema from '@deepseek-ai/schemastery';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { Agent as HttpAgent, request as httpRequest } from 'node:http';
+import { Readable } from 'node:stream';
 import {
   closeSync,
   existsSync,
@@ -51,7 +53,9 @@ const DEFAULT_PORT = 18765;
 const PROBE_TIMEOUT_MS = 1800;
 const DEFAULT_START_TIMEOUT_MS = 75_000;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 180_000;
-const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024;
+// 审计 C-40：manager 的全局上限是 32MB；插件端保持同一数值，避免
+// 32–64MB 的上传先被代理接收、再被 manager 413。
+const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024;
 
 export const name = PLUGIN_ID;
 export const inject = ['tools'];
@@ -181,6 +185,17 @@ export function isLoopbackAuthority(authority) {
 }
 
 /**
+ * 审计 C-44 / P4-D05：Host 头可以被 LAN 客户端伪造成 127.0.0.1；真正的回环判定
+ * 必须看套接字的对端地址，缺少 remoteAddress 时按 fail-closed 拒绝。
+ */
+export function isLoopbackRemote(request) {
+  const address = request?.socket?.remoteAddress;
+  if (address === undefined || address === null || address === '') return false;
+  const normalized = String(address).replace(/^::ffff:/i, '');
+  return normalized === '127.0.0.1' || normalized === '::1';
+}
+
+/**
  * Gate 2: browser-originated requests must be same-origin with the Host header.
  * Non-browser clients (no Origin, no Sec-Fetch-Site) pass; they are local
  * processes that could reach the manager port directly anyway.
@@ -214,6 +229,77 @@ export function originProblem(headers, authority) {
 const WRITE_ROUTES = [
   'POST /api/projects',
   'POST /api/projects/create',
+  'POST /api/projects/:identity/chapters',
+  'DELETE /api/projects/:identity/chapters/:chapter',
+  'PUT /api/projects/:identity/chapters/:chapter',
+  'PUT /api/projects/:identity/chapters/:chapter/draft',
+  'DELETE /api/projects/:identity/chapters/:chapter/draft',
+  'POST /api/projects/:identity/chapters/:chapter/quick-check',
+  'POST /api/projects/:identity/chapters/:chapter/split',
+  'POST /api/projects/:identity/chapters/merge-tail',
+  'POST /api/projects/:identity/import-chapters',
+  'POST /api/projects/:identity/trash/:entry/restore',
+  'POST /api/projects/:identity/chapters/:chapter/author-confirm',
+  'POST /api/projects/:identity/chapters/:chapter/author-confirm/clear-quality-veto',
+  'DELETE /api/projects/:identity/chapters/:chapter/author-confirm',
+  'POST /api/projects/:identity/chapters/:chapter/sync-memory',
+  'PUT /api/projects/:identity/outline/files/:filename',
+  'POST /api/projects/:identity/outline/files',
+  'PUT /api/projects/:identity/outline/meta',
+  'PUT /api/projects/:identity/lore/files/:filename',
+  'POST /api/projects/:identity/backup',
+  'POST /api/projects/:identity/rollback/export-legacy',
+  'POST /api/projects/:identity/chapters/:chapter/annotations',
+  'PATCH /api/projects/:identity/chapters/:chapter/annotations/:annotation',
+  'DELETE /api/projects/:identity/chapters/:chapter/annotations/:annotation',
+  'POST /api/projects/:identity/chapters/:chapter/annotations/run',
+  'POST /api/projects/:identity/chapters/:chapter/annotations/:annotation/followup',
+  'POST /api/projects/:identity/chapters/:chapter/revision/apply-hunks',
+  'POST /api/projects/:identity/chapters/:chapter/revision/reject-hunks',
+  'POST /api/projects/:identity/chapters/:chapter/revision/undo-apply',
+  'POST /api/chief/messages',
+  'POST /api/projects/:identity/chief/messages',
+  'POST /api/projects/:identity/chief/topics',
+  'POST /api/projects/:identity/chief/directives',
+  'POST /api/projects/:identity/chief/route',
+  'POST /api/projects/:identity/chief/commands',
+  'POST /api/projects/:identity/approvals/:approval/resolve',
+  'POST /api/projects/:identity/approvals/:approval/capability',
+  'POST /api/projects/:identity/approvals/:approval/recreate',
+  'POST /api/projects/:identity/costs/resolve-gaps',
+  'POST /api/projects/:identity/directives/:directive/amend',
+  'POST /api/projects/:identity/directives/:directive/amendments/:amendment/evaluate',
+  'POST /api/projects/:identity/directives/:directive/amendments/:amendment/release',
+  'POST /api/projects/:identity/directives/:directive/cancel',
+  'POST /api/projects/:identity/tasks/:task/retry',
+  'POST /api/projects/:identity/automation/pause',
+  'POST /api/system/ai/pause',
+  'POST /api/projects/:identity/world-state/facts',
+  'POST /api/projects/:identity/book-directives/scan',
+  'POST /api/projects/:identity/book-directives/:directive/execute',
+  'POST /api/projects/:identity/directives/:directive/resume',
+  'POST /api/projects/:identity/world/facts',
+  'POST /api/projects/:identity/world/facts/:fact/ignore',
+  'POST /api/projects/:identity/world/facts/:fact/confirm',
+  'POST /api/projects/:identity/world/facts/:fact/reject',
+  'POST /api/projects/:identity/world/cards',
+  'POST /api/projects/:identity/world/extract',
+  'POST /api/projects/:identity/world/causal-scan',
+  'POST /api/projects/:identity/world/exemptions',
+  'POST /api/projects/:identity/tasks',
+  'POST /api/projects/:identity/tasks/claim',
+  'POST /api/projects/:identity/tasks/pause',
+  'POST /api/projects/:identity/tasks/resume',
+  'POST /api/projects/:identity/tasks/recover',
+  'POST /api/projects/:identity/tasks/:task/renew',
+  'POST /api/projects/:identity/tasks/:task/commit',
+  'POST /api/projects/:identity/tasks/:task/complete',
+  'POST /api/projects/:identity/tasks/:task/fail',
+  'POST /api/projects/:identity/quality/:chapter/review',
+  'POST /api/projects/:identity/diagnostics/gc',
+  'POST /api/projects/:identity/diagnostics/export',
+  'POST /api/projects/:identity/diagnostics/heal',
+  'POST /api/system/diagnostics/recover',
   'POST /api/projects/:identity/creative/chat',
   'POST /api/projects/:identity/creative/expand',
   'PUT /api/projects/:identity/creative',
@@ -299,7 +385,6 @@ const WRITE_ROUTES = [
   'POST /api/ai/test',
   'POST /api/ai/roles/:role/test',
   'POST /api/ai/roles/test',
-  'GET /api/ai/providers',
   'POST /api/ai/providers',
   'PUT /api/ai/providers/:identity',
   'DELETE /api/ai/providers/:identity',
@@ -309,15 +394,11 @@ const WRITE_ROUTES = [
   'PUT /api/ai/bindings',
   'POST /api/ai/providers/migrate',
   'POST /api/ai/providers/dsh/import',
-  'GET /api/ai/free-channels',
   'POST /api/ai/free-channels/scan',
   'POST /api/ai/free-channels/import',
-  'GET /api/ai/role-checks',
   'PUT /api/settings',
   'PUT /api/costs/pricing',
-  'GET /api/free-model/status',
   'POST /api/free-model/start',
-  'GET /api/free-model/summary',
   'POST /api/free-model/refresh',
   'POST /api/free-model/rpc',
   'PUT /api/free-model/pool',
@@ -339,6 +420,16 @@ function routeMatches(route, method, segments) {
   }
   return true;
 }
+
+const AUTHOR_ROUTES = [
+  '/api/chief/messages',
+  '/api/projects/:identity/chief/messages',
+  '/api/projects/:identity/approvals/:approval/resolve',
+  '/api/projects/:identity/approvals/:approval/capability',
+  '/api/projects/:identity/approvals/:approval/recreate',
+  '/api/projects/:identity/costs/resolve-gaps',
+  '/api/projects/:identity/chapters/:chapter/author-confirm/clear-quality-veto',
+].map((path) => ({ method: 'POST', segments: path.split('/').filter(Boolean) }));
 
 /**
  * @returns whether `method path` is a whitelisted mutation of the manager.
@@ -364,6 +455,7 @@ const SAFE_METHODS = new Set(['GET', 'HEAD']);
 export function parseTarget(rawTarget) {
   const raw = String(rawTarget || '/');
   if (!raw.startsWith(`${ROUTE}/`) && raw !== ROUTE) return { error: 'outside-route' };
+  if (raw.includes('#') || /[\r\n\0]/.test(raw)) return { error: 'invalid-target' };
   const queryAt = raw.indexOf('?');
   const pathname = queryAt === -1 ? raw : raw.slice(0, queryAt);
   const search = queryAt === -1 ? '' : raw.slice(queryAt);
@@ -384,7 +476,7 @@ export function parseTarget(rawTarget) {
   if (segments.some((part) => part === '' || part === '.' || part === '..')) {
     return { error: 'dot-segment' };
   }
-  if (segments.some((part) => part.includes('%') || part.includes('?'))) {
+  if (segments.some((part) => part.includes('%') || part.includes('?') || part.includes('#'))) {
     return { error: 'encoded-separator' };
   }
   return { segments, search, suffix };
@@ -523,7 +615,7 @@ function ownsService(pid, health, config) {
   return spawnedMeta.healthPid === pid;
 }
 
-function terminateSpawnedTree(child, healthPid) {
+function terminateSpawnedTree(child, healthPid, sig = 'SIGTERM') {
   if (!child) return;
   if (process.platform === 'win32') {
     const pids = [child.pid];
@@ -548,17 +640,17 @@ function terminateSpawnedTree(child, healthPid) {
     return;
   }
   try {
-    process.kill(-child.pid, 'SIGTERM');
+    process.kill(-child.pid, sig);
   } catch {
     try {
-      child.kill('SIGTERM');
+      child.kill(sig);
     } catch {
       /* already exited */
     }
   }
   if (Number.isInteger(healthPid) && healthPid !== child.pid) {
     try {
-      process.kill(healthPid, 'SIGTERM');
+      process.kill(healthPid, sig);
     } catch {
       /* already exited */
     }
@@ -652,6 +744,10 @@ async function ensureStarted(config, signal) {
       // Do not leave a half-started detached worker behind: an aborted tool call
       // must not keep occupying the port until the full start timeout expires.
       terminateSpawnedTree(child, null);
+      if (spawnedChild === child) {
+        spawnedChild = null;
+        spawnedMeta = null;
+      }
       return { started: false, aborted: true, pid: child.pid };
     };
     while (Date.now() < deadline) {
@@ -691,6 +787,13 @@ async function ensureStarted(config, signal) {
     if (signal?.aborted) return abortedResult();
     const logs = lastSpawnedLog(config);
     const died = child.exitCode !== null;
+    if (!died) {
+      terminateSpawnedTree(child, null);
+      if (spawnedChild === child) {
+        spawnedChild = null;
+        spawnedMeta = null;
+      }
+    }
     return {
       started: false,
       pid: child.pid,
@@ -723,6 +826,15 @@ async function ensureStarted(config, signal) {
  */
 async function stopService(config, signal) {
   const state = await probe(config, signal);
+  if (state.foreign) {
+    return {
+      stopped: false,
+      running: true,
+      code: 'foreign-process',
+      pid: Number.isInteger(state.health?.pid) ? state.health.pid : null,
+      detail: state.error || '端口上的服务不属于当前工作区；插件不会停止其他工作区的服务',
+    };
+  }
   if (!state.running && !state.backendAlive) return { stopped: false, running: false, detail: '服务未在运行' };
   const pid = state.health?.pid;
   if (!Number.isInteger(pid)) {
@@ -760,11 +872,31 @@ async function stopService(config, signal) {
     }
     if (signal?.aborted) return { stopped: false, running: true, pid, aborted: true };
   }
+  if (process.platform !== 'win32') {
+    try {
+      terminateSpawnedTree(spawnedChild, pid, 'SIGKILL');
+    } catch {
+      /* already exited or cannot escalate */
+    }
+    const killDeadline = Date.now() + 2000;
+    while (Date.now() < killDeadline) {
+      await delay(200);
+      const afterKill = await probe(config, signal).catch(() => ({ running: true }));
+      if (!afterKill.running) {
+        if (spawnedChild) {
+          spawnedChild = null;
+          spawnedMeta = null;
+        }
+        return { stopped: true, running: false, pid, forced: true };
+      }
+      if (signal?.aborted) return { stopped: false, running: true, pid, aborted: true };
+    }
+  }
   return {
     stopped: false,
     running: true,
     pid,
-    error: `已发送 SIGTERM，但 ${Math.round(STOP_WAIT_MS / 1000)} 秒内仍未退出`,
+    error: `已发送 SIGTERM${process.platform !== 'win32' ? ' 并尝试 SIGKILL 兜底' : ''}，但 ${Math.round(STOP_WAIT_MS / 1000)} 秒内仍未退出`,
   };
 }
 
@@ -774,17 +906,45 @@ function readBody(request, limit) {
   return new Promise((done, fail) => {
     const chunks = [];
     let size = 0;
+    let tooLarge = false;
+    let ended = false;
+    let failed = false;
+    const abortRead = () => {
+      if (ended || failed) return;
+      failed = true;
+      fail(Object.assign(new Error('请求连接已中断'), { name: 'AbortError' }));
+    };
     request.on('data', (chunk) => {
+      if (failed) return;
       size += chunk.length;
       if (size > limit) {
-        fail(new Error(`请求体超过 ${Math.round(limit / 1024 / 1024)}MB`));
-        request.destroy();
+        // C-40 on Windows: rejecting and destroying while the client is still
+        // writing produces ECONNRESET before the 413 reaches it.  Keep
+        // consuming (without retaining bytes) and decide after 'end'; the
+        // caller then writes 413 with connection: close.
+        tooLarge = true;
+        chunks.length = 0;
         return;
       }
       chunks.push(chunk);
     });
-    request.on('end', () => done(Buffer.concat(chunks)));
-    request.on('error', fail);
+    request.on('end', () => {
+      ended = true;
+      if (failed) return;
+      if (tooLarge) {
+        failed = true;
+        fail(new Error(`请求体超过 ${Math.round(limit / 1024 / 1024)}MB`));
+      } else {
+        done(Buffer.concat(chunks));
+      }
+    });
+    request.on('aborted', abortRead);
+    request.on('close', abortRead);
+    request.on('error', (error) => {
+      if (failed) return;
+      failed = true;
+      fail(error);
+    });
   });
 }
 
@@ -802,49 +962,169 @@ function sendJson(response, status, value, extraHeaders) {
   response.end(body);
 }
 
+function requestOnSocket(url, options, body, verifiedSocket, authorToken) {
+  return new Promise((resolveRequest, reject) => {
+    const upstream = httpRequest(url, options, resolveRequest);
+    upstream.once('error', reject);
+    upstream.once('socket', (socket) => {
+      if (verifiedSocket && socket !== verifiedSocket) {
+        upstream.destroy(new Error('已核验的作者通道连接已关闭'));
+        return;
+      }
+      if (authorToken) upstream.setHeader('x-novel-author-token', authorToken);
+      upstream.end(body);
+    });
+  });
+}
+
+async function verifiedAuthorRequest(config, target, options, body, authorToken) {
+  const nonce = randomBytes(16).toString('hex');
+  const health = await requestOnSocket(`${baseUrl(config)}/api/health?author_probe=${nonce}`, {
+    agent: options.agent,
+    signal: AbortSignal.any([options.signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]),
+    headers: { accept: 'application/json' },
+  });
+  const socket = health.socket;
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of health) {
+    size += chunk.length;
+    if (size > 16 * 1024) throw new Error('作者通道健康响应过大');
+    chunks.push(chunk);
+  }
+  const status = health.statusCode === 200 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null;
+  const id = status?.startup_id;
+  const proof = createHmac('sha256', authorToken)
+    .update(`chapter-whale-author-probe-v1\n${id}\n${nonce}`).digest('hex');
+  if (!socket || socket.destroyed || status?.service !== 'novel-helper-manager'
+      || typeof id !== 'string' || !id || typeof status.root !== 'string'
+      || normalizePath(status.root) !== normalizePath(config.rootDir) || Number(status.port) !== config.port
+      || !tokenMatches(status.author_proof, proof)) {
+    throw new Error('作者通道未通过本地管理器核验');
+  }
+  const incoming = await requestOnSocket(target, options, body, socket, authorToken);
+  const withoutBody = [204, 205, 304].includes(incoming.statusCode);
+  if (withoutBody) incoming.resume();
+  return new Response(withoutBody ? null : Readable.toWeb(incoming), {
+    status: incoming.statusCode,
+    headers: incoming.headers,
+  });
+}
+
 async function forward(request, response, config, context, targetPath, search) {
   const method = (request.method || 'GET').toUpperCase();
-  const headers = { accept: 'application/json, text/plain, */*' };
+  const headers = { accept: request.headers.accept || 'application/json, text/plain, */*' };
   const contentType = request.headers['content-type'];
   if (contentType) headers['content-type'] = contentType;
+  // SSE reconnects carry Last-Event-ID; the manager replays events after it.
+  const lastEventId = request.headers['last-event-id'];
+  if (typeof lastEventId === 'string' && lastEventId) headers['last-event-id'] = lastEventId;
   // The manager refuses writes without its own marker. The marker is not a
   // credential: gate 4 already decided this exact method+path may mutate, and
   // gate 3 authenticated the caller. Only mutations carry it upstream.
-  if (!SAFE_METHODS.has(method)) headers['x-novel-helper'] = '1';
-
-  let body;
   if (!SAFE_METHODS.has(method)) {
-    try {
-      body = await readBody(request, config.maxBodyBytes);
-    } catch (error) {
-      const detail = String(error?.message || error || '读取请求体失败');
-      sendJson(response, detail.includes('超过') ? 413 : 400, { detail });
-      return;
-    }
+    headers['x-novel-helper'] = '1';
+  }
+  const authorRoute = AUTHOR_ROUTES.some((route) => routeMatches(route, method, context.segments));
+  const authorToken = authorRoute ? process.env.CHAPTER_WHALE_AUTHOR_TOKEN : null;
+  if (authorRoute) {
+    headers['x-novel-author'] = '1';
   }
 
+  // 审计 C-41：监听器必须在 await readBody 之前注册。Node 26 在请求体
+  // 读完时立即触发 request 'close'，旧实现注册太晚，客户端断开后上游仍跑。
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), config.upstreamTimeoutMs);
-  const abortAll = () => controller.abort();
-  request.once('close', abortAll);
+  const abortAll = () => {
+    if (!response.writableEnded) controller.abort();
+  };
+  request.once?.('aborted', abortAll);
+  response.once?.('close', abortAll);
+  let body;
+  let timer = null;
+  let authorAgent;
   try {
-    const upstream = await fetch(`${baseUrl(config)}${targetPath}${search}`, {
+    if (!SAFE_METHODS.has(method)) {
+      try {
+        body = await readBody(request, config.maxBodyBytes);
+      } catch (error) {
+        const detail = String(error?.message || error || '读取请求体失败');
+        const tooLarge = detail.includes('超过');
+        // 审计 C-40：先写 413 并结束响应，再关闭请求，客户端才会收到 JSON。
+        sendJson(response, tooLarge ? 413 : 400, { detail },
+          tooLarge ? { connection: 'close' } : undefined);
+        // The body has already been drained to 'end' for chunked uploads;
+        // do not destroy the socket here or Windows turns the 413 into RST.
+        return;
+      }
+    }
+
+    timer = setTimeout(() => controller.abort(), config.upstreamTimeoutMs);
+    const target = `${baseUrl(config)}${targetPath}${search}`;
+    if (authorToken) authorAgent = new HttpAgent({ keepAlive: true, maxSockets: 1, maxFreeSockets: 1 });
+    const upstream = authorAgent ? await verifiedAuthorRequest(config, target, {
+      method, headers, signal: controller.signal, agent: authorAgent,
+    }, body, authorToken) : await fetch(target, {
       method,
       headers,
       body,
       signal: controller.signal,
       redirect: 'manual',
     });
+    const upstreamType = String(upstream.headers.get('content-type') || '').toLowerCase();
+    // Event streams must never be buffered: a 40-second chapter preview would
+    // otherwise arrive as one blob after the upstream timeout.
+    if (upstream.status === 200 && upstreamType.includes('text/event-stream') && upstream.body) {
+      clearTimeout(timer);
+      response.writeHead(upstream.status, {
+        'content-type': upstream.headers.get('content-type') || 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        'cross-origin-resource-policy': 'same-origin',
+        'x-accel-buffering': 'no',
+        connection: 'keep-alive',
+        vary: 'origin',
+      });
+      if (typeof response.flushHeaders === 'function') response.flushHeaders();
+      const reader = upstream.body.getReader();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value || !value.byteLength) continue;
+          const chunk = Buffer.from(value);
+          if (!response.write(chunk)) {
+            await new Promise((resolveDrain) => {
+              const doneDrain = () => { response.off?.('drain', doneDrain); resolveDrain(); };
+              response.once?.('drain', doneDrain) || resolveDrain();
+              setTimeout(resolveDrain, 1000);
+            });
+          }
+        }
+      } catch (error) {
+        if (error?.name !== 'AbortError') {
+          try { response.write(`event: error\ndata: ${JSON.stringify({ detail: String(error?.message || error) })}\n\n`); } catch {}
+        }
+      } finally {
+        try { await reader.cancel(); } catch {}
+        response.end();
+      }
+      return;
+    }
     const buffer = Buffer.from(await upstream.arrayBuffer());
-    response.writeHead(upstream.status, {
-      'content-type': upstream.headers.get('content-type') || 'application/json; charset=utf-8',
-      'content-length': buffer.length,
+    const noBodyStatus = [204, 205, 304].includes(upstream.status);
+    const headersOut = {
       'cache-control': 'no-store',
       'x-content-type-options': 'nosniff',
       'cross-origin-resource-policy': 'same-origin',
       vary: 'origin',
-    });
-    response.end(method === 'HEAD' ? undefined : buffer);
+    };
+    if (!noBodyStatus) {
+      headersOut['content-type'] = upstream.headers.get('content-type') || 'application/json; charset=utf-8';
+      const upstreamLength = method === 'HEAD' ? upstream.headers.get('content-length') : null;
+      headersOut['content-length'] = upstreamLength ?? buffer.length;
+    }
+    response.writeHead(upstream.status, headersOut);
+    response.end(method === 'HEAD' || noBodyStatus ? undefined : buffer);
   } catch (error) {
     const aborted = error?.name === 'AbortError';
     sendJson(response, aborted ? 504 : 502, {
@@ -854,8 +1134,10 @@ async function forward(request, response, config, context, targetPath, search) {
       service_down: true,
     });
   } finally {
-    clearTimeout(timer);
-    request.off?.('close', abortAll);
+    if (timer) clearTimeout(timer);
+    authorAgent?.destroy();
+    request.off?.('aborted', abortAll);
+    response.off?.('close', abortAll);
   }
 }
 
@@ -882,6 +1164,10 @@ export function createHandler(config, token) {
       // No CORS is ever granted: a preflight fails, so a cross-origin page can
       // never attach the token header.
       sendJson(response, 403, { detail: '不允许跨站请求' });
+      return;
+    }
+    if (!isLoopbackRemote(request)) {
+      sendJson(response, 403, { detail: '只接受本机回环地址访问', code: 'loopback-remote-required' });
       return;
     }
     if (!isLoopbackAuthority(authority)) {
@@ -995,7 +1281,7 @@ export function createHandler(config, token) {
       try { await config.hostModels.sync((...args) => requestUpstream(config, ...args)); }
       catch { /* Manual providers remain accessible when the host catalog is unavailable. */ }
     } else if (method === 'POST' && config.hostModels && !config.hostModels.syncedProvider
-        && (/^\/api\/ai\/(test|roles\/)/.test(suffix) || /^\/api\/projects\/[^/]+\/(plan|generate|chapters\/\d+\/(polish|review|revision))/.test(suffix) || /^\/api\/jobs\/[^/]+\/run$/.test(suffix))) {
+        && (/^\/api\/ai\/(test|roles\/)/.test(suffix) || /^\/api\/projects\/[^/]+\/(plan|generate|stage|batches\/[^/]+\/resume|creative\/(chat|expand)|samples\/[^/]+\/learn|(style-profile|memory|continuity)\/rebuild|quality\/\d+\/review|chapters\/\d+\/(polish|review|revision|annotations\/run|annotations\/[^/]+\/followup|sync-memory)|chief\/messages|book-directives\/.*|tasks\/[^/]+\/retry|directives\/[^/]+\/amend|world-state\/facts)/.test(suffix) || /^\/api\/chief\/messages$/.test(suffix) || /^\/api\/jobs\/[^/]+\/(run|recover|approve)$/.test(suffix))) {
       try { await config.hostModels.sync((...args) => requestUpstream(config, ...args)); }
       catch { /* Keep explicit provider errors visible if host catalog is absent. */ }
     }
@@ -1089,21 +1375,32 @@ async function requestUpstream(config, method, path, body, signal) {
 }
 
 function assertToolPath(path, method) {
-  if (!path.startsWith('/api/')) throw new Error('path 必须以 /api/ 开头');
-  // Decode before judging, exactly like the HTTP bridge: `%2e%2e%2f` must not
-  // travel one segment deeper through the tool than it does through the panel.
-  let decoded = path;
+  if (typeof path !== 'string' || !path.startsWith('/api/')) throw new Error('path 必须以 /api/ 开头');
+  if (path.includes('#') || /[\r\n\0]/.test(path)) {
+    throw new Error('path 不允许包含片段标识、换行或空字节');
+  }
+  const queryAt = path.indexOf('?');
+  const pathname = queryAt === -1 ? path : path.slice(0, queryAt);
+  // Decode pathname only (never split '?' after decodeURIComponent, or `%3f`
+  // would truncate `/../` segments before validation while fetch still sends them).
+  let decoded;
   try {
-    decoded = decodeURIComponent(path);
+    decoded = decodeURIComponent(pathname);
   } catch {
     throw new Error('path 不是合法的 URL 编码');
   }
   if (decoded.includes('\\') || decoded.includes('\0')) {
     throw new Error('path 不允许包含反斜杠或空字节');
   }
-  const segments = decoded.split('?')[0].split('/').filter(Boolean);
+  if (!decoded.startsWith('/')) {
+    throw new Error('path 必须以 /api/ 开头');
+  }
+  const segments = decoded.split('/').slice(1);
   if (segments.some((part) => part === '.' || part === '..' || part === '')) {
     throw new Error('path 不允许包含上级目录引用或空段');
+  }
+  if (segments.some((part) => part.includes('%') || part.includes('?') || part.includes('#'))) {
+    throw new Error('path 不允许包含二次编码或查询分隔符');
   }
   if (method === 'GET') {
     if (!allowsRead(segments)) throw new Error(`不支持的读取路径：${path}`);
@@ -1312,6 +1609,7 @@ export const __internals = {
   parseTarget,
   originProblem,
   isLoopbackAuthority,
+  isLoopbackRemote,
   hostnameOf,
   redactService,
   ensureStarted,

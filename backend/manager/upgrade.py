@@ -19,6 +19,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from integration import writer_runner as writer
 
 
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    """P3-C16: 通过临时文件 + os.replace 原子恢复 maintenance.json。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{time.time_ns()}.tmp')
+    try:
+        with open(tmp, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def command_matches(pid, entry):
     if type(pid) is not int or pid <= 0 or pid == os.getpid():
         return False
@@ -117,7 +133,7 @@ def stop_idle(root, port, pid, startup_id, explicit_stop=False):
                 if previous is None:
                     maintenance.unlink(missing_ok=True)
                 else:
-                    maintenance.write_bytes(previous)
+                    _write_bytes_atomic(maintenance, previous)
 
 
 if __name__ == '__main__':

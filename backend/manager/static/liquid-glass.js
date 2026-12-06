@@ -14,7 +14,7 @@
 
   const HUBS = [
     { id: "work", label: "工作台", routes: ["dashboard"] },
-    { id: "studio", label: "创作室", routes: ["creative", "projects", "insights"] },
+    { id: "studio", label: "创作室", routes: ["creative", "workbench", "projects", "insights"] },
     { id: "publish", label: "发布与日更", routes: ["jobs", "queue", "accounts"] },
     { id: "system", label: "模型与系统", routes: ["ai", "logs", "costs", "diagnostics"] },
   ];
@@ -22,6 +22,7 @@
   const ROUTE_LABELS = {
     dashboard: "工作台",
     creative: "创作工作台",
+    workbench: "直写工作台",
     projects: "作品书架",
     insights: "记忆与洞察",
     queue: "发布队列",
@@ -744,11 +745,10 @@
     if (job) {
       try {
         const s = await getJson(`/api/jobs/${encodeURIComponent(job.id)}/schedule`);
-        const cap = s.capability || {};
         const st = s.settings || {};
         const reviewLen = Array.isArray(s.review) ? s.review.length : 0;
         const modeText = st.enabled
-          ? (cap.can_schedule ? "自动排期已证实" : "本地缓冲（平台能力待证实）")
+          ? (s.preview?.auto_allowed === true ? "自动排期已证实" : "本地缓冲（平台能力待证实）")
           : "未启用自动排期";
         const slotCount = Array.isArray(st.slots) ? st.slots.length : 0;
         const bufferText = st.target_days != null
@@ -794,9 +794,12 @@
     `;
   }
 
+  let precheckRequest = 0;
+
   async function loadStudioPrecheck() {
     const host = document.getElementById("cw-studio-precheck-card");
     if (!host) return;
+    const req = ++precheckRequest;
     const selected = () => document.getElementById("creative-project")?.value;
     const projId = selected();
     const proj = typeof projectById === "function" ? projectById(projId) : lastOverview.projects?.find((p) => p.id === projId);
@@ -812,7 +815,7 @@
     const pid = encodeURIComponent(proj.id);
     try {
       const data = await getJson(`/api/projects/${pid}/precheck?chapter=${ch}`);
-      if (selected() !== projId) return;
+      if (req !== precheckRequest || selected() !== projId) return;
       const issues = data.findings || data.issues || data.alerts || [];
       const terms = Array.isArray(data.ignore_terms) ? data.ignore_terms : [];
       host.innerHTML = `
@@ -914,6 +917,7 @@
         }
       });
     } catch {
+      if (req !== precheckRequest || selected() !== projId) return;
       host.innerHTML = `<div class="panel-header"><div><span class="eyebrow">STYLE & CONTINUITY PRECHECK</span><h2>0.7.0 风格预检与忽略词条</h2></div></div><div class="cw-pad"><p class="muted">生成第 1 章正文后将自动接入该书风格预检。</p></div>`;
     }
   }

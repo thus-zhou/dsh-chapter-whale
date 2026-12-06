@@ -67,9 +67,11 @@ def install(app, load, config_path, *, costs_db=None):
         bridge.write_json_atomic(config_path, doc)
         bridge.harden_secret_file(config_path)
 
-    def transaction(change):
+    def transaction(change, *, migrate_config=True):
         with writer_runner.file_lock(config_path.with_suffix('.lock'), blocking=True):
-            doc=providers.migrate(load());result=change(doc)
+            current = load()
+            doc = providers.migrate(current) if migrate_config else current
+            result = change(doc)
             from integration import secret_store
             secret_store.save(config_path.parent, doc, write_config)
             return result
@@ -133,7 +135,21 @@ def install(app, load, config_path, *, costs_db=None):
         except (ValueError, KeyError, RuntimeError):
             raise
         except Exception as exc:
-            raise HTTPException(502, f'模型连接测试失败：{str(exc)[:300] or type(exc).__name__}') from exc
+            # P3-C11: 禁止回显未脱敏的原始异常文本，统一映射为固定安全中文文案。
+            from integration.failure_info import details as failure_details
+            info = failure_details(exc)
+            status_code = info.get('http_status')
+            if status_code in (401, 403):
+                msg = '模型连接测试失败：接口认证或权限失败，请检查密钥或渠道状态'
+            elif status_code == 429:
+                msg = '模型连接测试失败：接口限流或额度不足，请稍后重试'
+            elif status_code in (400, 422):
+                msg = '模型连接测试失败：接口拒绝请求参数，请检查模型 ID 配置'
+            elif status_code:
+                msg = f'模型连接测试失败：上游接口返回 HTTP {status_code}'
+            else:
+                msg = '模型连接测试失败：无法连接上游接口或响应异常，请检查网络、代理与配置'
+            raise HTTPException(502, msg) from exc
         received = bool(isinstance(text, str) and text.strip())
         if not received:
             raise HTTPException(502, '模型未返回有效文本，请检查模型配置或额度')
@@ -214,9 +230,10 @@ def install(app, load, config_path, *, costs_db=None):
         current=load()
         updated,identity,catalog=free_channels.import_channel(current,payload,known_projects=known)
         def change(latest):
-            if latest.get('providers')!=providers.migrate(current).get('providers'):
+            if latest != current:
                 raise ValueError('供应商设置已变化，请重新接入')
-            latest['providers']=updated['providers']
-        transaction(change)
+            latest.clear()
+            latest.update(updated)
+        transaction(change, migrate_config=False)
         bridge.write_json_atomic(free_channels.cache_path(),catalog)
         return {'id':identity,**listing()}

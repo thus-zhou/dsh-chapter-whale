@@ -51,10 +51,18 @@ def _attach(meta: Dict[str, Any], receipts: List[Dict[str, Any]], reports: List[
 
     digest = meta.get("body_digest")
     sha = meta.get("sha256")
-    linked = [r for r in receipts if r.get("body_sha256") == digest]
-    report = next((r for r in reports if r.get("version_id") and r.get("version_id") == sha), None)
+    version_uid = meta.get("version_id")
+    body_refs = {value for value in (digest, sha) if value}
+    linked = [receipt for receipt in receipts if receipt.get("body_sha256") in body_refs]
+    matching_reports = [record for record in reports if record.get("body_sha256") in body_refs]
+    report = next((record for record in matching_reports
+                   if version_uid and record.get("version_id") == version_uid), None)
     if report is None:
-        report = next((r for r in reports if r.get("body_sha256") in {digest, sha}), None)
+        # Older records carry the body SHA as their version reference, or
+        # omit the version reference entirely. A specific other UID never
+        # follows the body to a retitle or restore.
+        report = next((record for record in matching_reports
+                       if record.get("version_id") in ("", None, sha)), None)
     quality = None
     if report:
         review = report.get("review") or {}
@@ -73,7 +81,12 @@ def _attach(meta: Dict[str, Any], receipts: List[Dict[str, Any]], reports: List[
         }
     return {
         "version_id": sha,
+        "version_uid": meta.get("version_id"),
+        "content_sha256": meta.get("content_sha256") or sha,
+        "title_digest": meta.get("title_digest"),
+        "version_fingerprint": meta.get("version_fingerprint"),
         "seq": meta.get("seq"),
+        "version_seq": meta.get("version_seq") or meta.get("seq"),
         "sha256": sha,
         "body_digest": digest,
         "bytes": meta.get("bytes"),
@@ -103,6 +116,7 @@ def history(project, chapter: int, *, limit: int = _MAX_VERSIONS, config=None) -
     versions = chapter_versions.list_versions(project, chapter)
     current = chapter_versions.current_version(project, chapter)
     current_id = (current or {}).get("sha256")
+    current_uid = (current or {}).get("version_id")
     receipts = attempts(project, chapter)
     reports = _reports(project, chapter)
     from . import bridge
@@ -110,7 +124,8 @@ def history(project, chapter: int, *, limit: int = _MAX_VERSIONS, config=None) -
     rows = []
     for meta in reversed(versions[-limit:]):
         meta = dict(meta)
-        meta["current"] = meta.get("sha256") == current_id
+        meta["current"] = (meta.get("version_id") == current_uid if current_uid
+                           else bool(current_id and meta.get("sha256") == current_id))
         rows.append(_attach(meta, receipts, reports, config, contract_hash))
     from . import revision_plan
 
@@ -119,6 +134,7 @@ def history(project, chapter: int, *, limit: int = _MAX_VERSIONS, config=None) -
         "schema_version": SCHEMA_VERSION,
         "chapter_id": int(chapter),
         "current_version_id": current_id,
+        "current_version_uid": current_uid,
         "versions": rows,
         "pending_preview": preview,
         "count": len(rows),
@@ -126,11 +142,13 @@ def history(project, chapter: int, *, limit: int = _MAX_VERSIONS, config=None) -
 
 
 def read(project, chapter: int, version_id: str) -> Dict[str, Any]:
-    """按需读取某一版正文（大文本不随列表返回）。"""
+    """按需读取某一版正文（大文本不随列表返回）。接受 ver_* 或 64 位 sha256。"""
     result = chapter_versions.read_version(project, chapter, version_id)
+    meta = result.get("meta") or {}
     return {
         "chapter_id": int(chapter),
         "version_id": result.get("sha256"),
+        "version_uid": meta.get("version_id"),
         "sha256": result.get("sha256"),
         "body": result.get("text") or "",
         "bytes": len((result.get("text") or "").encode("utf-8")),
@@ -194,30 +212,42 @@ def best(project, chapter: int, *, config=None) -> Dict[str, Any]:
     }
 
 
-def restore(project, chapter: int, version_id: str, *, op_id: Optional[str] = None, config=None) -> Dict[str, Any]:
-    """恢复旧版本：备份当前稿、登记新版本、重算报告有效性。"""
+def restore(project, chapter: int, version_id: str, *, op_id: Optional[str] = None,
+            config=None, restore_title: bool = True) -> Dict[str, Any]:
+    """恢复旧版本：备份当前稿、登记新版本、重算报告有效性。
+
+    失效只由 ``chapter_versions`` 提交层触发一次（方案 01 §2.2 第 6 条），
+    这里不再重复调用 ``invalidation.invalidate()``。
+    """
     before = chapter_versions.current_version(project, chapter)
     snapshot = chapter_versions.snapshot(project, chapter, source="backup", note=f"恢复前备份（来自 {version_id[:12]}）")
     identifier = op_id or f"restore-{uuid.uuid4().hex}"
     result = chapter_versions.restore_version(project, chapter, version_id, op_id=identifier,
-                                              note=f"恢复 {version_id[:12]}")
+                                              note=f"恢复 {version_id[:12]}",
+                                              restore_title=restore_title)
     from . import quality_gate
 
     after = chapter_versions.current_version(project, chapter)
     report = quality_gate.status(project, chapter, config=config)
-    from . import invalidation
-    impact = invalidation.invalidate(project, chapters=[chapter], reason="version_restored",
-                                     source=f"version:{str(version_id)[:12]}", actor="author", op_id=identifier)
+    impact = result.get("invalidation") or {}
+    backup = snapshot or before or {}
+    partial = (result.get("status") == "partial"
+               or result.get("title_renamed") is False)
     return {
-        "status": "restored",
+        "status": "partial" if partial else "restored",
         "chapter_id": int(chapter),
         "op_id": identifier,
         "version_id": (after or {}).get("sha256"),
         "sha256": (after or {}).get("sha256"),
-        "backup_version_id": (snapshot or before or {}).get("sha256"),
+        "version_uid": (after or {}).get("version_id"),
+        "backup_version_id": backup.get("sha256"),
+        "backup_version_uid": backup.get("version_id"),
         "report_status": report,
         "invalidated": impact.get("marked", []),
         "index_rebuilt": bool(impact.get("rebuilt")),
+        "title_renamed": result.get("title_renamed"),
+        "title_conflict": result.get("title_conflict"),
+        "receipt_synced": result.get("receipt_synced"),
         "commit": result,
     }
 

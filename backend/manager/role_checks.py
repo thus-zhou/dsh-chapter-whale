@@ -107,6 +107,7 @@ def install(app,load,config_path):
                 cand_config['default_binding'] = {**tested, 'model_id': cand_model}
                 result['tested_model_id'] = cand_model
                 try:
+                    providers.resolve(cand_config, cand_config['default_binding'])
                     client=model_roles.service(role if role!='default' else 'B',cand_config)
                     client.timeout=75
                     with costs.scope(stage='probe',role=role):

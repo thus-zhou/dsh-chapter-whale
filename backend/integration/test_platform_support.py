@@ -81,6 +81,13 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(result["payload_files"], 3)
         self.assertEqual(result["target"], "linux-arm64")
 
+    def test_manifest_json_of_the_wrong_shape_is_rejected_cleanly(self):
+        for manifest in (["unexpected"], "unexpected", 1):
+            with self.subTest(manifest=manifest):
+                result = ps.verify_archive(self.build(manifest=manifest), expect_target="linux-arm64")
+                self.assertFalse(result["ok"])
+                self.assertIn("manifest_not_object", result["problems"])
+
     def test_wrong_arch_is_refused(self):
         result = ps.verify_archive(self.build(), expect_target="linux-amd64")
         self.assertFalse(result["ok"])

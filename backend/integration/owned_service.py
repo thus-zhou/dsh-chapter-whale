@@ -37,13 +37,14 @@ def restart_stale_coordinator(root,state,now=None):
             script=Path(root).resolve()/'integration/serial_service.py'
             expected=str(script).replace("'","''")
             timestamp=started_at.astimezone(timezone.utc).isoformat()
-            code=f"""$ErrorActionPreference='Stop'
+            code=rf"""$ErrorActionPreference='Stop'
 $taskPid={pid}
 $taskProcess=Get-Process -Id $taskPid
 $taskHandle=$taskProcess.Handle
 $taskInfo=Get-CimInstance Win32_Process -Filter "ProcessId=$taskPid"
 $taskExpected='{expected}'
-if ($taskInfo.CommandLine -notlike ('*'+$taskExpected+'*')) {{ exit 2 }}
+$taskCommandPattern='^\s*(?:"[^"]+"|\S+)\s+-X\s+utf8\s+-u\s+(?:"{{0}}"|{{0}})\s*$' -f [regex]::Escape($taskExpected)
+if ($taskInfo.CommandLine -notmatch $taskCommandPattern) {{ exit 2 }}
 $taskStarted=[DateTimeOffset]::Parse('{timestamp}').UtcDateTime
 if ([Math]::Abs(($taskProcess.StartTime.ToUniversalTime()-$taskStarted).TotalSeconds) -gt 20) {{ exit 3 }}
 if ($taskInfo.Name -notmatch '^python(w)?[.]exe$') {{ exit 4 }}

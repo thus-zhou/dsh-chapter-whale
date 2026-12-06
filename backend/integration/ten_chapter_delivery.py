@@ -30,6 +30,10 @@ class _DeliveryStop(RuntimeError):
         self.code = code
 
 
+class _PublicationNotAuthorized(RuntimeError):
+    pass
+
+
 def _now(job: dict) -> datetime:
     value = s._now_for_job(job)
     if not isinstance(value, datetime) or value.tzinfo is None:
@@ -294,18 +298,31 @@ def _wait(job_id: str, cycle: dict, record: dict, group: tuple[int, int], recove
 
 
 def _checkpoint(job_id: str, cycle: dict, record: dict, group: tuple[int, int], *,
-                stage: str, status: str, invocation_id: str, recovery: dict | None) -> None:
+                stage: str, status: str, invocation_id: str, recovery: dict | None,
+                publication_job: dict | None = None, allow_disabled: bool = False) -> None:
     prior = cycle.get("batch_delivery") if isinstance(cycle.get("batch_delivery"), dict) else {}
     delivery = dict(prior) if _same_group(prior, group) else {}
     delivery.update(group_start=group[0], group_end=group[1], status=status,
                     invocation_id=invocation_id, updated_at=bridge.now_iso())
-    cycle["batch_delivery"] = delivery
-    cycle["publication_batch_active"] = True
-    cycle["stage"] = stage
-    cycle["status"] = "running"
+    updated = {**cycle, "batch_delivery": delivery, "publication_batch_active": True,
+               "stage": stage, "status": "running"}
     if recovery is not None:
-        cycle["batch_recovery"] = recovery
-    s._update_run(job_id, {"cycle": cycle, "last_status": "running", "last_message": ""})
+        updated["batch_recovery"] = recovery
+    changes = {"cycle": updated, "last_status": "running", "last_message": ""}
+    if publication_job is None:
+        s._update_run(job_id, changes)
+    else:
+        with s.config_transaction() as document:
+            latest = document["jobs"].get(job_id)
+            current = latest.get("cycle") if isinstance(latest, dict) else None
+            if (not isinstance(current, dict) or (not latest.get("enabled", True) and not allow_disabled)
+                    or not s.is_publish_job(latest) or s.material_change(latest, publication_job)
+                    or s._check_approval(latest, s._job_today(latest))
+                    or any(current.get(key) != cycle.get(key)
+                           for key in ("status", "local_only", "publish_every", "target_ids", "run_date", "slot"))):
+                raise _PublicationNotAuthorized
+            latest.update(changes)
+    cycle.update(updated)
     record.update(status="publishing" if stage == "group_publish_started" else "reconciling",
                   batch_delivery=dict(delivery))
     record["run_record"] = s._write_run_record(job_id, record)
@@ -504,7 +521,7 @@ def _handle_reconciliation(job_id: str, job: dict, cycle: dict, record: dict, gr
     return _blocked(job_id, cycle, record, group, "reconciliation_evidence_incomplete", recovery)
 
 
-def maybe_publish(job_id: str, job: dict, cycle: dict, record: dict):
+def maybe_publish(job_id: str, job: dict, cycle: dict, record: dict, *, force: bool = False):
     """Publish one ready ten-chapter group; return None while local writing can proceed."""
     if cycle.get("publish_every") != 10:
         return None
@@ -573,6 +590,10 @@ def maybe_publish(job_id: str, job: dict, cycle: dict, record: dict):
             if recovery.get("mode") != "pre_submit_retry":
                 raise _DeliveryStop("unclassified_pre_submit_journal")
 
+        allow_disabled = force and not job.get("enabled", True)
+        if (not s.is_publish_job(job) or (not job.get("enabled", True) and not allow_disabled)
+                or s._check_approval(job, s._job_today(job))):
+            raise _PublicationNotAuthorized
         remaining = sorted(set(range(group[0], group[1] + 1)) - verified)
         preview = bridge.stage_project(project, book_name=job["book"], selected_ids=set(remaining), dry_run=True)
         if preview.get("conflicts") or preview.get("invalid"):
@@ -589,7 +610,8 @@ def maybe_publish(job_id: str, job: dict, cycle: dict, record: dict):
 
         invocation_id = uuid.uuid4().hex
         _checkpoint(job_id, cycle, record, group, stage="group_publish_started", status="publishing",
-                    invocation_id=invocation_id, recovery=recovery or None)
+                    invocation_id=invocation_id, recovery=recovery or None, publication_job=job,
+                    allow_disabled=allow_disabled)
         code = bridge.run_publish(job["book"], count=len(remaining), volume=job.get("volume"),
                                   account=job["account"], project=project, invocation_id=invocation_id)
         report = _report(bridge, job,invocation_id)
@@ -613,6 +635,18 @@ def maybe_publish(job_id: str, job: dict, cycle: dict, record: dict):
             if pending is not None:
                 return _wait(job_id, cycle, record, group, pending, "explicit_pre_submit_transient")
         raise _DeliveryStop("publish_not_fully_verified")
+    except _PublicationNotAuthorized:
+        record.update(status="blocked", reason="publication_not_authorized",
+                      message="任务已暂停、需要批准或批次已变化，未提交本组章节",
+                      finished_at=bridge.now_iso())
+        attempt = record.get("attempt_id")
+        if attempt:
+            with s.config_transaction() as document:
+                latest = document["jobs"].get(job_id)
+                if isinstance(latest, dict) and latest.get("last_attempt_id") == attempt:
+                    latest.update(last_status="blocked", last_message=record["message"])
+        record["run_record"] = s._write_run_record(job_id, record)
+        return record
     except _DeliveryStop as exc:
         prior = cycle.get("batch_recovery") if isinstance(cycle.get("batch_recovery"), dict) else {}
         return _blocked(job_id, cycle, record, group, exc.code, prior)

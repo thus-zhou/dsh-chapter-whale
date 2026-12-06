@@ -1,6 +1,7 @@
 """C04 文风规则：规则字段完整、四类检测、平台只提醒、忽略词表、指标不夸大。"""
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from integration import style_rules as sr
@@ -63,7 +64,7 @@ class StyleRulesTests(unittest.TestCase):
 
     # --- 四类写作检测 ---------------------------------------------------------
     def test_duplicate_summary_is_flagged_after_first(self):
-        result = sr.check(DUP, project=self.project)
+        result = sr.check(DUP + "\n他推开另一扇门。\n\n外面下着雨。", project=self.project)
         hits = [row for row in result["findings"] if row["rule_id"] == "style.dup_summary"]
         self.assertEqual(len(hits), 1)
         self.assertIn("很漫长", hits[0]["quote"])
@@ -86,10 +87,21 @@ class StyleRulesTests(unittest.TestCase):
         clean = sr.check("他慢慢走过去，渐渐看清了。\n", project=self.project)
         self.assertEqual(clean["findings"], [])
 
+    def test_tautology_range_uses_the_original_paragraph(self):
+        paragraph = "他  非常 非常高兴。"
+        result = sr.check(paragraph, record=False)
+        hit = next(row for row in result["findings"] if row["rule_id"] == "style.tautology")
+        start, end = hit["range"]
+        self.assertEqual(paragraph[start:end], "非常 非常")
+        self.assertEqual(hit["quote"], paragraph[start:end])
+
     def test_homogeneous_dialogue_is_flagged_once(self):
         result = sr.check(DIALOGUE, project=self.project)
         hits = [row for row in result["findings"] if row["rule_id"] == "style.homogeneous_dialogue"]
         self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["range"], [0, len(sr.paragraphs_of(DIALOGUE)[0])])
+        result = sr.check(DIALOGUE.replace("我觉得", "如果说"), record=False)
+        self.assertNotIn("style.homogeneous_dialogue", self.ids(result))
 
     def test_clean_text_has_no_findings(self):
         result = sr.check("雨停在檐角。\n\n他收起伞，走进巷子。\n", project=self.project)
@@ -122,6 +134,20 @@ class StyleRulesTests(unittest.TestCase):
         self.assertEqual(report["false_positive"], 1)
         self.assertIsNotNone(report["per_100_paragraphs"])
         self.assertIn("不宣称", report["note"])
+
+    def test_concurrent_checks_and_author_actions_keep_all_counts(self):
+        def save(index):
+            if index % 2:
+                sr.check(DUP, project=self.project)
+            else:
+                sr.record_action(self.project, "style.dup_summary", "accepted")
+
+        with ThreadPoolExecutor(max_workers=6) as workers:
+            list(workers.map(save, range(24)))
+        report = sr.metrics(self.project)
+        self.assertEqual(report["checks"], 12)
+        self.assertEqual(report["accepted"], 12)
+        self.assertEqual(report["samples"], 12)
 
     def test_unknown_rule_or_action_is_rejected(self):
         with self.assertRaises(ValueError):

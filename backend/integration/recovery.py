@@ -32,6 +32,10 @@ def _job(document: Dict[str, Any], job_id: str) -> Dict[str, Any]:
     return job
 
 
+def _is_serial_publication(job: Dict[str, Any], cycle: Dict[str, Any]) -> bool:
+    return job.get("delivery_mode") == "serial" and scheduler.is_publish_job(job) and not cycle.get("local_only")
+
+
 def _queue_entry(job: Dict[str, Any], chapter: int):
     """Return (queue file, journal data) for one queued chapter, if any."""
     from fanqie_auto_publish.publication_safety import journal_path, read_json_strict
@@ -67,6 +71,9 @@ def inspect(job_id: str) -> Dict[str, Any]:
     if not cycle:
         report.update(status="no_cycle", detail="任务还没有创建过批次，无需恢复")
         return report
+    if not _is_serial_publication(job, cycle):
+        report.update(status="unsupported_cycle", detail="此恢复入口仅适用于逐章发布批次")
+        return report
     if cycle.get("status") == "success":
         report.update(status="nothing_to_do", detail="当前批次已完成，无需恢复")
         return report
@@ -78,7 +85,7 @@ def inspect(job_id: str) -> Dict[str, Any]:
         automatic_retry=recovery.get("automatic_retry"),
         message=recovery.get("message"),
     )
-    if not isinstance(chapter, int) or chapter <= 0:
+    if type(chapter) is not int or chapter <= 0:
         report.update(status="no_chapter", detail="批次未记录当前章节，无法自动恢复")
         return report
     source, entry = _queue_entry(job, chapter)
@@ -137,9 +144,13 @@ def _recover_locked(job_id, apply=True, automatic=False):
         cycle = job.get("cycle")
         if not isinstance(cycle, dict):
             raise ValueError("批次已不存在，请重新读取")
+        if not _is_serial_publication(job, cycle):
+            raise ValueError("批次执行方式已改变，请重新读取")
         if cycle.get("status") == "running":
             raise ValueError("批次正在运行，拒绝并发恢复")
         previous = cycle.get("recovery") if isinstance(cycle.get("recovery"), dict) else {}
+        if cycle.get("status") == "success" or (previous.get("chapter_id") or cycle.get("current_chapter")) != chapter:
+            raise ValueError("批次状态或当前章节已改变，请重新读取")
         if automatic and (not document.get('settings',{}).get('auto_schedule') or
                 not job.get('enabled',True) or cycle.get('status')!='failed'):
             return {**report,'applied':False,'status':'automatic_recovery_not_applicable'}
@@ -194,11 +205,12 @@ def reconcile_waiting(document):
         if not isinstance(job,dict):continue
         cycle=job.get('cycle') or {}
         if not isinstance(cycle,dict):continue
-        # Local completion / ten-chapter delivery owns its separate persisted
-        # recovery. The legacy one-chapter reconciler must not rewrite it.
-        if cycle.get('local_only'):continue
-        if (job.get('delivery_mode')!='serial' or not job.get('enabled',True)
-                or cycle.get('status')!='failed' or (cycle.get('recovery') or {}).get('automatic_retry')
+        recovery = cycle.get('recovery')
+        if recovery is None:
+            recovery = {}
+        if (not isinstance(recovery, dict) or not _is_serial_publication(job, cycle)
+                or not job.get('enabled',True)
+                or cycle.get('status')!='failed' or recovery.get('automatic_retry')
                 or cycle.get('automatic_reconciliation_chapter')==cycle.get('current_chapter')):
             continue
         try:

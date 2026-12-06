@@ -47,7 +47,7 @@ jobs:
           integrity=$(node -e 'const fs=require("node:fs");const crypto=require("node:crypto");console.log("sha512-"+crypto.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"));' "$archive")
           existing=$(npm view "$package@$version" dist.integrity --prefer-online 2>/dev/null || true)
           if [[ -z "$existing" ]]; then
-            npm publish "./$archive" --access public --tag latest --registry https://registry.npmjs.org/ --loglevel warn
+            npm publish "./$archive" --provenance --access public --tag latest --registry https://registry.npmjs.org/ --loglevel warn
           elif [[ "$existing" != "$integrity" ]]; then
             echo "The npm version exists with a different package digest." >&2
             exit 1

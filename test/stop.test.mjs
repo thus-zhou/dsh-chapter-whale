@@ -73,6 +73,9 @@ function bridge(port) {
       const request = {
         method,
         url,
+        // P4-D05：isLoopbackRemote 改为 fail-closed，夹具必须显式声明套接字对端，
+        // 否则会被作者通道守卫提前 403（真实服务端请求总是带 remoteAddress）。
+        socket: { remoteAddress: '127.0.0.1' },
         headers: {
           host: '127.0.0.1:62100',
           ...(token ? { 'x-novel-helper-token': TOKEN } : {}),
@@ -225,5 +228,37 @@ test('P0 回归：/novel-helper/api/_stop 路由放行，多字节 UTF-8 令牌�
       await new Promise((resolve) => fakePortServer.close(() => resolve()));
     }
     rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('_stop 遇到其他工作区占用端口时返回 409 foreign-process 而非谎报未运行', async () => {
+  const { SERVICE_NAME } = await import('../managed-runtime.mjs');
+  const otherWorkspace = mkdtempSync(join(tmpdir(), 'cw-stop-other-'));
+  let port = 0;
+  const foreignServer = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      ok: true,
+      service: SERVICE_NAME,
+      root: otherWorkspace,
+      port,
+      startup_id: 'other-workspace-1',
+      pid: FOREIGN_PID,
+    }));
+  });
+  await new Promise((resolve) => foreignServer.listen(0, '127.0.0.1', resolve));
+  port = foreignServer.address().port;
+  try {
+    const call = bridge(port);
+    const result = await call({ url: '/_stop', method: 'POST' });
+    assert.equal(result.status, 409);
+    assert.equal(result.data.ok, false);
+    assert.equal(result.data.running, true);
+    assert.equal(result.data.code, 'foreign-process');
+    assert.equal(result.data.pid, FOREIGN_PID);
+  } finally {
+    foreignServer.closeAllConnections?.();
+    await new Promise((resolve) => foreignServer.close(() => resolve()));
+    rmSync(otherWorkspace, { recursive: true, force: true });
   }
 });
