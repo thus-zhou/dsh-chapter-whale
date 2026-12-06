@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -118,6 +119,19 @@ def sanitize_title(title: Optional[str]) -> str:
     return text[:MAX_TITLE_CHARS]
 
 
+def _serialized(method):
+    """Run the whole commit (DB tx + visible file export) under one lock.
+
+    sqlite's transaction only covers the database half; without this lock a
+    second commit could write an older visible chapter after a newer one.
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._commit_lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class BookStore:
     def __init__(self, root: Path, clock, book_id: Optional[str] = None, title: str = "") -> None:
         self.root = Path(root)
@@ -131,6 +145,7 @@ class BookStore:
         # loop.  sqlite3 connections are not safe to interleave even with
         # check_same_thread=False; serialize statements and transactions.
         self._lock = threading.RLock()
+        self._commit_lock = threading.RLock()
         self.db.row_factory = sqlite3.Row
         self._execute("PRAGMA foreign_keys=ON")
         self._execute("PRAGMA journal_mode=WAL")
@@ -272,6 +287,7 @@ class BookStore:
                 except OSError:
                     pass
 
+    @_serialized
     def commit(
         self,
         chapter_id: str,

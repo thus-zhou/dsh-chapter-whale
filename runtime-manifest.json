@@ -5,7 +5,7 @@
   "pythonSha256": "0ba1ee4bfcbdc3a559d27e2e9ce76d04a7839947a23f46375872c755c0d463b8",
   "distributionStatus": "tested-without-live-publish",
   "version": "0.7.0",
-  "buildId": "44e70fa813d82336eb7b21f7eeb4e93f665a60c546685c6d86d822726ee0dd8d",
+  "buildId": "688538840c507677532815f10b70a6e0c0897aedb82bfdf51599f5c5155c22dd",
   "files": {
     "backend/manager/__init__.py": "25bf932079fe1bfd101f94cec4ee47c279847dce466f19d01b9d407122945697",
     "backend/manager/agent_v1.py": "c4d91072c3a5c401be6dffd0f29068eac767fde5dee44f685dcfefc130a2e5ab",
@@ -1232,7 +1232,7 @@
     "backend/cw_domain/__init__.py": "f4605ff6926a29377855e4ed3f3dcee9231b683e1f232d7f7c1f3e4f84a29c5e",
     "backend/cw_domain/books/__init__.py": "64ce7958044390d2908d8fcb3ecfcec730a63f1891650b9d333ef787038f7500",
     "backend/cw_domain/books/patches.py": "fad5006e8bac174aece29493b9b390d0c66cca94f913003e5d511e264d5baeff",
-    "backend/cw_domain/books/store.py": "a23baebfa13b0db7f49ccd7dcd4272b4050148bd5fbc04a511210138b1f366c5",
+    "backend/cw_domain/books/store.py": "3d59e4361cbcd8e20dbe0a532935308f51a55e9b5aaa7bf9fd6ab1836b4949aa",
     "backend/cw_domain/memory/__init__.py": "e7fd5d77283591803c2f699a0034bdd702cacc2becf9a84a39547eab3ca0c984",
     "backend/cw_domain/memory/facts.py": "5efd6240e8cf4aef61a51d28ec41279cf300292b6fe5c0ef1ec801ad532e6e70",
     "backend/cw_domain/publication/__init__.py": "d02663920a54c075675ff0698271732a56312e6aabf05a433bb4283494ae1539",
