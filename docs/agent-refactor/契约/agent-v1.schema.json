@@ -1,0 +1,1861 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "码章鲸 Agent v1 评审契约",
+  "description": "对象传输边界。路径、来源、跨字段价格/时间窗语义、身份、授权与状态转换由领域校验器另行验证。附件仅为设计。",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/PluginSpec"
+    },
+    {
+      "$ref": "#/$defs/ToolSpec"
+    },
+    {
+      "$ref": "#/$defs/Grant"
+    },
+    {
+      "$ref": "#/$defs/ToolCall"
+    },
+    {
+      "$ref": "#/$defs/PluginEvent"
+    },
+    {
+      "$ref": "#/$defs/RoutingConfig"
+    },
+    {
+      "$ref": "#/$defs/ModelProfile"
+    },
+    {
+      "$ref": "#/$defs/Provider"
+    },
+    {
+      "$ref": "#/$defs/PriceVersion"
+    },
+    {
+      "$ref": "#/$defs/ModelAttempt"
+    },
+    {
+      "$ref": "#/$defs/UsageParts"
+    },
+    {
+      "$ref": "#/$defs/ChargeEntry"
+    },
+    {
+      "$ref": "#/$defs/JobSpec"
+    },
+    {
+      "$ref": "#/$defs/PublicationIntent"
+    }
+  ],
+  "$defs": {
+    "PluginSpec": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "apiMajor": {
+          "const": 1
+        },
+        "requires": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "uniqueItems": true
+        },
+        "optional": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "uniqueItems": true
+        },
+        "provides": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "uniqueItems": true
+        },
+        "platforms": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "win32-x64",
+              "darwin-arm64",
+              "darwin-x64",
+              "portable"
+            ]
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "apiMajor",
+        "requires",
+        "optional",
+        "provides",
+        "platforms"
+      ],
+      "additionalProperties": false
+    },
+    "ToolSpec": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "inputSchema": {
+          "type": "object"
+        },
+        "outputSchema": {
+          "type": "object"
+        },
+        "risk": {
+          "enum": [
+            "R0",
+            "R1",
+            "R2",
+            "R3"
+          ]
+        },
+        "effect": {
+          "enum": [
+            "read",
+            "write_local",
+            "transmit",
+            "model_call",
+            "platform_write",
+            "process",
+            "change_config"
+          ]
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "uniqueItems": true
+        },
+        "idempotency": {
+          "enum": [
+            "pure",
+            "operation_key",
+            "reconcile_required"
+          ]
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "inputSchema",
+        "outputSchema",
+        "risk",
+        "effect",
+        "capabilities",
+        "idempotency",
+        "timeoutMs"
+      ],
+      "additionalProperties": false
+    },
+    "ExecutionScope": {
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "bookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "accountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "remoteBookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "chapterId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "rootIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "uniqueItems": true
+        },
+        "domainIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "uniqueItems": true
+        },
+        "providerIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "uniqueItems": true
+        },
+        "scheduleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      },
+      "required": [
+        "workspaceId"
+      ],
+      "additionalProperties": false
+    },
+    "Constraints": {
+      "type": "object",
+      "properties": {
+        "actions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "uniqueItems": true
+        },
+        "commandTemplateId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "scriptSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "argvProfileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "overwrite": {
+          "type": "boolean"
+        },
+        "maxBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxChaptersPerSlot": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "slotWindow": {
+          "type": "string",
+          "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]–(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "dailyCostLimitCny": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$"
+        },
+        "budgetGroup": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "egressProfileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "runMode": {
+          "enum": [
+            "interactive",
+            "background"
+          ]
+        },
+        "resolvedToolIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "uniqueItems": true
+        },
+        "workerProfileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "Grant": {
+      "type": "object",
+      "properties": {
+        "grantId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "effect": {
+          "enum": [
+            "allow",
+            "deny"
+          ]
+        },
+        "toolPattern": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*\\.(?:[a-z][a-z0-9_.]*|\\*)$"
+        },
+        "riskCeiling": {
+          "enum": [
+            "R0",
+            "R1",
+            "R2",
+            "R3"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/ExecutionScope"
+        },
+        "scheduleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "constraints": {
+          "$ref": "#/$defs/Constraints"
+        },
+        "expiresAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "usesRemaining": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "policyRev": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "revokedAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "grantId",
+        "subject",
+        "effect",
+        "toolPattern",
+        "riskCeiling",
+        "scope",
+        "constraints",
+        "policyRev"
+      ],
+      "additionalProperties": false
+    },
+    "ToolCall": {
+      "type": "object",
+      "properties": {
+        "runId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "stepId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "callId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "toolId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "toolVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "scope": {
+          "$ref": "#/$defs/ExecutionScope"
+        },
+        "opId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "inputDigest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "policyRev": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "argsRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      },
+      "required": [
+        "runId",
+        "stepId",
+        "callId",
+        "toolId",
+        "toolVersion",
+        "scope",
+        "opId",
+        "inputDigest",
+        "policyRev",
+        "argsRef"
+      ],
+      "additionalProperties": false
+    },
+    "PluginEvent": {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "eventId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "bookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "runId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "stepId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "opId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "occurredAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "enum": [
+            "message.accepted",
+            "message.completed",
+            "run.state",
+            "tool.intent",
+            "tool.result",
+            "approval.requested",
+            "approval.resolved",
+            "canvas.open",
+            "config.receipt",
+            "usage.settled",
+            "brief.ready",
+            "publication.state",
+            "job.state"
+          ]
+        },
+        "payloadRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "scope": {
+          "enum": [
+            "workspace",
+            "book"
+          ]
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "seq",
+        "eventId",
+        "workspaceId",
+        "sessionId",
+        "occurredAt",
+        "type",
+        "payloadRef",
+        "scope"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "scope": {
+                "const": "book"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "bookId"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "bookId"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "Binding": {
+      "type": "object",
+      "properties": {
+        "providerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      },
+      "required": [
+        "providerId",
+        "modelId"
+      ],
+      "additionalProperties": false
+    },
+    "SceneRule": {
+      "type": "object",
+      "properties": {
+        "providerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "effort": {
+          "enum": [
+            "auto",
+            "off",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
+        }
+      },
+      "required": [],
+      "additionalProperties": false,
+      "minProperties": 1,
+      "dependentRequired": {
+        "providerId": [
+          "modelId"
+        ],
+        "modelId": [
+          "providerId"
+        ]
+      }
+    },
+    "RoutingConfig": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "defaultBinding": {
+          "$ref": "#/$defs/Binding"
+        },
+        "defaultEffort": {
+          "enum": [
+            "auto",
+            "off",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
+        },
+        "scenes": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "outline",
+              "draft",
+              "proofread",
+              "climax_edit",
+              "reader_analysis",
+              "trend_analysis",
+              "revision",
+              "quality",
+              "memory",
+              "style",
+              "general",
+              "connectivity_test"
+            ]
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/SceneRule"
+          }
+        }
+      },
+      "required": [
+        "revision",
+        "defaultBinding",
+        "defaultEffort",
+        "scenes"
+      ],
+      "additionalProperties": false
+    },
+    "ModelProfile": {
+      "type": "object",
+      "properties": {
+        "providerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "toolMode": {
+          "enum": [
+            "native",
+            "json_action",
+            "none"
+          ]
+        },
+        "efforts": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "auto",
+              "off",
+              "low",
+              "medium",
+              "high",
+              "max"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "usageProtocol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "reasoningIncludedInOutput": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "streamUsage": {
+          "enum": [
+            "complete",
+            "partial",
+            "unknown"
+          ]
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "providerId",
+        "modelId",
+        "toolMode",
+        "efforts",
+        "usageProtocol",
+        "reasoningIncludedInOutput",
+        "streamUsage",
+        "revision"
+      ],
+      "additionalProperties": false
+    },
+    "Provider": {
+      "type": "object",
+      "properties": {
+        "providerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "protocol": {
+          "enum": [
+            "dsh_host",
+            "openai_compatible",
+            "free_channel"
+          ]
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "baseUrl": {
+          "type": "string",
+          "format": "uri"
+        },
+        "hostHandle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "secretRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "providerId",
+        "protocol",
+        "displayName",
+        "enabled",
+        "revision"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "protocol": {
+                "const": "dsh_host"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "hostHandle"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "secretRef"
+                  ]
+                },
+                {
+                  "required": [
+                    "baseUrl"
+                  ]
+                }
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "baseUrl"
+            ]
+          }
+        }
+      ]
+    },
+    "PriceVersion": {
+      "type": "object",
+      "properties": {
+        "priceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "providerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "effectiveFromUtc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "currency": {
+          "enum": [
+            "CNY",
+            "USD"
+          ]
+        },
+        "unit": {
+          "const": 1000000
+        },
+        "input": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$"
+        },
+        "output": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$"
+        },
+        "cacheRead": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cacheWrite": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reasoning": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "inheritInputFor": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "cacheRead",
+              "cacheWrite"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "fxId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "rev": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "priceId",
+        "providerId",
+        "modelId",
+        "effectiveFromUtc",
+        "currency",
+        "unit",
+        "input",
+        "output",
+        "rev"
+      ],
+      "additionalProperties": false
+    },
+    "ModelAttempt": {
+      "type": "object",
+      "properties": {
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "logicalCallId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "ordinal": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "runId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "stepId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "scope": {
+          "enum": [
+            "workspace",
+            "book"
+          ]
+        },
+        "bookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "chapterId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "scene": {
+          "enum": [
+            "outline",
+            "draft",
+            "proofread",
+            "climax_edit",
+            "reader_analysis",
+            "trend_analysis",
+            "revision",
+            "quality",
+            "memory",
+            "style",
+            "general",
+            "connectivity_test"
+          ]
+        },
+        "providerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "configRev": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "priceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "effortRequested": {
+          "enum": [
+            "auto",
+            "off",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
+        },
+        "effortEffective": {
+          "enum": [
+            "provider_default",
+            "off",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ]
+        },
+        "startedUtc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "finishedUtc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "providerRequestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "status": {
+          "enum": [
+            "reserved",
+            "dispatched",
+            "success",
+            "failed",
+            "cancelled",
+            "unknown_charge"
+          ]
+        },
+        "usageState": {
+          "enum": [
+            "reported",
+            "partial",
+            "estimated",
+            "unknown"
+          ]
+        }
+      },
+      "required": [
+        "attemptId",
+        "logicalCallId",
+        "ordinal",
+        "scope",
+        "scene",
+        "providerId",
+        "modelId",
+        "configRev",
+        "effortRequested",
+        "effortEffective",
+        "startedUtc",
+        "status",
+        "usageState"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "scope": {
+                "const": "book"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "bookId"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "bookId"
+                  ]
+                },
+                {
+                  "required": [
+                    "chapterId"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "UsageParts": {
+      "type": "object",
+      "properties": {
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "uncachedInput": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cacheRead": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cacheWrite": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "outputTotal": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "reasoning": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "reasoningIncludedInOutput": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "protocol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "source": {
+          "enum": [
+            "reported",
+            "partial",
+            "estimated",
+            "unknown"
+          ]
+        }
+      },
+      "required": [
+        "attemptId",
+        "uncachedInput",
+        "cacheRead",
+        "cacheWrite",
+        "outputTotal",
+        "reasoning",
+        "reasoningIncludedInOutput",
+        "protocol",
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    "ChargeEntry": {
+      "type": "object",
+      "properties": {
+        "entryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "chargeKind": {
+          "enum": [
+            "billed",
+            "rated",
+            "estimated",
+            "unknown"
+          ]
+        },
+        "currency": {
+          "enum": [
+            "CNY",
+            "USD"
+          ]
+        },
+        "amount": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "adjustment": {
+          "enum": [
+            "charge",
+            "refund",
+            "correction"
+          ]
+        },
+        "sourceRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "priceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "fxId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "rev": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "entryId",
+        "attemptId",
+        "chargeKind",
+        "amount",
+        "adjustment",
+        "sourceRef",
+        "rev"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "chargeKind": {
+                "const": "unknown"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "amount": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "required": [
+              "currency"
+            ],
+            "properties": {
+              "amount": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Schedule": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "once",
+            "daily",
+            "interval"
+          ]
+        },
+        "instantUtc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "localTime": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "intervalMinutes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "mode": {
+              "const": "once"
+            }
+          },
+          "required": [
+            "instantUtc"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "localTime"
+                ]
+              },
+              {
+                "required": [
+                  "intervalMinutes"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "mode": {
+              "const": "daily"
+            }
+          },
+          "required": [
+            "localTime"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "instantUtc"
+                ]
+              },
+              {
+                "required": [
+                  "intervalMinutes"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "mode": {
+              "const": "interval"
+            }
+          },
+          "required": [
+            "intervalMinutes"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "instantUtc"
+                ]
+              },
+              {
+                "required": [
+                  "localTime"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "JobSpec": {
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "bookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "principalId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "kind": {
+          "enum": [
+            "daily_write",
+            "publish",
+            "poll_comments",
+            "poll_rankings",
+            "deliver_brief"
+          ]
+        },
+        "schedule": {
+          "$ref": "#/$defs/Schedule"
+        },
+        "tz": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "misfirePolicy": {
+          "enum": [
+            "coalesce",
+            "next_window",
+            "ask_author",
+            "skip"
+          ]
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "uniqueItems": true
+        },
+        "budgetGroup": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "jobId",
+        "bookId",
+        "principalId",
+        "kind",
+        "schedule",
+        "tz",
+        "misfirePolicy",
+        "grants",
+        "budgetGroup",
+        "enabled",
+        "revision"
+      ],
+      "additionalProperties": false
+    },
+    "PublicationIntent": {
+      "type": "object",
+      "properties": {
+        "intentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "bookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "accountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "remoteBookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "remoteChapterSlot": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "versionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "bodySha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "policyRev": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mode": {
+          "enum": [
+            "now",
+            "scheduled",
+            "edit_existing"
+          ]
+        },
+        "scheduledUtc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "opId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "state": {
+          "enum": [
+            "prepared",
+            "dispatching",
+            "remote_pending",
+            "verified",
+            "rejected",
+            "needs_reconciliation"
+          ]
+        },
+        "remoteState": {
+          "enum": [
+            "unknown",
+            "draft",
+            "reviewing",
+            "scheduled",
+            "published",
+            "rejected"
+          ]
+        },
+        "receiptRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      },
+      "required": [
+        "intentId",
+        "bookId",
+        "accountId",
+        "remoteBookId",
+        "remoteChapterSlot",
+        "versionId",
+        "bodySha256",
+        "policyRev",
+        "mode",
+        "opId",
+        "state"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "scheduled"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "scheduledUtc"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "verified"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "remoteState",
+              "receiptRef"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "examples": [
+    {
+      "revision": 8,
+      "defaultBinding": {
+        "providerId": "host",
+        "modelId": "author-default"
+      },
+      "defaultEffort": "auto",
+      "scenes": {
+        "outline": {
+          "effort": "high"
+        },
+        "draft": {
+          "effort": "medium"
+        },
+        "proofread": {
+          "effort": "low"
+        },
+        "climax_edit": {
+          "providerId": "editor",
+          "modelId": "model-b",
+          "effort": "high"
+        }
+      }
+    },
+    {
+      "grantId": "grantJ",
+      "subject": "job:J",
+      "effect": "allow",
+      "toolPattern": "fanqie.submit",
+      "riskCeiling": "R2",
+      "scope": {
+        "workspaceId": "W",
+        "bookId": "B",
+        "accountId": "A",
+        "remoteBookId": "R"
+      },
+      "scheduleId": "J",
+      "constraints": {
+        "maxChaptersPerSlot": 1,
+        "timezone": "Asia/Shanghai",
+        "slotWindow": "20:00–20:10",
+        "dailyCostLimitCny": "2",
+        "budgetGroup": "daily-B",
+        "runMode": "background"
+      },
+      "policyRev": 3
+    },
+    {
+      "priceId": "p1",
+      "providerId": "editor",
+      "modelId": "model-b",
+      "effectiveFromUtc": "2026-12-06T00:00:00Z",
+      "currency": "CNY",
+      "unit": 1000000,
+      "input": "2",
+      "output": "8",
+      "cacheRead": "0.5",
+      "cacheWrite": "4",
+      "rev": 1
+    },
+    {
+      "attemptId": "a1",
+      "uncachedInput": 800,
+      "cacheRead": 100,
+      "cacheWrite": 100,
+      "outputTotal": 200,
+      "reasoning": 50,
+      "reasoningIncludedInOutput": true,
+      "protocol": "audit-fixture",
+      "source": "reported"
+    },
+    {
+      "jobId": "J",
+      "bookId": "B",
+      "principalId": "job:J",
+      "kind": "publish",
+      "schedule": {
+        "mode": "daily",
+        "localTime": "20:00"
+      },
+      "tz": "Asia/Shanghai",
+      "misfirePolicy": "ask_author",
+      "grants": [
+        "grantJ"
+      ],
+      "budgetGroup": "daily-B",
+      "enabled": true,
+      "revision": 1
+    },
+    {
+      "schemaVersion": 1,
+      "seq": 1,
+      "eventId": "e1",
+      "scope": "workspace",
+      "workspaceId": "W",
+      "sessionId": "intro",
+      "occurredAt": "2026-12-06T00:00:00Z",
+      "type": "message.accepted",
+      "payloadRef": "msg-1"
+    },
+    {
+      "schemaVersion": 1,
+      "seq": 12,
+      "eventId": "e12",
+      "scope": "book",
+      "workspaceId": "W",
+      "bookId": "B",
+      "sessionId": "s1",
+      "runId": "r1",
+      "opId": "o1",
+      "occurredAt": "2026-12-06T00:10:00Z",
+      "type": "tool.result",
+      "payloadRef": "receipt-1"
+    },
+    {
+      "id": "chapter.patch",
+      "version": "1.0.0",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "bookId": {
+            "type": "string"
+          },
+          "chapterId": {
+            "type": "string"
+          },
+          "baseVersionId": {
+            "type": "string"
+          },
+          "patchRef": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "bookId",
+          "chapterId",
+          "baseVersionId",
+          "patchRef"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "candidateRef": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "candidateRef"
+        ],
+        "additionalProperties": false
+      },
+      "risk": "R1",
+      "effect": "write_local",
+      "capabilities": [
+        "book_store"
+      ],
+      "idempotency": "operation_key",
+      "timeoutMs": 20000
+    },
+    {
+      "providerId": "host",
+      "displayName": "DSH 已登录模型",
+      "protocol": "dsh_host",
+      "hostHandle": "models-active",
+      "enabled": true,
+      "revision": 1
+    },
+    {
+      "attemptId": "a1",
+      "logicalCallId": "logical-1",
+      "ordinal": 1,
+      "scope": "book",
+      "bookId": "B",
+      "chapterId": "ch-18",
+      "scene": "revision",
+      "providerId": "editor",
+      "modelId": "model-b",
+      "configRev": 8,
+      "priceId": "p1",
+      "effortRequested": "auto",
+      "effortEffective": "medium",
+      "startedUtc": "2026-12-06T00:00:00Z",
+      "finishedUtc": "2026-12-06T00:01:00Z",
+      "status": "success",
+      "usageState": "reported"
+    },
+    {
+      "entryId": "bill-1",
+      "attemptId": "a1",
+      "chargeKind": "billed",
+      "currency": "CNY",
+      "amount": "0.00350",
+      "adjustment": "charge",
+      "sourceRef": "invoice:example:line1",
+      "rev": 1
+    },
+    {
+      "intentId": "i1",
+      "bookId": "B",
+      "accountId": "A",
+      "remoteBookId": "R",
+      "remoteChapterSlot": "18",
+      "versionId": "v18-2",
+      "bodySha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "policyRev": 3,
+      "mode": "now",
+      "opId": "o18",
+      "state": "needs_reconciliation",
+      "remoteState": "unknown"
+    }
+  ]
+}
