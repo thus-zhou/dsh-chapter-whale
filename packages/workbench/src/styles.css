@@ -165,7 +165,7 @@
   font-size: 0.82rem;
 }
 
-.wb-btn-primary {
+.wb-root .wb-btn-primary {
   background: var(--wb-accent-strong);
   border-color: transparent;
   color: #fff;
@@ -1287,4 +1287,536 @@
     transition: none !important;
     scroll-behavior: auto !important;
   }
+}
+
+
+/* ==========================================================================
+   0.8 Liquid Glass v5 视觉基线
+   与 assets/atelier-native.css 的 0.8 设计语言对齐：星曜极光 / 墨玉暖金 /
+   冰霜极简三套材质，玻璃折射、极光底、金色强调、编辑衬线。布局仍由
+   data-layout 的容器宽度决定，以下只改变材质与排版，不改测量。
+   ========================================================================== */
+
+.wb-root {
+  --wb-font-display: "Whale Geometric", "Microsoft YaHei UI", system-ui, sans-serif;
+  --wb-font-body: "Whale Text", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --wb-font-serif: "Whale Editorial", "Source Han Serif SC", "Noto Serif SC", Georgia, serif;
+  --wb-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+
+  --wb-glass-opacity: 0.24;
+  --wb-blur: 18px;
+  --wb-radius-lg: 26px;
+  --wb-radius-md: 17px;
+  --wb-radius-sm: 12px;
+  --wb-radius-pill: 9999px;
+
+  --wb-canvas: #03050a;
+  --wb-grad-a: rgba(94, 164, 255, 0.28);
+  --wb-grad-b: rgba(230, 185, 76, 0.22);
+  --wb-grad-c: rgba(166, 128, 255, 0.20);
+
+  --wb-ink: #f8fafc;
+  --wb-ink-2: rgba(241, 245, 249, 0.85);
+  --wb-muted: rgba(226, 232, 240, 0.68);
+  --wb-gold: #e6b94c;
+  --wb-gold-soft: rgba(230, 185, 76, 0.14);
+  --wb-accent: #79b4ff;
+  --wb-accent-soft: rgba(121, 180, 255, 0.16);
+  --wb-cyan: #5ee7c8;
+  --wb-ok: #4be3a4;
+  --wb-warn: #ff9650;
+  --wb-danger: #ff647c;
+  --wb-danger-soft: rgba(255, 100, 124, 0.15);
+
+  --wb-bg: var(--wb-canvas);
+  --wb-panel: rgba(20, 25, 36, var(--wb-glass-opacity));
+  --wb-panel-2: rgba(20, 25, 36, 0.36);
+  --wb-panel-3: rgba(6, 9, 15, 0.44);
+  --wb-text: var(--wb-ink);
+  --wb-border: rgba(255, 255, 255, 0.20);
+  --wb-line: rgba(255, 255, 255, 0.14);
+  --wb-line-strong: rgba(255, 255, 255, 0.24);
+  --wb-hover: rgba(255, 255, 255, 0.08);
+  --wb-button-bg: #f8fafc;
+  --wb-button-ink: #050608;
+  --wb-rim-hi: rgba(255, 255, 255, 0.56);
+  --wb-rim-mid: rgba(255, 255, 255, 0.20);
+  --wb-rim-lo: rgba(255, 255, 255, 0.06);
+  --wb-shadow: 0 22px 50px -20px rgba(0, 0, 0, 0.84), 0 6px 18px -6px rgba(0, 0, 0, 0.50),
+    0 0 0 1px rgba(255, 255, 255, 0.06);
+  --wb-shadow-soft: 0 10px 30px -18px rgba(0, 0, 0, 0.72);
+
+  position: relative;
+  isolation: isolate;
+  background: var(--wb-canvas);
+  color: var(--wb-ink);
+  font-family: var(--wb-font-body);
+  font-size: 13px;
+  line-height: 1.65;
+  border-radius: 18px;
+}
+
+/* 极光底：低饱和径向光团，不参与命中与滚动。 */
+.wb-root::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  pointer-events: none;
+  background:
+    radial-gradient(42% 38% at 18% 8%, var(--wb-grad-a), transparent 70%),
+    radial-gradient(36% 34% at 86% 12%, var(--wb-grad-b), transparent 72%),
+    radial-gradient(48% 44% at 62% 96%, var(--wb-grad-c), transparent 74%),
+    radial-gradient(30% 26% at 8% 92%, rgba(94, 231, 200, 0.14), transparent 70%);
+  filter: blur(38px) saturate(118%);
+  opacity: calc(0.72 + var(--wb-glass-opacity));
+}
+
+/* 细颗粒与顶部高光，模拟玻璃折射边缘。 */
+.wb-root::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.07), transparent 22%),
+    radial-gradient(120% 60% at 50% -20%, rgba(255, 255, 255, 0.10), transparent 60%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  border-radius: inherit;
+}
+
+.wb-root h1,
+.wb-root h2,
+.wb-root h3 {
+  font-family: var(--wb-font-display);
+  letter-spacing: 0.01em;
+}
+
+.wb-shell {
+  position: relative;
+  z-index: 1;
+}
+
+/* 顶栏：一条悬浮玻璃胶囊，而不是实心面板。 */
+.wb-header {
+  margin: 10px 12px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--wb-border);
+  border-radius: var(--wb-radius-pill);
+  background: linear-gradient(165deg, rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0.03) 52%, rgba(255, 255, 255, 0.07));
+  background-color: var(--wb-panel);
+  backdrop-filter: blur(var(--wb-blur)) saturate(140%);
+  -webkit-backdrop-filter: blur(var(--wb-blur)) saturate(140%);
+  box-shadow: var(--wb-shadow-soft);
+}
+
+.wb-brand-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 9px;
+  background: linear-gradient(145deg, var(--wb-gold), #f6d98a 48%, var(--wb-accent));
+  color: #101216;
+  font-family: var(--wb-font-display);
+  font-weight: 700;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65), 0 6px 16px -8px rgba(230, 185, 76, 0.8);
+}
+
+.wb-brand-name {
+  font-family: var(--wb-font-display);
+  letter-spacing: 0.12em;
+  font-weight: 600;
+}
+
+.wb-book-select select,
+.wb-segmented,
+.wb-btn,
+.wb-btn-icon {
+  border-radius: var(--wb-radius-pill);
+}
+
+.wb-book-select select,
+.wb-root input,
+.wb-root textarea,
+.wb-root select {
+  border: 1px solid var(--wb-line);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--wb-ink);
+  border-radius: var(--wb-radius-sm);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.wb-root input:focus,
+.wb-root textarea:focus,
+.wb-root select:focus {
+  border-color: rgba(121, 180, 255, 0.55);
+  box-shadow: 0 0 0 3px rgba(121, 180, 255, 0.16);
+  outline: none;
+}
+
+.wb-root .wb-btn {
+  border: 1px solid var(--wb-line);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--wb-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.wb-root .wb-btn:hover {
+  background: var(--wb-hover);
+  border-color: var(--wb-line-strong);
+}
+
+.wb-root .wb-btn-primary {
+  background: linear-gradient(180deg, #ffffff, #e9eef7);
+  border-color: rgba(255, 255, 255, 0.66);
+  color: var(--wb-button-ink);
+  font-weight: 600;
+  box-shadow: 0 10px 24px -12px rgba(248, 250, 252, 0.55), inset 0 1px 0 #fff;
+}
+
+.wb-root .wb-btn-primary:hover {
+  background: #ffffff;
+}
+
+.wb-root .wb-btn-danger {
+  border-color: rgba(255, 100, 124, 0.45);
+  background: var(--wb-danger-soft);
+  color: #ffd9df;
+}
+
+/* 对话与画布：两块磨砂玻璃。 */
+.wb-chat {
+  margin: 10px 12px 0;
+  border: 1px solid var(--wb-line);
+  border-radius: var(--wb-radius-lg);
+  background: linear-gradient(170deg, rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.015) 60%, rgba(255, 255, 255, 0.04));
+  background-color: rgba(12, 16, 24, 0.42);
+  backdrop-filter: blur(calc(var(--wb-blur) - 4px)) saturate(130%);
+  -webkit-backdrop-filter: blur(calc(var(--wb-blur) - 4px)) saturate(130%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), var(--wb-shadow-soft);
+}
+
+.wb-canvas {
+  margin: 10px 12px 10px 0;
+  border: 1px solid var(--wb-line);
+  border-radius: var(--wb-radius-lg);
+  background: linear-gradient(165deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.02) 55%, rgba(255, 255, 255, 0.05));
+  background-color: rgba(12, 16, 24, 0.46);
+  backdrop-filter: blur(var(--wb-blur)) saturate(135%);
+  -webkit-backdrop-filter: blur(var(--wb-blur)) saturate(135%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), var(--wb-shadow-soft);
+}
+
+.wb-splitter {
+  background: linear-gradient(180deg, transparent, var(--wb-line-strong), transparent);
+}
+
+/* 消息：作者为蓝色玻璃，助手为中性玻璃。 */
+.wb-message {
+  border: 1px solid var(--wb-line);
+  border-radius: var(--wb-radius-md);
+  background: rgba(255, 255, 255, 0.04);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.wb-message[data-role="user"] {
+  border-color: rgba(121, 180, 255, 0.32);
+  background: linear-gradient(165deg, rgba(121, 180, 255, 0.16), rgba(121, 180, 255, 0.06));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 8px 22px -18px rgba(121, 180, 255, 0.55);
+}
+
+.wb-message-author {
+  font-family: var(--wb-font-display);
+  letter-spacing: 0.06em;
+  color: var(--wb-gold);
+}
+
+.wb-message[data-role="user"] .wb-message-author {
+  color: var(--wb-accent);
+}
+
+.wb-message-text {
+  font-size: 13.5px;
+  color: var(--wb-ink-2);
+}
+
+/* 卡片：内层玻璃，金色细边用于审批。 */
+.wb-card {
+  border: 1px solid var(--wb-line);
+  border-radius: var(--wb-radius-md);
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.02));
+  background-color: rgba(10, 13, 20, 0.42);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 10px 24px -20px rgba(0, 0, 0, 0.9);
+}
+
+.wb-card-title {
+  font-family: var(--wb-font-display);
+  letter-spacing: 0.02em;
+}
+
+.wb-pill {
+  border-radius: var(--wb-radius-pill);
+  border: 1px solid var(--wb-line);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.wb-pill-unread {
+  background: var(--wb-gold-soft);
+  border-color: rgba(230, 185, 76, 0.42);
+  color: #f7e3ae;
+}
+
+.wb-pill-dirty {
+  background: var(--wb-accent-soft);
+  border-color: rgba(121, 180, 255, 0.42);
+  color: #d8e9ff;
+}
+
+.wb-pill-risk {
+  background: var(--wb-danger-soft);
+  border-color: rgba(255, 100, 124, 0.4);
+  color: #ffd9df;
+}
+
+/* 输入区：底部玻璃胶囊，输入框透明。 */
+.wb-composer {
+  margin: 10px 12px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--wb-border);
+  border-radius: var(--wb-radius-lg);
+  background: linear-gradient(170deg, rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0.03));
+  background-color: var(--wb-panel);
+  backdrop-filter: blur(var(--wb-blur)) saturate(140%);
+  -webkit-backdrop-filter: blur(var(--wb-blur)) saturate(140%);
+  box-shadow: var(--wb-shadow);
+}
+
+.wb-composer-input {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  color: var(--wb-ink) !important;
+  font-family: var(--wb-font-body);
+  font-size: 13.5px;
+  resize: none;
+}
+
+.wb-composer-hint {
+  color: var(--wb-muted);
+  font-size: 11.5px;
+}
+
+/* 阅读与差异：正文用编辑衬线，金额与代码用等宽。 */
+.wb-chapter-editor,
+.wb-diff-columns,
+.wb-outline,
+.wb-receipt-box {
+  border-radius: var(--wb-radius-md);
+  border: 1px solid var(--wb-line);
+  background: rgba(5, 7, 12, 0.45);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.wb-chapter-editor {
+  font-family: var(--wb-font-serif);
+  font-size: 15px;
+  line-height: 1.9;
+  letter-spacing: 0.01em;
+}
+
+.wb-cost,
+.wb-cost-currency-grid,
+.wb-price-row,
+.wb-table {
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-cost-totals .wb-currency,
+.wb-price-ident {
+  font-family: var(--wb-mono);
+}
+
+.wb-diff-columns del,
+.wb-change-before {
+  background: rgba(255, 100, 124, 0.12);
+}
+
+.wb-diff-columns ins,
+.wb-change-after {
+  background: rgba(75, 227, 164, 0.12);
+}
+
+/* 浮层与设置面板。 */
+.wb-overlay-backdrop {
+  background: rgba(3, 5, 10, 0.58);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.wb-dialog,
+.wb-settings-body,
+.wb-grant,
+.wb-receipt {
+  border: 1px solid var(--wb-border);
+  border-radius: var(--wb-radius-lg);
+  background: linear-gradient(165deg, rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0.03));
+  background-color: rgba(10, 13, 20, 0.78);
+  backdrop-filter: blur(24px) saturate(140%);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  box-shadow: var(--wb-shadow);
+}
+
+.wb-dialog-head {
+  border-bottom: 1px solid var(--wb-line);
+  font-family: var(--wb-font-display);
+}
+
+/* 滚动条与选区。 */
+.wb-root ::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+
+.wb-root ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 9999px;
+}
+
+.wb-root ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+.wb-root ::selection {
+  background: rgba(121, 180, 255, 0.28);
+}
+
+/* 浅色：冰霜极简的纸张玻璃。 */
+[data-wb-theme="light"] .wb-root,
+.wb-root[data-wb-theme="light"] {
+  --wb-canvas: #eef1f7;
+  --wb-grad-a: rgba(94, 152, 224, 0.38);
+  --wb-grad-b: rgba(229, 172, 102, 0.32);
+  --wb-grad-c: rgba(154, 130, 235, 0.22);
+  --wb-ink: #111318;
+  --wb-ink-2: rgba(20, 24, 32, 0.86);
+  --wb-muted: rgba(51, 60, 76, 0.66);
+  --wb-gold: #9e6d08;
+  --wb-gold-soft: rgba(158, 109, 8, 0.11);
+  --wb-accent: #2f5fe3;
+  --wb-accent-soft: rgba(47, 95, 227, 0.12);
+  --wb-ok: #0d8a5f;
+  --wb-warn: #c95d12;
+  --wb-danger: #cc2945;
+  --wb-danger-soft: rgba(204, 41, 69, 0.12);
+  --wb-panel: rgba(255, 255, 255, 0.55);
+  --wb-panel-2: rgba(255, 255, 255, 0.42);
+  --wb-panel-3: rgba(255, 255, 255, 0.64);
+  --wb-border: rgba(17, 19, 24, 0.14);
+  --wb-line: rgba(17, 19, 24, 0.10);
+  --wb-line-strong: rgba(17, 19, 24, 0.18);
+  --wb-hover: rgba(17, 19, 24, 0.05);
+  --wb-button-bg: #111318;
+  --wb-button-ink: #f8fafc;
+  --wb-shadow: 0 22px 50px -24px rgba(50, 63, 88, 0.38), 0 6px 18px -10px rgba(50, 63, 88, 0.22);
+  --wb-shadow-soft: 0 10px 28px -20px rgba(50, 63, 88, 0.35);
+  color: var(--wb-ink);
+}
+
+[data-wb-theme="light"] .wb-chat,
+[data-wb-theme="light"] .wb-canvas {
+  background-color: rgba(255, 255, 255, 0.46);
+}
+
+[data-wb-theme="light"] .wb-card,
+[data-wb-theme="light"] .wb-dialog,
+[data-wb-theme="light"] .wb-settings-body {
+  background-color: rgba(255, 255, 255, 0.72);
+}
+
+[data-wb-theme="light"] .wb-message[data-role="user"] {
+  background: linear-gradient(165deg, rgba(47, 95, 227, 0.12), rgba(47, 95, 227, 0.05));
+}
+
+/* 墨玉暖金：暖黑底 + 金线。 */
+[data-wb-palette="jade"] .wb-root,
+.wb-root[data-wb-palette="jade"] {
+  --wb-canvas: #0a0906;
+  --wb-grad-a: rgba(230, 185, 76, 0.20);
+  --wb-grad-b: rgba(154, 120, 46, 0.18);
+  --wb-grad-c: rgba(62, 48, 22, 0.28);
+  --wb-gold: #f0c766;
+  --wb-accent: #d9b25c;
+  --wb-accent-soft: rgba(217, 178, 92, 0.14);
+}
+
+/* 冰霜极简：冷白纸感，弱极光。 */
+[data-wb-palette="frost"] .wb-root,
+.wb-root[data-wb-palette="frost"] {
+  --wb-canvas: #f4f6fa;
+  --wb-ink: #141821;
+  --wb-ink-2: rgba(20, 24, 33, 0.86);
+  --wb-muted: rgba(56, 68, 88, 0.66);
+  --wb-gold: #8a6a1f;
+  --wb-accent: #3b6bd6;
+  --wb-border: rgba(20, 24, 33, 0.12);
+  --wb-line: rgba(20, 24, 33, 0.09);
+  --wb-line-strong: rgba(20, 24, 33, 0.16);
+  --wb-panel: rgba(255, 255, 255, 0.62);
+  --wb-button-bg: #141821;
+  --wb-button-ink: #f8fafc;
+}
+
+/* 减少动画：保留材质，去掉过渡。 */
+@media (prefers-reduced-motion: reduce) {
+  .wb-root *,
+  .wb-root *::before,
+  .wb-root *::after {
+    transition-duration: 0.001ms !important;
+    animation-duration: 0.001ms !important;
+  }
+}
+
+
+/* 窄宿主画布子视图必须占满槽位（P5 验收：canvas 宽 == 面板宽）。 */
+.wb-root[data-layout="narrow"][data-mobile-canvas="true"] .wb-canvas {
+  margin: 0;
+  width: 100%;
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+}
+
+.wb-root .wb-btn-primary:disabled {
+  background: rgba(248, 250, 252, 0.34);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: rgba(5, 6, 8, 0.58);
+  box-shadow: none;
+}
+
+[data-wb-theme="light"] .wb-root .wb-btn-primary:disabled {
+  background: rgba(17, 19, 24, 0.16);
+  color: rgba(17, 19, 24, 0.52);
+}
+
+/* 浅色模式：主按钮改为深色实体，避免白底白字。 */
+[data-wb-theme="light"] .wb-root .wb-btn-primary,
+[data-wb-theme="light"] .wb-root[data-wb-theme] .wb-btn-primary {
+  background: linear-gradient(180deg, #1c222d, #111318);
+  border-color: rgba(17, 19, 24, 0.55);
+  color: #f8fafc;
+  box-shadow: 0 10px 24px -14px rgba(17, 19, 24, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+[data-wb-theme="light"] .wb-root .wb-btn-primary:hover {
+  background: #1c222d;
+}
+
+[data-wb-theme="light"] .wb-root .wb-btn-primary:disabled {
+  background: rgba(17, 19, 24, 0.14);
+  border-color: rgba(17, 19, 24, 0.18);
+  color: rgba(17, 19, 24, 0.55);
 }

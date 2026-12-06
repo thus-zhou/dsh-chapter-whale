@@ -52,11 +52,11 @@
 ## 五、候选安装包
 
 - 文件：`dsh-chapter-whale-0.8.0.tgz`
-- 大小：**13,101,316 字节**
-- SHA-256：`a801289f8344afc2192825e1d796bbb5b561b5baf8ba960cfa374de04e07cd0c`
-- 受管清单：`buildId=71082ad06e3bdbe04673b44aa3c8553d391678b24105089f4f17f8ec8aeb4d2b`，`check-release --local` 1296 个文件一致。
+- 大小：**13,104,847 字节**
+- SHA-256：`1436a1c4e382d80b830567759693ff36c3ef7071fe854cdedeaf034aa8299ffc`
+- 受管清单：`buildId=1a5e5b62c88d647f92040583c3e3e4cdacf0af54cb73c147d11c515670718ac8`，`check-release --local` 1296 个文件一致。
 - 复现：`npm pack`（前置 `check-release --local`）；包内 `contracts/`、`packages/workbench/dist/`、`packages/host-dsh/dist/` 与五个 `backend/cw_*` 均已包含。运行时仍复用已发布的 v0.7.0 归档，未重建 Windows 运行时。
-- CI：`Agent candidate` 工作流在 ubuntu-latest 重新构建同一包、跑工作台矩阵、解包复验并上传 artifact（`dsh-chapter-whale-agent-candidate`，约 15 MB），SHA-256 由 `candidate.sha256` 随包提供。
+- CI：`Agent candidate` 工作流在 ubuntu-latest 重新构建同一包、跑工作台矩阵、解包复验并上传 artifact（`dsh-chapter-whale-agent-candidate`，约 15 MB）。CI 构建（npm 10 / Node 22）为 13,095,311 字节，SHA-256 `3e0d4c156bbe34fd06f38b95f62d1dfb34ba4781b1cdbc5e263a3ed2fe5a097f`；本地 Linux 构建为 13,104,847 字节，SHA-256 `a801289f…7cd0c`。两者同为 1366 个文件，差异来自 npm/zlib 的压缩实现而非内容；评审以 CI artifact 内 `candidate.sha256` 为准。
 
 ## 六、升级与回滚
 

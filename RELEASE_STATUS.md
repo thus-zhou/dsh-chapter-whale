@@ -2,7 +2,7 @@
 
 ## 对话式 Agent v1 候选分支（未发布）
 
-本分支在 0.8.0 基础上引入 `backend/cw_core|cw_domain|cw_adapters|cw_migrate|cw_app`、`contracts/v1` 与 `packages/workbench/dist`，并把它们纳入受管清单：`buildId = 71082ad06e3bdbe04673b44aa3c8553d391678b24105089f4f17f8ec8aeb4d2b`，`node scripts/check-release.mjs --local` 校验 1296 个文件（跳过 2253 个缺席 runtime 项）。
+本分支在 0.8.0 基础上引入 `backend/cw_core|cw_domain|cw_adapters|cw_migrate|cw_app`、`contracts/v1` 与 `packages/workbench/dist`，并把它们纳入受管清单：`buildId = 1a5e5b62c88d647f92040583c3e3e4cdacf0af54cb73c147d11c515670718ac8`，`node scripts/check-release.mjs --local` 校验 1296 个文件（跳过 2253 个缺席 runtime 项）。
 
 候选分支**未**创建 GitHub Release、未发布 npm，也未重建 Windows 轻量包运行时；安装包仍复用已发布的 v0.7.0 运行时。切换开关为 `CW_AGENT_V1=1`（后端挂载）与插件配置 `agentV1=true`（语义工具），关闭即回退旧入口。
 

@@ -1,7 +1,7 @@
 {
-  "generatedAt": "2026-12-06T10:44:16Z",
+  "generatedAt": "2026-12-06T11:43:39Z",
   "phase": 5,
-  "command": "PLAYWRIGHT_BROWSERS_PATH=/home/ubuntu/.cache/ms-playwright /home/ubuntu/venvs/dsh/bin/python tests/workbench/run.py",
+  "command": "PLAYWRIGHT_BROWSERS_PATH=<playwright cache> python tests/workbench/run.py",
   "viewport": {
     "width": 1280,
     "height": 900
@@ -22,7 +22,7 @@
       "expected": "产物不含作者数据、本机路径或密钥",
       "actual": "clean",
       "status": "PASS",
-      "details": "400336 bytes · clean"
+      "details": "400636 bytes · clean"
     },
     {
       "id": "bundle-exports",
@@ -69,11 +69,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 10,
+        "tested": 6,
         "failures": []
       },
       "status": "PASS",
-      "details": "10 个按钮"
+      "details": "6 个按钮"
     },
     {
       "id": "hit-bottom-320",
@@ -146,11 +146,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 10,
+        "tested": 7,
         "failures": []
       },
       "status": "PASS",
-      "details": "10 个按钮"
+      "details": "7 个按钮"
     },
     {
       "id": "hit-bottom-360",
@@ -223,11 +223,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 10,
+        "tested": 7,
         "failures": []
       },
       "status": "PASS",
-      "details": "10 个按钮"
+      "details": "7 个按钮"
     },
     {
       "id": "hit-bottom-420",
@@ -300,11 +300,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 10,
+        "tested": 7,
         "failures": []
       },
       "status": "PASS",
-      "details": "10 个按钮"
+      "details": "7 个按钮"
     },
     {
       "id": "hit-bottom-599",
@@ -377,11 +377,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 11,
+        "tested": 8,
         "failures": []
       },
       "status": "PASS",
-      "details": "11 个按钮"
+      "details": "8 个按钮"
     },
     {
       "id": "hit-bottom-600",
@@ -412,11 +412,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 8,
+        "tested": 6,
         "failures": []
       },
       "status": "PASS",
-      "details": "8 个按钮"
+      "details": "6 个按钮"
     },
     {
       "id": "canvas-close-600",
@@ -454,11 +454,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 11,
+        "tested": 8,
         "failures": []
       },
       "status": "PASS",
-      "details": "11 个按钮"
+      "details": "8 个按钮"
     },
     {
       "id": "hit-bottom-620",
@@ -489,11 +489,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 8,
+        "tested": 6,
         "failures": []
       },
       "status": "PASS",
-      "details": "8 个按钮"
+      "details": "6 个按钮"
     },
     {
       "id": "canvas-close-620",
@@ -531,11 +531,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 11,
+        "tested": 8,
         "failures": []
       },
       "status": "PASS",
-      "details": "11 个按钮"
+      "details": "8 个按钮"
     },
     {
       "id": "hit-bottom-959",
@@ -566,11 +566,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 8,
+        "tested": 6,
         "failures": []
       },
       "status": "PASS",
-      "details": "8 个按钮"
+      "details": "6 个按钮"
     },
     {
       "id": "canvas-close-959",
@@ -608,22 +608,22 @@
       "category": "layout",
       "expected": "双栏 chat>=360 canvas>=420",
       "actual": {
-        "chat": 422,
-        "canvas": 531
+        "chat": 398,
+        "canvas": 519
       },
       "status": "PASS",
-      "details": "chat 422 · canvas 531"
+      "details": "chat 398 · canvas 519"
     },
     {
       "id": "hit-top-960",
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 10,
+        "tested": 7,
         "failures": []
       },
       "status": "PASS",
-      "details": "10 个按钮"
+      "details": "7 个按钮"
     },
     {
       "id": "hit-bottom-960",
@@ -654,11 +654,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 11,
+        "tested": 9,
         "failures": []
       },
       "status": "PASS",
-      "details": "11 个按钮"
+      "details": "9 个按钮"
     },
     {
       "id": "canvas-close-960",
@@ -696,22 +696,22 @@
       "category": "layout",
       "expected": "双栏 chat>=360 canvas>=420",
       "actual": {
-        "chat": 563,
-        "canvas": 710
+        "chat": 539,
+        "canvas": 698
       },
       "status": "PASS",
-      "details": "chat 563 · canvas 710"
+      "details": "chat 539 · canvas 698"
     },
     {
       "id": "hit-top-1280",
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 10,
+        "tested": 7,
         "failures": []
       },
       "status": "PASS",
-      "details": "10 个按钮"
+      "details": "7 个按钮"
     },
     {
       "id": "hit-bottom-1280",
@@ -742,11 +742,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 11,
+        "tested": 9,
         "failures": []
       },
       "status": "PASS",
-      "details": "11 个按钮"
+      "details": "9 个按钮"
     },
     {
       "id": "canvas-close-1280",
@@ -776,11 +776,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 5,
+        "tested": 4,
         "failures": []
       },
       "status": "PASS",
-      "details": "5 个按钮"
+      "details": "4 个按钮"
     },
     {
       "id": "settings-960",
@@ -1148,15 +1148,15 @@
         "rootClient": 620,
         "bodyScroll": 620,
         "bodyClient": 620,
-        "headerScroll": 620,
-        "headerClient": 620,
+        "headerScroll": 594,
+        "headerClient": 594,
         "box": {
           "width": 620,
           "height": 720
         }
       },
       "status": "PASS",
-      "details": "root 620/620 · header 620/620"
+      "details": "root 620/620 · header 594/594"
     },
     {
       "id": "zoom-200-proxy",
@@ -1212,9 +1212,9 @@
   ],
   "build": {
     "workbenchJs": "packages/workbench/dist/workbench.js",
-    "workbenchJsBytes": 400336,
+    "workbenchJsBytes": 400636,
     "workbenchCss": "packages/workbench/dist/workbench.css",
-    "workbenchCssBytes": 21307,
+    "workbenchCssBytes": 35672,
     "hygiene": "clean"
   },
   "nodeTests": {
@@ -1222,7 +1222,7 @@
     "exitCode": 0,
     "passed": 12,
     "failed": 0,
-    "outputTail": "✔ 乐观消息在 ack 与事件重放后只保留一条 (2.400237ms)\n✔ 旧书/旧代次的异步结果被拒收 (0.228097ms)\n✔ 事件 seq 单调，重放不重复追加卡片 (0.417083ms)\n✔ 草稿按 bookId 隔离，切书不丢另一本 (0.256432ms)\n✔ 画布固定或未保存时自动打开只进入待查看 (0.786687ms)\n✔ 另一本书的画布目标不会在当前书打开 (0.304162ms)\n✔ 布局测量只按容器宽度切换三档 (0.795233ms)\n✔ 审批挑战签发后只能消费一次 (2.573072ms)\n✔ 策略版本变化与过期都返回 stale_approval (0.358032ms)\n✔ 模型路径永远不能提交审批决定 (0.3193ms)\n✔ 同一元素重复挂载只创建一套根，引用计数归零才卸载 (0.323747ms)\n✔ Cordis effect 释放时只卸载一次 (0.308619ms)\nℹ tests 12\nℹ suites 0\nℹ pass 12\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 93.364346"
+    "outputTail": "✔ 乐观消息在 ack 与事件重放后只保留一条 (2.436035ms)\n✔ 旧书/旧代次的异步结果被拒收 (0.250441ms)\n✔ 事件 seq 单调，重放不重复追加卡片 (0.47409ms)\n✔ 草稿按 bookId 隔离，切书不丢另一本 (0.279966ms)\n✔ 画布固定或未保存时自动打开只进入待查看 (0.465364ms)\n✔ 另一本书的画布目标不会在当前书打开 (0.331533ms)\n✔ 布局测量只按容器宽度切换三档 (0.769836ms)\n✔ 审批挑战签发后只能消费一次 (2.474928ms)\n✔ 策略版本变化与过期都返回 stale_approval (0.303159ms)\n✔ 模型路径永远不能提交审批决定 (0.317196ms)\n✔ 同一元素重复挂载只创建一套根，引用计数归零才卸载 (0.327385ms)\n✔ Cordis effect 释放时只卸载一次 (0.295986ms)\nℹ tests 12\nℹ suites 0\nℹ pass 12\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 90.817854"
   },
   "consoleErrors": []
 }

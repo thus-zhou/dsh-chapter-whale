@@ -22,6 +22,10 @@ export const WORKBENCH_VERSION = '0.1.0';
 export interface MountOptions extends WorkbenchStoreOptions {
   /** 宿主通道名，仅用于界面文案，不承载凭据。 */
   authorChannelName?: string;
+  /** 0.8 视觉基线：深色玻璃（默认）或浅色纸张玻璃。 */
+  theme?: 'dark' | 'light';
+  /** 0.8 三套材质：星曜极光（默认）/ 墨玉暖金 / 冰霜极简。 */
+  palette?: 'aurora' | 'jade' | 'frost';
 }
 
 export interface WorkbenchHandle {
@@ -45,6 +49,10 @@ export function mountWorkbench(
   root.render(<App store={store} />);
   el.setAttribute('data-workbench', 'mounted');
   el.setAttribute('data-author-channel', options.authorChannelName ?? 'author');
+  const palette = options.palette ?? 'aurora';
+  const theme = options.theme ?? (palette === 'frost' ? 'light' : 'dark');
+  el.setAttribute('data-wb-palette', palette);
+  el.setAttribute('data-wb-theme', theme);
 
   let unmounted = false;
   const handle: WorkbenchHandle = {
@@ -57,6 +65,8 @@ export function mountWorkbench(
       store.destroy();
       el.removeAttribute('data-workbench');
       el.removeAttribute('data-author-channel');
+      el.removeAttribute('data-wb-theme');
+      el.removeAttribute('data-wb-palette');
       MOUNTED.delete(el);
     },
   };

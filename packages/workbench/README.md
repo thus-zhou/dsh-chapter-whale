@@ -35,6 +35,18 @@ handle.unmount();
 - 同一元素重复 `mountWorkbench` 返回同一 handle；`unmount()` 释放订阅、React 根和样式属性。
 - 导出还包括 `WorkbenchStore`、`reducer`、`initialState`、`HttpTransport`、`FakeTransport`、`layoutModeFor` 及全部 v1 DTO 类型。
 
+## 视觉基线（0.8 Liquid Glass）
+
+样式对齐 0.8 的 `assets/atelier-native.css`：极光底 + 磨砂玻璃、金色品牌强调、蓝色状态色、26/17/12 px 圆角、编辑衬线正文；布局仍只由容器宽度 `data-layout` 决定。
+
+```ts
+mountWorkbench(el, transport, { theme: 'light', palette: 'frost' });
+// theme: 'dark' | 'light'（默认 dark；frost 默认 light）
+// palette: 'aurora'（星曜极光）| 'jade'（墨玉暖金）| 'frost'（冰霜极简）
+```
+
+宿主可在挂载后修改 `el.dataset.wbTheme` / `el.dataset.wbPalette` 做外观切换；组件不保存用户外观偏好。
+
 ## 传输契约
 
 `WorkbenchTransport`（`src/transport.ts`）是唯一服务端依赖：

@@ -11070,6 +11070,10 @@ function mountWorkbench(el, transport, options = {}) {
   root.render(/* @__PURE__ */ (0, import_jsx_runtime19.jsx)(App, { store }));
   el.setAttribute("data-workbench", "mounted");
   el.setAttribute("data-author-channel", options.authorChannelName ?? "author");
+  const palette = options.palette ?? "aurora";
+  const theme = options.theme ?? (palette === "frost" ? "light" : "dark");
+  el.setAttribute("data-wb-palette", palette);
+  el.setAttribute("data-wb-theme", theme);
   let unmounted = false;
   const handle = {
     store,
@@ -11081,6 +11085,8 @@ function mountWorkbench(el, transport, options = {}) {
       store.destroy();
       el.removeAttribute("data-workbench");
       el.removeAttribute("data-author-channel");
+      el.removeAttribute("data-wb-theme");
+      el.removeAttribute("data-wb-palette");
       MOUNTED.delete(el);
     }
   };
