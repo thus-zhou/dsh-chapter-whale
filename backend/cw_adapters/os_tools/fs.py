@@ -48,6 +48,12 @@ def _resolve(ctx: ToolContext, raw: str) -> Path:
     target = real(candidate)
     if not any(is_within(target, root) or target == root for root in _roots(ctx)):
         raise Forbidden("path escapes the authorized roots", details={"path": str(target)})
+    # Internal state (approval nonces, grants, publication intents) lives in
+    # .chapterwhale/*.sqlite3.  Reading it through the author's own R0 file
+    # tool would hand the model the very tokens the policy withholds.
+    internal = {".chapterwhale", "book.sqlite3", "workspace.sqlite3"}
+    if any(part in internal for part in target.parts) or target.name.startswith(".cwtmp-"):
+        raise Forbidden("internal state files are not readable by tools", details={"path": str(target)})
     return target
 
 

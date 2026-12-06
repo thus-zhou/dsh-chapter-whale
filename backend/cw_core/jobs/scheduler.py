@@ -93,6 +93,16 @@ class JobStore:
         for grant in grants:
             if not isinstance(grant, dict) or not (grant.get("toolPattern") or grant.get("tool")):
                 raise Invalid("each job grant needs a toolPattern")
+            pattern = str(grant.get("toolPattern") or grant.get("tool"))
+            risk = int(grant.get("riskCeiling", grant.get("risk", 1)))
+            # A model-authored job must never mint the very grant that would
+            # suppress its own author approval.  Only book-domain R0-R2 tools
+            # can be pre-authorised by a job; shell/publish/* need the author
+            # channel (or an approval on every background run).
+            if risk > 2:
+                raise Invalid("job grants may not exceed R2")
+            if pattern == "*" or pattern.startswith(("os.", "publish.")):
+                raise Invalid("job grants may not cover shell or publication tools")
         now = iso_utc(self.clock.now())
         principal = spec.get("principalId") or f"job:{job_id}"
         if not str(principal).startswith("job:"):

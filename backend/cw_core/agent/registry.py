@@ -128,4 +128,6 @@ class ToolRegistry:
                 continue
             if expected in types and not isinstance(value, types[expected]):
                 raise Invalid(f"argument {name!r} must be {expected}")
+            if expected == "integer" and isinstance(value, bool):
+                raise Invalid(f"argument {name!r} must be integer")
         return None

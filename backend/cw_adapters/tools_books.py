@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from cw_core.agent.registry import Tool, ToolContext, ToolRegistry
-from cw_core.errors import Invalid
+from cw_core.errors import Forbidden, Invalid
 from cw_core.policy.engine import ToolSpec
 
 
@@ -121,11 +121,19 @@ def _publish_prepare(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
 
 
 def _publish_submit(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
-    return ctx.require("publication").submit(args["intentId"])
+    service = ctx.require("publication")
+    intent = service.intent(args["intentId"])
+    if not ctx.scope.get("bookId") or intent["bookId"] != ctx.scope["bookId"]:
+        raise Forbidden("publication intent belongs to another book")
+    return service.submit(args["intentId"])
 
 
 def _publish_reconcile(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
-    return ctx.require("publication").reconcile(args["intentId"])
+    service = ctx.require("publication")
+    intent = service.intent(args["intentId"])
+    if not ctx.scope.get("bookId") or intent["bookId"] != ctx.scope["bookId"]:
+        raise Forbidden("publication intent belongs to another book")
+    return service.reconcile(args["intentId"])
 
 
 def _brief(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:

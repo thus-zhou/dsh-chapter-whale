@@ -56,6 +56,14 @@ class PublicationService:
         atomic instead of raising "cannot start a transaction within a
         transaction".
         """
+        in_thread = getattr(self.db, "in_transaction_this_thread", None)
+        if callable(in_thread):
+            if in_thread():
+                yield self.db
+                return
+            with self.db.tx():
+                yield self.db
+            return
         connection = getattr(self.db, "connection", None)
         if connection is not None and connection.in_transaction:
             yield self.db

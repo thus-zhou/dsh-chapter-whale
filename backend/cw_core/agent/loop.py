@@ -202,12 +202,18 @@ class AgentLoop:
                 binding, effort, scene = self._route("general")
                 attempt_id = None
                 if self.ledger is not None:
-                    attempt = self.ledger.reserve(
-                        logical_call_id=new_id("lc"), ordinal=1, scope="book" if run["bookId"] else "workspace",
-                        scene=scene, provider_id=binding.provider_id, model_id=binding.model_id,
-                        config_rev=0, effort_requested=effort, effort_effective=effort,
-                        run_id=run_id, step_id=step_id, book_id=run["bookId"],
-                    )
+                    try:
+                        attempt = self.ledger.reserve(
+                            logical_call_id=new_id("lc"), ordinal=1, scope="book" if run["bookId"] else "workspace",
+                            scene=scene, provider_id=binding.provider_id, model_id=binding.model_id,
+                            config_rev=0, effort_requested=effort, effort_effective=effort,
+                            run_id=run_id, step_id=step_id, book_id=run["bookId"],
+                        )
+                    except CwError as exc:
+                        self.journal.append("run.error", {"runId": run_id, "error": exc.to_dict()},
+                                            session_id=current["sessionId"], book_id=current["bookId"])
+                        self.store.transition(run_id, "failed")
+                        raise
                     attempt_id = attempt["attemptId"]
                     self.ledger.dispatch(attempt_id)
                 request = ModelRequest(
@@ -366,7 +372,6 @@ class AgentLoop:
                     messages.append({
                         "role": "tool",
                         "tool_call_id": call_id,
-                        "name": call["toolId"].replace(".", "__"),
                         "content": json.dumps(
                             updated["result"] if updated["status"] == "succeeded" else (updated["error"] or {}),
                             ensure_ascii=False,

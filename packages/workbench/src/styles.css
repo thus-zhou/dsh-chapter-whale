@@ -165,6 +165,24 @@
   font-size: 0.82rem;
 }
 
+.wb-new-book {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.wb-new-book input {
+  width: 9rem;
+  min-height: 1.85rem;
+  padding: 0.2rem 0.5rem;
+  border: 1px solid var(--wb-border);
+  border-radius: 0.45rem;
+  background: var(--wb-panel-2);
+  color: var(--wb-text);
+  font: inherit;
+  font-size: 0.82rem;
+}
+
 .wb-root .wb-btn-primary {
   background: var(--wb-accent-strong);
   border-color: transparent;

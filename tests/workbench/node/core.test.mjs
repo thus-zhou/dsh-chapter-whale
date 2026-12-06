@@ -306,3 +306,37 @@ test('布局测量只按容器宽度切换三档', () => {
     'wide',
   ]);
 });
+
+test('SNAPSHOT 恢复 pending approval 并把它挂到消息卡片', () => {
+  let state = baseState();
+  state = reducer(state, {
+    type: 'SNAPSHOT',
+    meta,
+    snapshot: {
+      sessionId: 'sess-1',
+      scope: 'book',
+      bookId: 'book-1',
+      sessionRev: 2,
+      asOfSeq: 4,
+      messages: [
+        {
+          messageId: 'm-user', clientMessageId: 'c1', role: 'user', text: '写第一章',
+          seq: 1, createdAt: '2026-01-01T00:00:00Z', status: 'completed', opId: null, cards: [],
+        },
+      ],
+      run: { runId: 'run-1', status: 'awaiting_approval', rev: 1, phase: '', planRev: 0,
+             model: null, startedAt: '', updatedAt: '', stepCount: 0 },
+      approvals: [{
+        approvalId: 'apv-1', messageId: 'm-user', opId: 'apv-1', operation: 'fs.write note.txt',
+        scope: '/books/book-1', destination: 'fs.write', budget: null, risk: 'R1', policyRev: 1,
+        expiresAt: null, status: 'pending', decision: null, nonce: 'n-1',
+      }],
+      resources: {},
+    },
+  });
+  assert.equal(state.approvals['apv-1'].status, 'pending');
+  const card = state.timeline.messages[0].cards.find((item) => item.kind === 'approval');
+  assert.equal(card.approvalId, 'apv-1');
+  assert.equal(card.scope, '/books/book-1');
+  assert.equal(state.activeRun.run.status, 'awaiting_approval');
+});

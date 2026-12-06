@@ -168,7 +168,7 @@ class Application:
 
     def submit_turn(self, session_id: str, text: str, *, client_message_id: Optional[str] = None,
                     run_mode: str = "interactive", attachments: Optional[List[Dict[str, Any]]] = None,
-                    subject: str = "author:local",
+                    subject: str = "author:local", budget: Optional[Dict[str, Any]] = None,
                     expected_session_rev: Optional[int] = None) -> Dict[str, Any]:
         session = self.journal.session(session_id)
         if expected_session_rev is not None and int(session["revision"]) != int(expected_session_rev):
@@ -176,6 +176,7 @@ class Application:
         started = self.loop.start_run(
             session_id=session_id, book_id=session["bookId"], subject=subject, text=text,
             client_message_id=client_message_id, attachments=attachments, run_mode=run_mode,
+            budget=budget,
         )
         if started.get("deduped"):
             return {"deduped": True, **started["response"]}
@@ -209,10 +210,11 @@ class Application:
             scope["rootIds"] = [str(self.root)]
         return scope
 
-    def decide_approval(self, approval_id: str, *, decision: str, nonce: str, scope_choice: str = "once",
-                        expected_policy_rev: Optional[int] = None, author_channel: bool = False) -> Dict[str, Any]:
-        if scope_choice not in ("once", "session"):
-            raise Conflict("scopeChoice must be 'once' or 'session'")
+    def decide_approval(self, approval_id: str, *, decision: str, nonce: Optional[str] = None,
+                        scope_choice: str = "once", expected_policy_rev: Optional[int] = None,
+                        author_channel: bool = False) -> Dict[str, Any]:
+        if scope_choice not in ("once", "book", "tool", "job", "session"):
+            raise Conflict("scopeChoice must be once, book, tool, job or session")
         approval = self.approvals.get(approval_id)
         if author_channel:
             # The bearer/X-Author-Channel token is the real boundary; the UI's
@@ -227,11 +229,19 @@ class Application:
             # current book workflow but still expires instead of becoming a
             # forever write-anywhere permission.
             uses = 1 if scope_choice == "once" else None
+            grant_constraints = dict(approval.get("constraints") or {})
+            if scope_choice in ("book", "tool", "job"):
+                # "此作品以后允许" authorises the tool+scope, not one exact
+                # argument blob; keeping argsDigest made the button a 15-minute
+                # single-argument grant in disguise.
+                grant_constraints.pop("argsDigest", None)
+                grant_constraints.pop("args", None)
             self.grants.add(subject=approval["subject"], tool_pattern=approval["toolId"],
                             risk_ceiling=approval["risk"], scope=approval["scope"],
-                            constraints=approval.get("constraints") or {},
+                            constraints=grant_constraints,
                             policy_rev=approval["policyRev"] + 1, uses_remaining=uses,
-                            expires_at=approval["expiresAt"] if scope_choice == "session" else None)
+                            expires_at=None if scope_choice in ("book", "tool", "job") else
+                            (approval["expiresAt"] if scope_choice == "session" else None))
         run_id = approval["runId"]
         if run_id and decision == "allow":
             self.resume_run(run_id)
@@ -269,7 +279,131 @@ class Application:
         }
 
     def events(self, session_id: str, after: int = 0, limit: int = 500) -> List[Dict[str, Any]]:
-        return self.journal.events_after(session_id, after, limit)
+        rows = self.journal.events_after(session_id, after, limit)
+        messages = self.journal.messages(session_id)
+        message_id = messages[-1]["messageId"] if messages else ""
+        mapped: List[Dict[str, Any]] = []
+        for event in rows:
+            payload = event.get("payload") or {}
+            kind = event.get("type")
+            if kind == "approval.required":
+                approval = payload.get("approval") or {}
+                approval_id = approval.get("approvalId")
+                if approval_id:
+                    try:
+                        full = self.approvals.get(approval_id)
+                    except Exception:
+                        full = None
+                    if full:
+                        event = {**event, "type": "approval.requested",
+                                 "payload": {"approval": self._approval_dto(full, message_id)}}
+            elif kind in ("run.queued", "run.started", "run.completed", "run.error", "run.stalled"):
+                run_id = payload.get("runId")
+                if run_id:
+                    try:
+                        run = self._run_dto(run_id)
+                    except Exception:
+                        run = None
+                    if run:
+                        event = {**event, "type": "run.state", "payload": {"run": run}}
+            elif kind == "text.delta":
+                event = {**event, "type": "message.delta",
+                         "payload": {"runId": payload.get("runId"), "text": payload.get("text", "")}}
+            elif kind in ("tool.call", "tool.result", "tool.error"):
+                step = self._step_dto(event)
+                if step:
+                    event = {**event, "type": "tool.result" if kind != "tool.call" else "tool.intent",
+                             "payload": {"step": step}}
+            mapped.append(event)
+        return mapped
+
+    def _run_dto(self, run_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            raw = self.store.run(run_id)
+        except NotFound:
+            return None
+        step_count = int(self.db.scalar(
+            "SELECT COUNT(*) FROM tool_calls WHERE run_id=?", (raw["runId"],)
+        ) or 0)
+        return {
+            "runId": raw["runId"],
+            "status": raw["state"],
+            "rev": raw["rev"],
+            "phase": raw.get("purpose") or "",
+            "planRev": raw["planRev"],
+            "model": None,
+            "startedAt": raw["createdUtc"],
+            "updatedAt": raw["updatedUtc"],
+            "stepCount": step_count,
+        }
+
+    def _step_dto(self, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        payload = event.get("payload") or {}
+        call_id = payload.get("callId")
+        if not call_id:
+            return None
+        row = self.db.one("SELECT * FROM tool_calls WHERE call_id=?", (call_id,))
+        if row is None:
+            return None
+        status = {"succeeded": "completed", "failed": "failed"}.get(row["status"], "started")
+        return {
+            "stepId": call_id,
+            "runId": row["run_id"],
+            "toolId": row["tool_id"],
+            "status": status,
+            "summary": row["tool_id"],
+        }
+
+    def _approval_dto(self, full: Dict[str, Any], message_id: str) -> Dict[str, Any]:
+        scope = full.get("scope") or {}
+        roots = scope.get("rootIds") or []
+        scope_label = ", ".join(str(item) for item in roots) if isinstance(roots, list) else str(scope)
+        return {
+            "approvalId": full["approvalId"],
+            "messageId": message_id,
+            "opId": full["approvalId"],
+            "operation": full.get("operation") or full["toolId"],
+            "scope": scope_label or "作品工作区",
+            "destination": full["toolId"],
+            "budget": None,
+            "risk": f"R{int(full['risk'])}",
+            "policyRev": full["policyRev"],
+            "expiresAt": full.get("expiresAt"),
+            "status": "pending",
+            "decision": None,
+            "nonce": full.get("nonce"),
+        }
+
+    def snapshot(self, session_id: str) -> Dict[str, Any]:
+        """Canonical workbench snapshot: session + messages + current run + pending approval."""
+        session = self.journal.session(session_id)
+        messages = self.journal.messages(session_id)
+        message_id = messages[-1]["messageId"] if messages else ""
+        row = self.db.one(
+            "SELECT run_id FROM runs WHERE session_id=? ORDER BY created_utc DESC, rowid DESC LIMIT 1",
+            (session_id,),
+        )
+        run = None
+        approvals: List[Dict[str, Any]] = []
+        if row is not None:
+            run = self._run_dto(row["run_id"])
+            raw = self.store.run(row["run_id"])
+            pending = self.approvals.pending(raw["subject"], run_id=raw["runId"])
+            if pending is not None:
+                try:
+                    full = self.approvals.get(pending["approvalId"])
+                except Exception:
+                    full = None
+                if full:
+                    approvals.append(self._approval_dto(full, message_id))
+        return {
+            "session": session,
+            "asOfSeq": self.journal.last_seq(session_id),
+            "messages": messages,
+            "run": run,
+            "approvals": approvals,
+            "resources": {},
+        }
 
     def close(self) -> None:
         for store in self._books.values():

@@ -66,13 +66,21 @@ def register_model_tools(registry: ToolRegistry) -> None:
                                                        "modelId": {"type": "string"},
                                                        "expectedRev": {"type": "integer"},
                                                        "currency": {"type": "string"},
-                                                       "input": {"type": "string"}, "output": {"type": "string"}},
+                                                       "input": {"type": "string"}, "output": {"type": "string"},
+                                                       "cacheRead": {"type": "string"},
+                                                       "cacheWrite": {"type": "string"},
+                                                       "reasoning": {"type": "string"},
+                                                       "inheritInputFor": {"type": "array", "items": {"type": "string"}},
+                                                       "fxId": {"type": "string"},
+                                                       "opId": {"type": "string"}},
                       "required": ["providerId", "modelId", "input", "output"]}), _price))
     registry.register(Tool(ToolSpec(
         id="cost.query", version="1.0.0", risk=0, effect="read", idempotency="pure", timeout_ms=15000,
         description="查看费用汇总",
         input_schema={"type": "object", "properties": {"bookId": {"type": "string"},
                                                        "chapterId": {"type": "string"},
+                                                       "fromUtc": {"type": "string"},
+                                                       "toUtc": {"type": "string"},
                                                        "groupBy": {"type": "string"},
                                                        "limit": {"type": "integer"},
                                                        "cursor": {"type": "string"}}}), _costs))
@@ -80,5 +88,6 @@ def register_model_tools(registry: ToolRegistry) -> None:
         id="config.propose", version="1.0.0", risk=1, effect="change_config",
         idempotency="operation_key", timeout_ms=15000, description="提出模型配置修改（返回 diff）",
         input_schema={"type": "object", "properties": {"diff": {"type": "object"},
-                                                       "expectedRev": {"type": "integer"}},
+                                                       "expectedRev": {"type": "integer"},
+                                                       "opId": {"type": "string"}},
                       "required": ["diff"]}), _config))

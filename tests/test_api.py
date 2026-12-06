@@ -74,12 +74,53 @@ class ApiTests(unittest.TestCase):
         costs = self.client.get("/api/v1/costs", params={"bookId": self.book_id}).json()
         self.assertEqual("day", costs["groupBy"])
 
+    def test_pending_approval_is_in_snapshot_and_decision_needs_no_client_nonce(self):
+        target = str(self.app._books[self.book_id].root / "note.txt")
+        self.app.loop.model = FakeModel([
+            {"toolCalls": [{"name": "fs.write", "args": {"path": target, "text": "hello"}}]},
+            {"text": "完成"},
+        ])
+        turn = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
+                                json={"clientMessageId": "approval-1", "text": "写文件"}).json()
+        self.assertIn("approval", turn)
+        kinds = [event["type"] for event in self.app.events(self.session_id, 0)]
+        self.assertIn("approval.requested", kinds)
+        self.assertNotIn("approval.required", kinds)
+        snapshot = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()
+        self.assertEqual(1, len(snapshot["approvals"]))
+        approval = snapshot["approvals"][0]
+        self.assertEqual("pending", approval["status"])
+        self.assertEqual("R1", approval["risk"])
+        self.assertIsInstance(approval["scope"], str)
+        self.assertTrue(approval["nonce"])
+        decided = self.client.post(f"/api/v1/approvals/{approval['approvalId']}/decision",
+                                   json={"decision": "allow", "scopeChoice": "once",
+                                         "expectedPolicyRev": approval["policyRev"]})
+        self.assertEqual(200, decided.status_code, decided.text)
+        self.assertEqual("allow", decided.json()["decision"])
+        self.assertTrue(Path(target).exists())
+
+    def test_turn_budget_is_enforced_before_model_call(self):
+        response = self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={
+            "clientMessageId": "budget-0", "text": "写一句",
+            "budget": {"maxCny": "0", "maxCalls": 0},
+        })
+        self.assertEqual(402, response.status_code, response.text)
+        attempts = self.app.db.query("SELECT * FROM model_attempts WHERE run_id IN"
+                                     " (SELECT run_id FROM runs WHERE session_id=?)", (self.session_id,))
+        self.assertEqual(0, len(attempts))
+        run = self.app.db.one("SELECT state FROM runs WHERE session_id=? ORDER BY created_utc DESC LIMIT 1",
+                              (self.session_id,))
+        self.assertEqual("failed", run["state"])
+
     def test_events_after_turn(self):
         self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
                          json={"clientMessageId": "m2", "text": "写一句"})
         events = self.app.events(self.session_id, 0)
         types = [event["type"] for event in events]
-        self.assertIn("run.completed", types)
+        self.assertIn("run.state", types)
+        self.assertTrue(any(event["payload"].get("run") for event in events if event["type"] == "run.state"))
+        self.assertNotIn("run.completed", types)
 
 
 if __name__ == "__main__":

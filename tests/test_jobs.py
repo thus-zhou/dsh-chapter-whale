@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from cw_adapters.models.fake import FakeModel  # noqa: E402
 from cw_app.bootstrap import Application  # noqa: E402
 from cw_app.worker import JobRunner  # noqa: E402
-from cw_core.errors import Conflict  # noqa: E402
+from cw_core.errors import Conflict, Invalid  # noqa: E402
 from cw_core.jobs.scheduler import Schedule  # noqa: E402
 from cw_core.ports.clock import FixedClock  # noqa: E402
 
@@ -182,6 +182,20 @@ class JobTests(unittest.TestCase):
         result = runner._run_slot(slot, "worker:a")
         self.assertEqual("already_running", result["state"])
         self.assertEqual("leased", self.app.jobs.slot(slot["slotId"])["state"])
+
+    def test_job_grants_cannot_mint_shell_or_r3(self):
+        with self.assertRaises(Invalid):
+            self.app.jobs.create({
+                "bookId": self.book["bookId"], "kind": "daily_write",
+                "schedule": {"mode": "daily", "localTime": "20:00"}, "tz": "Asia/Shanghai",
+                "grants": [{"toolPattern": "os.shell", "riskCeiling": 3}],
+            })
+        with self.assertRaises(Invalid):
+            self.app.jobs.create({
+                "bookId": self.book["bookId"], "kind": "daily_write",
+                "schedule": {"mode": "daily", "localTime": "20:00"}, "tz": "Asia/Shanghai",
+                "grants": [{"toolPattern": "*", "riskCeiling": 2}],
+            })
 
     def test_job_declared_grants_are_applied(self):
         job = self.app.jobs.create({

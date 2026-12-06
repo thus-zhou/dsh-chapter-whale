@@ -22,6 +22,7 @@ class Database:
         # app is small and serialising DB access is cheaper than a connection
         # pool, so every statement and every transaction holds this RLock.
         self._lock = threading.RLock()
+        self._local = threading.local()
         self._conn = self._connect()
 
     def _connect(self) -> sqlite3.Connection:
@@ -41,6 +42,10 @@ class Database:
     @property
     def connection(self) -> sqlite3.Connection:
         return self._conn
+
+    @property
+    def in_transaction_this_thread(self) -> bool:
+        return int(getattr(self._local, "depth", 0) or 0) > 0
 
     def close(self) -> None:
         with self._lock:
@@ -76,12 +81,15 @@ class Database:
     def tx(self, *, immediate: bool = True) -> Iterator[sqlite3.Connection]:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            self._local.depth = int(getattr(self._local, "depth", 0) or 0) + 1
             try:
                 yield self._conn
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
+            finally:
+                self._local.depth = int(getattr(self._local, "depth", 0) or 0) - 1
 
     def migrate(self, target: int, migrations: Dict[int, str]) -> None:
         current = int(self.scalar("PRAGMA user_version", default=0) or 0)

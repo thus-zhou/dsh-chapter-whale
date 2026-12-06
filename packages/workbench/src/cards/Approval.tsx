@@ -21,7 +21,8 @@ export function ApprovalCard({
   const pending = status === 'pending';
 
   return (
-    <section className="wb-card wb-card-approval" data-card="approval" data-approval-id={card.approvalId}>
+    <section className="wb-card wb-card-approval" data-card="approval" data-approval-id={card.approvalId}
+             role="alert" aria-live="assertive">
       <header className="wb-card-head">
         <h3>需要你的授权</h3>
         <span className="wb-pill wb-pill-risk">{RISK_LABEL[card.risk]}</span>

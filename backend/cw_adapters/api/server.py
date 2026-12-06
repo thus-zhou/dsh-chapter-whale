@@ -28,11 +28,12 @@ class TurnBody(BaseModel):
     text: str = Field(min_length=1)
     attachmentRefs: list = Field(default_factory=list)
     expectedSessionRev: Optional[int] = None
+    budget: Optional[Dict[str, Any]] = None
 
 
 class DecisionBody(BaseModel):
     decision: str
-    nonce: str
+    nonce: Optional[str] = None
     scopeChoice: str = "once"
     expectedPolicyRev: Optional[int] = None
 
@@ -157,18 +158,30 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
 
     @app.get(PREFIX + "/sessions/{session_id}/snapshot")
     def snapshot(session_id: str):
-        return application.journal.snapshot(session_id)
+        return application.snapshot(session_id)
 
     @app.post(PREFIX + "/sessions/{session_id}/turns", status_code=202)
     def submit_turn(session_id: str, body: TurnBody):
         return application.submit_turn(session_id, body.text, client_message_id=body.clientMessageId,
                                        attachments=body.attachmentRefs,
-                                       expected_session_rev=body.expectedSessionRev)
+                                       expected_session_rev=body.expectedSessionRev,
+                                       budget=body.budget)
 
     @app.get(PREFIX + "/sessions/{session_id}/events")
     async def events(session_id: str, after: int = Query(0, ge=0),
                      last_event_id: Optional[str] = Header(None, alias="Last-Event-ID")):
         cursor = int(last_event_id) if last_event_id and last_event_id.isdigit() else after
+
+        # SSE has already sent 200 by the time stream() runs; a pruned cursor
+        # would then look like a clean close and the client would reconnect
+        # forever.  Probe the cursor before committing the response.
+        try:
+            application.events(session_id, cursor, limit=1)
+        except CwError as exc:
+            return JSONResponse(status_code=409, content={"code": "resync_required",
+                                                          "message": exc.message,
+                                                          "retryable": True,
+                                                          "details": {}})
 
         async def stream():
             nonlocal cursor

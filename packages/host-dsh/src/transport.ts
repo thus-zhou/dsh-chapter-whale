@@ -80,8 +80,14 @@ export class DshTransport implements WorkbenchTransport {
   }
 
   async decideApproval(approvalId: string, input: ApprovalDecisionInput): Promise<ApprovalReceiptDTO> {
-    // 先租用挑战但不消费；服务端成功接收决定后才烧掉令牌。
-    const challenge = this.channel.acquire(approvalId, input.expectedPolicyRev);
+    // The live SSE event signs a short-lived challenge.  A card restored from
+    // a snapshot has no live challenge; the server-bound nonce in the
+    // ApprovalDTO is then the only proof the card is real.  Either way the
+    // author token is the actual server boundary.
+    let challenge = input.nonce ?? input.challenge;
+    if (!challenge) {
+      challenge = this.channel.acquire(approvalId, input.expectedPolicyRev);
+    }
     const headers: Record<string, string> = {};
     if (this.authorToken) headers['X-Author-Channel'] = await this.authorToken();
     const receipt = await this.base.decideApproval(
@@ -89,7 +95,11 @@ export class DshTransport implements WorkbenchTransport {
       { ...input, challenge, nonce: challenge },
       headers,
     );
-    this.channel.confirm(approvalId, challenge);
+    try {
+      this.channel.confirm(approvalId, challenge);
+    } catch {
+      // Snapshot nonce is not in the channel's live table; nothing to burn.
+    }
     return receipt;
   }
 

@@ -140,15 +140,27 @@ export class WorkbenchStore {
   /** First-run path: create a book from the empty workbench and activate it. */
   async createBook(title: string): Promise<void> {
     const name = title.trim();
-    if (!name) throw new Error('作品名不能为空');
-    if (!this.transport.createBook) throw new Error('当前宿主不支持新建作品');
-    const book = await this.transport.createBook({ title: name });
-    this.dispatch({
-      type: 'BOOKS_LOADED',
-      books: [...this.state.project.books.filter((item) => item.bookId !== book.bookId), book],
-      capabilities: this.state.project.capabilities ?? EMPTY_CAPABILITIES,
-    });
-    await this.activateBook(book.bookId);
+    if (!name) {
+      this.dispatch({ type: 'NOTICE', text: '作品名不能为空', tone: 'error' });
+      return;
+    }
+    if (!this.transport.createBook) {
+      this.dispatch({ type: 'NOTICE', text: '当前宿主不支持新建作品', tone: 'error' });
+      return;
+    }
+    try {
+      const book = await this.transport.createBook({ title: name });
+      this.dispatch({
+        type: 'BOOKS_LOADED',
+        books: [...this.state.project.books.filter((item) => item.bookId !== book.bookId), book],
+        capabilities: this.state.project.capabilities ?? EMPTY_CAPABILITIES,
+      });
+      await this.activateBook(book.bookId);
+    } catch (error) {
+      const api = toWorkbenchError(error);
+      this.options.onError?.(api);
+      this.dispatch({ type: 'NOTICE', text: errorText(api), tone: 'error' });
+    }
   }
 
   async selectBook(bookId: string): Promise<void> {
@@ -285,7 +297,6 @@ export class WorkbenchStore {
       if (!isMetaCurrent(this.state, meta)) return;
       this.dispatch({ type: 'SNAPSHOT', snapshot, meta });
       this.subscribeStream(meta, snapshot.asOfSeq);
-      this.dispatch({ type: 'NOTICE', text: '已按快照重建会话投影。', tone: 'info' });
     } catch (error) {
       this.dispatch({ type: 'TIMELINE_ERROR', error: errorText(toWorkbenchError(error)), meta });
     }
@@ -349,6 +360,11 @@ export class WorkbenchStore {
         finalText: accepted.finalText,
         meta,
       });
+      // Turns are synchronous in the v1 host: the POST response is the
+      // authoritative end state (messages, approval cards, run state).  The
+      // SSE projection is incremental, so refresh once after the ack instead
+      // of relying on a partial local append.
+      void this.resync(meta);
     } catch (error) {
       const api = toWorkbenchError(error);
       this.options.onError?.(api);
@@ -380,8 +396,13 @@ export class WorkbenchStore {
         decision,
         scopeChoice,
         expectedPolicyRev: approval.policyRev,
+        ...(approval.nonce ? { nonce: approval.nonce } : {}),
       });
       this.dispatch({ type: 'APPROVAL_DECIDED', receipt, meta });
+      // Approving resumes the run synchronously on the server; fetch the
+      // assistant message/run state rather than leaving the card resolved with
+      // an empty transcript.
+      void this.resync(meta);
     } catch (error) {
       const api = toWorkbenchError(error);
       this.options.onError?.(api);

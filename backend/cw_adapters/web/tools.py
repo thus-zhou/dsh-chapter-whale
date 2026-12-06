@@ -245,5 +245,7 @@ def register_web_tools(registry: ToolRegistry) -> None:
         id="web.fetch", version="1.0.0", risk=2, effect="transmit", idempotency="pure", timeout_ms=30000,
         scope_fields=("domainIds",),
         description="读取公开网页正文（必须显式 domainIds 允许列表；拒绝私网/回环/元数据地址与越权重定向）",
-        input_schema={"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
+        input_schema={"type": "object", "properties": {"url": {"type": "string"},
+                                                       "timeoutSeconds": {"type": "integer"}},
+                      "required": ["url"]},
     ), _fetch))

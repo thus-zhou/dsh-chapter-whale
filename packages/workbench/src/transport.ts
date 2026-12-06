@@ -386,7 +386,8 @@ export class HttpTransport implements WorkbenchTransport {
     return headers;
   }
 
-  private async request<T>(path: string, init: RequestInit, opId: string | null = null): Promise<T> {
+  private async request<T>(path: string, init: RequestInit, opId: string | null = null,
+                           allowTokenRefresh = true): Promise<T> {
     const headers = await this.headers({
       'Content-Type': 'application/json',
       ...(init.headers as Record<string, string> | undefined),
@@ -398,6 +399,14 @@ export class HttpTransport implements WorkbenchTransport {
         body = await response.json();
       } catch {
         body = null;
+      }
+      const explicitAuthor = Object.keys((init.headers as Record<string, string> | undefined) ?? {})
+        .some((key) => key.toLowerCase() === 'x-author-channel');
+      if (response.status === 403 && allowTokenRefresh && !this.tokenProvider && !explicitAuthor) {
+        // The manager rotates its author token on restart; a cached token is
+        // stale forever unless a 403 forces exactly one re-bootstrap.
+        this.authToken = null;
+        return this.request<T>(path, init, opId, false);
       }
       throw new WorkbenchApiError(parseErrorEnvelope(body, response.status, opId), response.status);
     }

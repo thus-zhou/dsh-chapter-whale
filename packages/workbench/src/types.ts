@@ -170,6 +170,8 @@ export interface ApprovalDTO {
   expiresAt: string | null;
   status: 'pending' | 'resolved';
   decision: ApprovalDecision | null;
+  /** 服务端挑战：受信传输会映射为 nonce，UI 不显示。 */
+  nonce?: string;
 }
 
 export type CanvasKind = 'chapter' | 'outline_world' | 'cost' | 'insights' | 'run_receipt';
@@ -499,6 +501,7 @@ export type PersistedEvent = EventBase &
   (
     | { type: 'message.accepted'; payload: { message: MessageDTO } }
     | { type: 'message.completed'; payload: { message: MessageDTO } }
+    | { type: 'message.delta'; payload: { runId: string; text: string } }
     | { type: 'run.state'; payload: { run: RunDTO } }
     | { type: 'tool.intent'; payload: { step: ToolStepDTO } }
     | { type: 'tool.result'; payload: { step: ToolStepDTO } }

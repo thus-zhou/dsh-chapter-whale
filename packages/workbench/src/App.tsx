@@ -1,5 +1,5 @@
 /** 工作台根组件：唯一 OverlayHost、容器测宽、顶栏与三档布局。 */
-import React, { useEffect, useRef, useSyncExternalStore } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { WorkbenchStore } from './store';
 import type { WorkbenchState } from './reducer';
 import { announce, bindLiveRegion } from './accessibility';
@@ -23,6 +23,8 @@ export function App({ store }: AppProps): React.ReactElement {
   const liveRef = useRef<HTMLDivElement | null>(null);
   const bootStarted = useRef(false);
   const overlay = state.overlays[state.overlays.length - 1] ?? null;
+  const [creatingBook, setCreatingBook] = useState(false);
+  const [newBookTitle, setNewBookTitle] = useState('');
 
   useEffect(() => {
     if (bootStarted.current) return;
@@ -109,17 +111,40 @@ export function App({ store }: AppProps): React.ReactElement {
             </select>
           </label>
           {project.books.length === 0 ? (
-            <button
-              type="button"
-              className="wb-btn wb-btn-small"
-              data-testid="create-first-book"
-              onClick={() => {
-                const title = window.prompt('给新作品起个名字');
-                if (title && title.trim()) void store.createBook(title);
-              }}
-            >
-              新建作品
-            </button>
+            creatingBook ? (
+              <form
+                className="wb-new-book"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const title = newBookTitle.trim();
+                  if (!title) return;
+                  void store.createBook(title);
+                  setCreatingBook(false);
+                  setNewBookTitle('');
+                }}
+              >
+                <input
+                  autoFocus
+                  aria-label="新作品名称"
+                  data-testid="new-book-title"
+                  placeholder="作品名"
+                  value={newBookTitle}
+                  onChange={(event) => setNewBookTitle(event.target.value)}
+                />
+                <button type="submit" className="wb-btn wb-btn-small" data-testid="create-book-submit">
+                  创建
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                className="wb-btn wb-btn-small"
+                data-testid="create-first-book"
+                onClick={() => setCreatingBook(true)}
+              >
+                新建作品
+              </button>
+            )
           ) : null}
           {state.unreadBriefs > 0 ? (
             <span className="wb-badge" data-testid="unread-briefs">

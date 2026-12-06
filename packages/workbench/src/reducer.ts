@@ -301,6 +301,24 @@ function mergeMessage(messages: MessageDTO[], incoming: MessageDTO, seq: number)
   return copy.filter((message, position) => position === index || message.messageId !== merged.messageId);
 }
 
+function approvalCard(approval: ApprovalDTO): CardDTO {
+  return {
+    kind: 'approval',
+    cardId: `card-${approval.approvalId}`,
+    opId: approval.opId,
+    approvalId: approval.approvalId,
+    operation: approval.operation,
+    scope: approval.scope,
+    destination: approval.destination,
+    budget: approval.budget,
+    risk: approval.risk,
+    policyRev: approval.policyRev,
+    expiresAt: approval.expiresAt,
+    status: approval.status,
+    decision: approval.decision,
+  };
+}
+
 function upsertCard(messages: MessageDTO[], messageId: string, card: CardDTO, seq: number): MessageDTO[] {
   const index = messages.findIndex((message) => message.messageId === messageId);
   if (index < 0) {
@@ -418,7 +436,7 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
           books: action.books,
           capabilities: action.capabilities,
           currentBookId: current,
-          status: 'loading',
+          status: action.books.length === 0 ? 'ready' : 'loading',
         },
       };
     }
@@ -475,6 +493,10 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
       if (snapshot.sessionId && snapshot.sessionId !== state.project.sessionId) return state;
       const approvals: Record<string, ApprovalDTO> = {};
       for (const approval of snapshot.approvals ?? []) approvals[approval.approvalId] = approval;
+      let messages = snapshot.messages ?? [];
+      for (const approval of snapshot.approvals ?? []) {
+        messages = upsertCard(messages, approval.messageId, approvalCard(approval), snapshot.asOfSeq ?? 0);
+      }
       return {
         ...state,
         project: {
@@ -484,7 +506,7 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
           error: null,
         },
         timeline: {
-          messages: snapshot.messages ?? [],
+          messages,
           lastSeq: snapshot.asOfSeq ?? state.timeline.lastSeq,
           loadState: 'ready',
           error: null,
@@ -530,30 +552,18 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
             list.findIndex((candidate) => candidate.messageId === message.messageId) === index,
         );
       const committed = found ? messages : state.timeline.messages;
-      const finalText = (action.finalText ?? '').trim();
-      const withReply = finalText && !committed.some((message) => message.messageId === `assistant:${action.runId}`)
-        ? [
-            ...committed,
-            {
-              messageId: `assistant:${action.runId}`,
-              clientMessageId: null,
-              role: 'assistant' as const,
-              text: finalText,
-              seq: state.timeline.lastSeq + 1,
-              createdAt: new Date().toISOString(),
-              status: 'completed' as const,
-              opId: null,
-              cards: [],
-            },
-          ]
-        : committed;
+      // Do not synthesize an assistant message here: the POST response is a
+      // transport ack, while the canonical message arrives in the snapshot or
+      // the message.completed event.  A synthetic row both duplicated the reply
+      // and advanced the SSE cursor past a real event.
+      const withReply = committed;
       return {
         ...state,
         project: { ...state.project, sessionRev: action.sessionRev },
         timeline: {
           ...state.timeline,
           messages: withReply,
-          lastSeq: finalText ? state.timeline.lastSeq + 1 : state.timeline.lastSeq,
+          lastSeq: state.timeline.lastSeq,
         },
         activeRun: {
           ...state.activeRun,
@@ -639,6 +649,43 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
             timeline: {
               ...base.timeline,
               messages: mergeMessage(base.timeline.messages, message, seq),
+            },
+          };
+        }
+        case 'message.delta': {
+          const { runId, text } = event.payload;
+          if (!text) return base;
+          const messageId = `assistant:${runId}`;
+          const existing = base.timeline.messages.find((message) => message.messageId === messageId);
+          if (existing) {
+            return {
+              ...base,
+              timeline: {
+                ...base.timeline,
+                messages: base.timeline.messages.map((message) =>
+                  message.messageId === messageId ? { ...message, text: message.text + text } : message,
+                ),
+              },
+            };
+          }
+          return {
+            ...base,
+            timeline: {
+              ...base.timeline,
+              messages: [
+                ...base.timeline.messages,
+                {
+                  messageId,
+                  clientMessageId: null,
+                  role: 'assistant' as const,
+                  text,
+                  seq,
+                  createdAt: event.occurredAt,
+                  status: 'streaming' as const,
+                  opId: null,
+                  cards: [],
+                },
+              ],
             },
           };
         }

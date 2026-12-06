@@ -7522,60 +7522,70 @@ function ApprovalCard({
   const decision = live?.decision ?? card.decision;
   const busy = state.approvingApprovalId === card.approvalId;
   const pending = status === "pending";
-  return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("section", { className: "wb-card wb-card-approval", "data-card": "approval", "data-approval-id": card.approvalId, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("header", { className: "wb-card-head", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: "需要你的授权" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "wb-pill wb-pill-risk", children: RISK_LABEL[card.risk] })
-    ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "wb-card-title", children: card.operation }),
-    /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("dl", { className: "wb-kv", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("dt", { children: "范围" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("dd", { children: card.scope }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("dt", { children: "发往" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("dd", { children: card.destination }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("dt", { children: "预算" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("dd", { children: card.budget ?? "本次无额外费用" })
-    ] }),
-    pending ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "wb-card-actions", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-        "button",
-        {
-          type: "button",
-          className: "wb-btn wb-btn-small wb-btn-primary",
-          "data-action": "approve-once",
-          disabled: busy,
-          onClick: () => void store.decideApproval(card.approvalId, "approve_once", "once"),
-          children: "仅本次允许"
-        }
-      ),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-        "button",
-        {
-          type: "button",
-          className: "wb-btn wb-btn-small",
-          "data-action": "approve-always",
-          disabled: busy,
-          onClick: () => void store.decideApproval(card.approvalId, "approve_always", "book"),
-          children: "此作品以后允许"
-        }
-      ),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-        "button",
-        {
-          type: "button",
-          className: "wb-btn wb-btn-small wb-btn-danger",
-          "data-action": "deny",
-          disabled: busy,
-          onClick: () => void store.decideApproval(card.approvalId, "deny", "once"),
-          children: "拒绝"
-        }
-      )
-    ] }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "wb-card-note", "data-approval-status": "resolved", children: decision ? DECISION_LABEL[decision] : "已处理" }),
-    card.expiresAt ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("p", { className: "wb-muted wb-small", children: [
-      "有效期至 ",
-      card.expiresAt
-    ] }) : null
-  ] });
+  return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
+    "section",
+    {
+      className: "wb-card wb-card-approval",
+      "data-card": "approval",
+      "data-approval-id": card.approvalId,
+      role: "alert",
+      "aria-live": "assertive",
+      children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("header", { className: "wb-card-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: "需要你的授权" }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "wb-pill wb-pill-risk", children: RISK_LABEL[card.risk] })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "wb-card-title", children: card.operation }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("dl", { className: "wb-kv", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("dt", { children: "范围" }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("dd", { children: card.scope }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("dt", { children: "发往" }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("dd", { children: card.destination }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("dt", { children: "预算" }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("dd", { children: card.budget ?? "本次无额外费用" })
+        ] }),
+        pending ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "wb-card-actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "wb-btn wb-btn-small wb-btn-primary",
+              "data-action": "approve-once",
+              disabled: busy,
+              onClick: () => void store.decideApproval(card.approvalId, "approve_once", "once"),
+              children: "仅本次允许"
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "wb-btn wb-btn-small",
+              "data-action": "approve-always",
+              disabled: busy,
+              onClick: () => void store.decideApproval(card.approvalId, "approve_always", "book"),
+              children: "此作品以后允许"
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "wb-btn wb-btn-small wb-btn-danger",
+              "data-action": "deny",
+              disabled: busy,
+              onClick: () => void store.decideApproval(card.approvalId, "deny", "once"),
+              children: "拒绝"
+            }
+          )
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "wb-card-note", "data-approval-status": "resolved", children: decision ? DECISION_LABEL[decision] : "已处理" }),
+        card.expiresAt ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("p", { className: "wb-muted wb-small", children: [
+          "有效期至 ",
+          card.expiresAt
+        ] }) : null
+      ]
+    }
+  );
 }
 
 // src/cards/Confirm.tsx
@@ -8078,6 +8088,23 @@ function mergeMessage(messages, incoming, seq) {
   copy[index] = merged;
   return copy.filter((message, position) => position === index || message.messageId !== merged.messageId);
 }
+function approvalCard(approval) {
+  return {
+    kind: "approval",
+    cardId: `card-${approval.approvalId}`,
+    opId: approval.opId,
+    approvalId: approval.approvalId,
+    operation: approval.operation,
+    scope: approval.scope,
+    destination: approval.destination,
+    budget: approval.budget,
+    risk: approval.risk,
+    policyRev: approval.policyRev,
+    expiresAt: approval.expiresAt,
+    status: approval.status,
+    decision: approval.decision
+  };
+}
 function upsertCard(messages, messageId, card, seq) {
   const index = messages.findIndex((message2) => message2.messageId === messageId);
   if (index < 0) {
@@ -8175,7 +8202,7 @@ function reducer(state, action) {
           books: action.books,
           capabilities: action.capabilities,
           currentBookId: current,
-          status: "loading"
+          status: action.books.length === 0 ? "ready" : "loading"
         }
       };
     }
@@ -8229,6 +8256,10 @@ function reducer(state, action) {
       if (snapshot.sessionId && snapshot.sessionId !== state.project.sessionId) return state;
       const approvals = {};
       for (const approval of snapshot.approvals ?? []) approvals[approval.approvalId] = approval;
+      let messages = snapshot.messages ?? [];
+      for (const approval of snapshot.approvals ?? []) {
+        messages = upsertCard(messages, approval.messageId, approvalCard(approval), snapshot.asOfSeq ?? 0);
+      }
       return {
         ...state,
         project: {
@@ -8238,7 +8269,7 @@ function reducer(state, action) {
           error: null
         },
         timeline: {
-          messages: snapshot.messages ?? [],
+          messages,
           lastSeq: snapshot.asOfSeq ?? state.timeline.lastSeq,
           loadState: "ready",
           error: null
@@ -8277,28 +8308,14 @@ function reducer(state, action) {
         (message, index, list) => list.findIndex((candidate) => candidate.messageId === message.messageId) === index
       );
       const committed = found ? messages : state.timeline.messages;
-      const finalText = (action.finalText ?? "").trim();
-      const withReply = finalText && !committed.some((message) => message.messageId === `assistant:${action.runId}`) ? [
-        ...committed,
-        {
-          messageId: `assistant:${action.runId}`,
-          clientMessageId: null,
-          role: "assistant",
-          text: finalText,
-          seq: state.timeline.lastSeq + 1,
-          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-          status: "completed",
-          opId: null,
-          cards: []
-        }
-      ] : committed;
+      const withReply = committed;
       return {
         ...state,
         project: { ...state.project, sessionRev: action.sessionRev },
         timeline: {
           ...state.timeline,
           messages: withReply,
-          lastSeq: finalText ? state.timeline.lastSeq + 1 : state.timeline.lastSeq
+          lastSeq: state.timeline.lastSeq
         },
         activeRun: {
           ...state.activeRun,
@@ -8381,6 +8398,43 @@ function reducer(state, action) {
             timeline: {
               ...base.timeline,
               messages: mergeMessage(base.timeline.messages, message, seq)
+            }
+          };
+        }
+        case "message.delta": {
+          const { runId, text } = event.payload;
+          if (!text) return base;
+          const messageId = `assistant:${runId}`;
+          const existing = base.timeline.messages.find((message) => message.messageId === messageId);
+          if (existing) {
+            return {
+              ...base,
+              timeline: {
+                ...base.timeline,
+                messages: base.timeline.messages.map(
+                  (message) => message.messageId === messageId ? { ...message, text: message.text + text } : message
+                )
+              }
+            };
+          }
+          return {
+            ...base,
+            timeline: {
+              ...base.timeline,
+              messages: [
+                ...base.timeline.messages,
+                {
+                  messageId,
+                  clientMessageId: null,
+                  role: "assistant",
+                  text,
+                  seq,
+                  createdAt: event.occurredAt,
+                  status: "streaming",
+                  opId: null,
+                  cards: []
+                }
+              ]
             }
           };
         }
@@ -9614,6 +9668,8 @@ function App({ store }) {
   const liveRef = (0, import_react9.useRef)(null);
   const bootStarted = (0, import_react9.useRef)(false);
   const overlay = state.overlays[state.overlays.length - 1] ?? null;
+  const [creatingBook, setCreatingBook] = (0, import_react9.useState)(false);
+  const [newBookTitle, setNewBookTitle] = (0, import_react9.useState)("");
   (0, import_react9.useEffect)(() => {
     if (bootStarted.current) return;
     bootStarted.current = true;
@@ -9691,16 +9747,40 @@ function App({ store }) {
                 }
               )
             ] }),
-            project.books.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+            project.books.length === 0 ? creatingBook ? /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(
+              "form",
+              {
+                className: "wb-new-book",
+                onSubmit: (event) => {
+                  event.preventDefault();
+                  const title = newBookTitle.trim();
+                  if (!title) return;
+                  void store.createBook(title);
+                  setCreatingBook(false);
+                  setNewBookTitle("");
+                },
+                children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+                    "input",
+                    {
+                      autoFocus: true,
+                      "aria-label": "新作品名称",
+                      "data-testid": "new-book-title",
+                      placeholder: "作品名",
+                      value: newBookTitle,
+                      onChange: (event) => setNewBookTitle(event.target.value)
+                    }
+                  ),
+                  /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("button", { type: "submit", className: "wb-btn wb-btn-small", "data-testid": "create-book-submit", children: "创建" })
+                ]
+              }
+            ) : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
               "button",
               {
                 type: "button",
                 className: "wb-btn wb-btn-small",
                 "data-testid": "create-first-book",
-                onClick: () => {
-                  const title = window.prompt("给新作品起个名字");
-                  if (title && title.trim()) void store.createBook(title);
-                },
+                onClick: () => setCreatingBook(true),
                 children: "新建作品"
               }
             ) : null,
@@ -10128,7 +10208,7 @@ var HttpTransport = class {
     if (token) headers.Authorization = `Bearer ${token}`;
     return headers;
   }
-  async request(path, init, opId = null) {
+  async request(path, init, opId = null, allowTokenRefresh = true) {
     const headers = await this.headers({
       "Content-Type": "application/json",
       ...init.headers
@@ -10140,6 +10220,11 @@ var HttpTransport = class {
         body = await response.json();
       } catch {
         body = null;
+      }
+      const explicitAuthor = Object.keys(init.headers ?? {}).some((key) => key.toLowerCase() === "x-author-channel");
+      if (response.status === 403 && allowTokenRefresh && !this.tokenProvider && !explicitAuthor) {
+        this.authToken = null;
+        return this.request(path, init, opId, false);
       }
       throw new WorkbenchApiError(parseErrorEnvelope(body, response.status, opId), response.status);
     }
@@ -10505,15 +10590,27 @@ var WorkbenchStore = class {
   /** First-run path: create a book from the empty workbench and activate it. */
   async createBook(title) {
     const name = title.trim();
-    if (!name) throw new Error("作品名不能为空");
-    if (!this.transport.createBook) throw new Error("当前宿主不支持新建作品");
-    const book = await this.transport.createBook({ title: name });
-    this.dispatch({
-      type: "BOOKS_LOADED",
-      books: [...this.state.project.books.filter((item) => item.bookId !== book.bookId), book],
-      capabilities: this.state.project.capabilities ?? EMPTY_CAPABILITIES
-    });
-    await this.activateBook(book.bookId);
+    if (!name) {
+      this.dispatch({ type: "NOTICE", text: "作品名不能为空", tone: "error" });
+      return;
+    }
+    if (!this.transport.createBook) {
+      this.dispatch({ type: "NOTICE", text: "当前宿主不支持新建作品", tone: "error" });
+      return;
+    }
+    try {
+      const book = await this.transport.createBook({ title: name });
+      this.dispatch({
+        type: "BOOKS_LOADED",
+        books: [...this.state.project.books.filter((item) => item.bookId !== book.bookId), book],
+        capabilities: this.state.project.capabilities ?? EMPTY_CAPABILITIES
+      });
+      await this.activateBook(book.bookId);
+    } catch (error) {
+      const api = toWorkbenchError(error);
+      this.options.onError?.(api);
+      this.dispatch({ type: "NOTICE", text: errorText(api), tone: "error" });
+    }
   }
   async selectBook(bookId) {
     if (bookId === this.state.project.currentBookId && this.state.project.sessionId) return;
@@ -10636,7 +10733,6 @@ var WorkbenchStore = class {
       if (!isMetaCurrent(this.state, meta)) return;
       this.dispatch({ type: "SNAPSHOT", snapshot, meta });
       this.subscribeStream(meta, snapshot.asOfSeq);
-      this.dispatch({ type: "NOTICE", text: "已按快照重建会话投影。", tone: "info" });
     } catch (error) {
       this.dispatch({ type: "TIMELINE_ERROR", error: errorText(toWorkbenchError(error)), meta });
     }
@@ -10689,6 +10785,7 @@ var WorkbenchStore = class {
         finalText: accepted.finalText,
         meta
       });
+      void this.resync(meta);
     } catch (error) {
       const api = toWorkbenchError(error);
       this.options.onError?.(api);
@@ -10714,9 +10811,11 @@ var WorkbenchStore = class {
       const receipt = await this.transport.decideApproval(approvalId, {
         decision,
         scopeChoice,
-        expectedPolicyRev: approval.policyRev
+        expectedPolicyRev: approval.policyRev,
+        ...approval.nonce ? { nonce: approval.nonce } : {}
       });
       this.dispatch({ type: "APPROVAL_DECIDED", receipt, meta });
+      void this.resync(meta);
     } catch (error) {
       const api = toWorkbenchError(error);
       this.options.onError?.(api);

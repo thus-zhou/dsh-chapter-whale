@@ -438,6 +438,9 @@ const AUTHOR_ROUTES = [
  * @returns whether `method path` is a whitelisted mutation of the manager.
  */
 export function allowsMutation(method, segments) {
+  // v1 writes are authenticated by the author bearer token in the sub-app;
+  // the proxy only decides whether the method+path shape may pass through.
+  if (segments[0] === 'api' && segments[1] === 'v1') return !SAFE_METHODS.has(String(method).toUpperCase());
   return WRITE_ROUTES.some((route) => routeMatches(route, method, segments));
 }
 
@@ -1022,6 +1025,12 @@ async function forward(request, response, config, context, targetPath, search) {
   // SSE reconnects carry Last-Event-ID; the manager replays events after it.
   const lastEventId = request.headers['last-event-id'];
   if (typeof lastEventId === 'string' && lastEventId) headers['last-event-id'] = lastEventId;
+  // v1 author routes authenticate with the caller's bearer token; dropping it
+  // at the proxy made every proxied workbench request look anonymous.
+  const authorization = request.headers.authorization;
+  if (typeof authorization === 'string' && authorization) headers.authorization = authorization;
+  const authorChannel = request.headers['x-author-channel'];
+  if (typeof authorChannel === 'string' && authorChannel) headers['x-author-channel'] = authorChannel;
   // The manager refuses writes without its own marker. The marker is not a
   // credential: gate 4 already decided this exact method+path may mutate, and
   // gate 3 authenticated the caller. Only mutations carry it upstream.
