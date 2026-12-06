@@ -30,6 +30,8 @@
 
 ## 三、架构与数据迁移变化
 
+- **视觉基线**：工作台样式对齐 0.8 `assets/atelier-native.css` 的 Liquid Glass v5（极光底、磨砂玻璃、金色品牌强调、蓝色状态色、编辑衬线正文），提供星曜极光/墨玉暖金/冰霜极简三套材质与深浅两态；只改材质，不改容器测量的布局规则。
+
 - **依赖方向**：`contracts/v1`（纯 DTO）← `cw_core`（端口/策略/循环/账本）← `cw_domain`（版本/记忆/质量/写作/发布）← `cw_adapters`（SQLite/文件/模型/浏览器/番茄/HTTP）← `cw_app`（唯一组合根）。AST 测试禁止 core/domain/migrate 导入 `backend.integration`、`backend.manager`、旧 writer。
 - **新数据**：`W/.chapterwhale/workspace.sqlite3`（会话、事件、run/step/call、grant、approval、provider/profile/price/attempt/charge、jobs/slots、briefs、publication、adoptions）；每书 `B/.chapterwhale/book.sqlite3`（章节/版本/资源/事实/质量/outbox）。正文仍以作者可见 Markdown 保存，版本对象按 SHA-256 内容寻址。
 - **迁移**：旧工作区 `inventory → backup → shadow → verify → restore-drill`；影子代在 `W/.chapterwhale/generations/G*/`，唯一指针 `current.json` 原子切换，fence 阻止旧 worker 写入；回滚把新稿/回执投影成旧版兼容副本，不覆盖远端事实。
@@ -56,7 +58,7 @@
 - SHA-256：`1436a1c4e382d80b830567759693ff36c3ef7071fe854cdedeaf034aa8299ffc`
 - 受管清单：`buildId=1a5e5b62c88d647f92040583c3e3e4cdacf0af54cb73c147d11c515670718ac8`，`check-release --local` 1296 个文件一致。
 - 复现：`npm pack`（前置 `check-release --local`）；包内 `contracts/`、`packages/workbench/dist/`、`packages/host-dsh/dist/` 与五个 `backend/cw_*` 均已包含。运行时仍复用已发布的 v0.7.0 归档，未重建 Windows 运行时。
-- CI：`Agent candidate` 工作流在 ubuntu-latest 重新构建同一包、跑工作台矩阵、解包复验并上传 artifact（`dsh-chapter-whale-agent-candidate`，约 15 MB）。CI 构建（npm 10 / Node 22）为 13,095,311 字节，SHA-256 `3e0d4c156bbe34fd06f38b95f62d1dfb34ba4781b1cdbc5e263a3ed2fe5a097f`；本地 Linux 构建为 13,104,847 字节，SHA-256 `a801289f…7cd0c`。两者同为 1366 个文件，差异来自 npm/zlib 的压缩实现而非内容；评审以 CI artifact 内 `candidate.sha256` 为准。
+- CI：`Agent candidate` 工作流在 ubuntu-latest 重新构建同一包、跑工作台矩阵、解包复验并上传 artifact（`dsh-chapter-whale-agent-candidate`）；CI 构建的实际字节数与 SHA-256 以 PR 描述里的 artifact 记录和 `candidate.sha256` 为准（npm/zlib 版本不同会改变压缩字节，但文件集一致）。
 
 ## 六、升级与回滚
 
