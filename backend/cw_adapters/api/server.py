@@ -115,7 +115,13 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
             return JSONResponse(status_code=403, content={"code": "forbidden",
                                                           "message": "author channel required", "retryable": False,
                                                           "details": {}, "opId": None})
-        return await call_next(request)
+        response = await call_next(request)
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Cache-Control", "no-store")
+        return response
 
     @app.exception_handler(CwError)
     async def _cw_error(request: Request, exc: CwError):
@@ -231,10 +237,11 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
               from_: Optional[str] = Query(None, alias="from"),
               to: Optional[str] = Query(None, alias="to"),
               tz: Optional[str] = None,
+              limit: int = 5000, cursor: Optional[str] = None,
               groupBy: str = "day"):
         return application.costs(book_id=bookId, chapter_id=chapterId,
                                  from_utc=fromUtc or from_, to_utc=toUtc or to,
-                                 group_by=groupBy)
+                                 group_by=groupBy, limit=limit, cursor=cursor)
 
     @app.put(PREFIX + "/providers/{provider_id}/prices")
     def price(provider_id: str, body: PriceBody):

@@ -87,9 +87,6 @@ class ReaderService:
                 if seen:
                     sql += f" AND fingerprint NOT IN ({','.join('?' for _ in seen)})"
                     params.extend(seen)
-                if chapter_refs:
-                    sql += f" AND chapter_ref IN ({','.join('?' for _ in chapter_refs)})"
-                    params.extend(sorted(chapter_refs))
                 cursor = self.db.execute(sql, params)
                 deleted = int(cursor.rowcount)
         return {"inserted": inserted, "updated": updated, "deleted": deleted,

@@ -97,6 +97,17 @@ class FanqieTests(unittest.TestCase):
         self.assertEqual(2, len(rows))
         self.assertIn("B", rows[-1]["rows_json"])
 
+    def test_complete_snapshot_deletes_comments_from_vanished_chapter(self):
+        first = self.transport.read_comments("ac", "book", None)
+        second = self.transport.read_comments("ac", "book", first["nextCursor"])
+        items = first["items"] + second["items"]
+        self.service.ingest_comments("bk", items)
+        remaining = [item for item in items if item["chapterRef"] == "1"]
+        result = self.service.ingest_comments("bk", remaining, coverage={"complete": True})
+        self.assertEqual(2, result["deleted"])
+        rows = self.db.query("SELECT deleted FROM comments WHERE book_id='bk' AND chapter_ref='2'")
+        self.assertTrue(all(row["deleted"] == 1 for row in rows))
+
     def test_complete_snapshot_soft_deletes_missing_comments(self):
         first_page = self.transport.read_comments("ac", "book", None)
         second_page = self.transport.read_comments("ac", "book", first_page["nextCursor"])

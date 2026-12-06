@@ -516,6 +516,7 @@ class GenerationManager:
             missing.append("verify.json:state")
         if missing:
             raise Invalid("rollback target is not a complete generation", details={"missing": missing})
+        self.verify_ready(generation_id)
         return Generation(generation_id, root, str(_generation_meta(root).get("createdUtc") or ""))
 
     def rollback(

@@ -98,6 +98,19 @@ class BackupTests(unittest.TestCase):
                 self.assertTrue(ai_entry["encrypted"])
                 self.assertNotIn(b"fixture-provider", (Path(tmp) / "backup" / ai_entry["storedPath"]).read_bytes())
 
+    def test_workspace_master_key_is_encrypted_in_backup(self):
+        with fixture("0.8.0") as built:
+            key_path = built.workspace / ".chapterwhale" / "secrets.key"
+            key_path.parent.mkdir(parents=True, exist_ok=True)
+            key_path.write_bytes(b"master-key-must-not-leak")
+            with tempfile.TemporaryDirectory() as tmp:
+                _, manifest = run_backup(built.workspace, Path(tmp) / "backup",
+                                         passphrase_file=write_passphrase(Path(tmp)))
+                entry = find_entry(manifest, ".chapterwhale/secrets.key")
+                self.assertTrue(entry["encrypted"])
+                stored = Path(tmp) / "backup" / entry["storedPath"]
+                self.assertNotIn(b"master-key-must-not-leak", stored.read_bytes())
+
     def test_destination_equal_nested_or_containing_source_is_refused(self):
         with fixture("0.7.0") as built:
             with self.assertRaises(DestinationInvalid):

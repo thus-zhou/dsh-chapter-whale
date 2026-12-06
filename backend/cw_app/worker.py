@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Dict, List, Optional
 
 from cw_core.errors import Conflict, CwError
@@ -77,6 +78,23 @@ class JobRunner:
                 family="job",
             )
 
+    def _budget_for(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        """Resolve a job's budgetGroup into a hard per-run cap.
+
+        A group may be a JSON object (advanced) or a name.  Named groups get a
+        conservative default so an unattended job is never unbounded; this is
+        the product-level cap the audit required, not just a ledger column.
+        """
+        raw = job.get("budgetGroup") or "default"
+        if isinstance(raw, str) and raw.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                pass
+        return {"maxCny": "50", "maxCalls": 100}
+
     def _run_slot(self, slot: Dict[str, Any], owner: str) -> Dict[str, Any]:
         job = self.app.jobs.job(slot["jobId"])
         self._materialize_grants(job)
@@ -84,7 +102,8 @@ class JobRunner:
         try:
             response = self.app.submit_turn(
                 session_id, self._instruction(job),
-                run_mode="background", subject=job["principalId"], client_message_id=f"job-{slot['slotId']}",
+                run_mode="background", subject=job["principalId"],
+                client_message_id=f"job-{slot['slotId']}", budget=self._budget_for(job),
             )
         except CwError as exc:
             state = self._complete(slot, "failed")

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import sqlite3
+import threading
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -27,12 +29,21 @@ def _entry_amount(value: Any) -> Decimal:
     return out
 
 
+def _serialize(method):
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._settle_lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class UsageLedger:
     def __init__(self, db, clock, prices: PriceBook) -> None:
         self.db = db
         self.clock = clock
         self.prices = prices
         self.budget = BudgetService(db, clock)
+        self._settle_lock = threading.RLock()
 
     def reserve(
         self,
@@ -84,6 +95,7 @@ class UsageLedger:
         """Check a prospective call against the run/group caps (no reservation)."""
         return self.budget.enforce(run_id, budget, cost)
 
+    @_serialize
     def settle(
         self,
         attempt_id: str,

@@ -140,10 +140,12 @@ class PublicationService:
                 if state in ("dispatching", "remote_pending", "verified"):
                     if existing["version_id"] == version_id:
                         return self.intent(intent_id)
-                    if mode != "edit_existing":
-                        raise Conflict("this chapter slot already has a submitted version; use edit_existing")
                     if state == "dispatching":
                         raise Conflict("this chapter slot is currently being dispatched; reconcile first")
+                    if state == "remote_pending":
+                        raise Conflict("the remote platform has not acknowledged this chapter yet; reconcile first")
+                    if mode != "edit_existing":
+                        raise Conflict("this chapter slot already has a verified version; use edit_existing")
                     self._supersede_row(existing, now)
                     self.db.execute(
                         "UPDATE publication_intents SET version_id=?, body_sha256=?, policy_rev=?, mode=?,"

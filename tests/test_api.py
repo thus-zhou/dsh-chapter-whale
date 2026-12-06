@@ -74,6 +74,12 @@ class ApiTests(unittest.TestCase):
         costs = self.client.get("/api/v1/costs", params={"bookId": self.book_id}).json()
         self.assertEqual("day", costs["groupBy"])
 
+    def test_security_headers_on_api(self):
+        response = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot")
+        self.assertEqual("DENY", response.headers["x-frame-options"])
+        self.assertIn("frame-ancestors 'none'", response.headers["content-security-policy"])
+        self.assertEqual("no-store", response.headers["cache-control"])
+
     def test_pending_approval_is_in_snapshot_and_decision_needs_no_client_nonce(self):
         target = str(self.app._books[self.book_id].root / "note.txt")
         self.app.loop.model = FakeModel([

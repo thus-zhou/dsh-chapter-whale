@@ -1496,13 +1496,21 @@ export function makeAgentTool(ctx, config) {
         clientMessageId: `dsh-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
         text: String(args?.text || ''),
       }, signal);
+      const pending = turn.approval || null;
       return {
         ok: true,
         sessionId,
         runId: turn.runId,
         state: turn.state,
         finalText: turn.finalText || '',
-        approval: turn.approval || null,
+        // The model may see that an approval exists, never the decision token.
+        approval: pending ? {
+          approvalId: pending.approvalId,
+          toolId: pending.toolId,
+          operation: pending.operation,
+          risk: pending.risk,
+          expiresAt: pending.expiresAt,
+        } : null,
       };
     },
   };

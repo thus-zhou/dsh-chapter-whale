@@ -105,6 +105,24 @@ class PricingTests(unittest.TestCase):
         count = self.db.scalar("SELECT COUNT(*) FROM charge_entries WHERE attempt_id=?", (attempt["attemptId"],))
         self.assertEqual(1, count)
 
+    def test_concurrent_settle_appends_one_charge(self):
+        self._price()
+        attempt = self._attempt()
+        barrier = threading.Barrier(2)
+
+        def run():
+            barrier.wait()
+            self.ledger.settle(attempt["attemptId"], usage=Usage(1000, 0, 0, 100))
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        count = self.db.scalar("SELECT COUNT(*) FROM charge_entries WHERE attempt_id=?",
+                               (attempt["attemptId"],))
+        self.assertEqual(1, count)
+
     def test_settle_uses_reserved_price_id_not_a_later_re_resolve(self):
         self.prices.upsert("compat", "m", expected_rev=0, rate={
             "currency": "CNY", "input": "1", "output": "1",

@@ -70,6 +70,7 @@ WORKSPACE_KIND_DIRS = {
 
 CREDENTIAL_NAME_MARKERS = (
     "secrets.dpapi",
+    "secrets.key",
     "storage_state.json",
     "cookies.json",
     "cookie.json",

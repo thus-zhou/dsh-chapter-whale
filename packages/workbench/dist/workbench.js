@@ -10461,6 +10461,8 @@ var HttpTransport = class {
     if (query.from) params.set("fromUtc", query.from);
     if (query.to) params.set("toUtc", query.to);
     if (query.tz) params.set("tz", query.tz);
+    params.set("limit", String(query.limit ?? 5e3));
+    if (query.cursor) params.set("cursor", query.cursor);
     params.set("groupBy", query.groupBy);
     return this.request(`/api/v1/costs?${params.toString()}`, { method: "GET" }).then(
       (raw) => normalizeCostReport(raw, query.groupBy)

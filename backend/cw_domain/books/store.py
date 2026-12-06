@@ -393,7 +393,8 @@ class BookStore:
             # Facts extracted from the superseded version describe text that no
             # longer exists; keep the rows for audit but stop recalling them.
             old_facts = self._execute(
-                "SELECT fact_id FROM facts WHERE source_version_id=? AND status='active'",
+                "SELECT fact_id FROM facts WHERE source_version_id=? AND status='active'"
+                " AND authority!='author_locked'",
                 (expected_version_id,),
             ).fetchall()
             pending = [row["fact_id"] for row in old_facts]

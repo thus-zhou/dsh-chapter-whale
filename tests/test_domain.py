@@ -506,6 +506,13 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual("prepared", retry["state"])
         self.assertEqual("remote_pending", self.pub.submit(retry["intentId"])["state"])
 
+    def test_edit_existing_is_blocked_while_remote_pending(self):
+        intent = self._intent(op_id="op_pending_edit")
+        self.pub.submit(intent["intentId"])
+        version_id = self._new_version("改稿。" * 200, "op_pending_edit_v2")
+        with self.assertRaises(Conflict):
+            self._intent(version_id=version_id, mode="edit_existing", op_id="op_pending_edit_2")
+
     def test_edit_existing_moves_slot_to_corrected_version(self):
         intent = self._intent(op_id="op_edit_1")
         self.pub.submit(intent["intentId"])

@@ -391,6 +391,8 @@ export interface CostQuery {
   from?: string;
   to?: string;
   tz?: string;
+  limit?: number;
+  cursor?: string | null;
   groupBy: 'day' | 'book' | 'chapter' | 'model' | 'scene';
 }
 
