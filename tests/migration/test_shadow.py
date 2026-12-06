@@ -1,23 +1,24 @@
 import json
 import os
 import sqlite3
+import stat
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.migration.support import fixture, shadow_counts
+from tests.migration.support import confirm_external_roots, fixture, shadow_counts, shadow_generation
 
 from cw_migrate import inventory, shadow
 from cw_migrate.shadow import ShadowError, read_current, run_shadow, write_current
 
 
 def _book_db(destination: Path, book_id: str) -> sqlite3.Connection:
-    return sqlite3.connect(str(Path(destination) / "generations" / "G1" / "books" / book_id / "book.sqlite3"))
+    return sqlite3.connect(str(shadow_generation(destination) / "books" / book_id / "book.sqlite3"))
 
 
 def _workspace_db(destination: Path) -> sqlite3.Connection:
-    return sqlite3.connect(str(Path(destination) / "generations" / "G1" / "workspace.sqlite3"))
+    return sqlite3.connect(str(shadow_generation(destination) / "workspace.sqlite3"))
 
 
 def _book_id_for(destination: Path, source_path: Path) -> str:
@@ -56,7 +57,7 @@ class ShadowImportTests(unittest.TestCase):
                 self.assertEqual(1, second[4])
                 self.assertEqual(1, second[5])
                 source = built.books[0].path / "正文" / "第2章 风从海底来.md"
-                object_path = destination / "generations" / "G1" / second[2]
+                object_path = shadow_generation(destination) / second[2]
                 self.assertEqual(source.read_bytes(), object_path.read_bytes())
                 self.assertTrue(source.read_bytes().startswith(b"\xef\xbb\xbf"))
                 self.assertIn(b"\r\n", source.read_bytes())
@@ -128,7 +129,7 @@ class ShadowImportTests(unittest.TestCase):
                     conn.close()
                 self.assertEqual("acc-main", row[0])
                 self.assertEqual(len(source.read_bytes()), row[2])
-                self.assertEqual(source.read_bytes(), (destination / "generations" / "G1" / row[3]).read_bytes())
+                self.assertEqual(source.read_bytes(), (shadow_generation(destination) / row[3]).read_bytes())
 
     def test_costs_keep_unattributed_rows_and_wal_only_rows(self):
         with fixture("0.7.5") as built:
@@ -198,7 +199,7 @@ class ShadowImportTests(unittest.TestCase):
                 self.assertEqual(len(built.books), len(pointer["books"]))
                 for row in pointer["books"]:
                     self.assertTrue(
-                        (destination / "generations" / "G1" / row["database"]).is_file(),
+                        (shadow_generation(destination) / row["database"]).is_file(),
                         row,
                     )
 
@@ -218,8 +219,105 @@ class ShadowImportTests(unittest.TestCase):
                 )
                 self.assertEqual("G2", payload["generation"])
                 self.assertEqual("G2", read_current(destination)["generation"])
-                self.assertTrue((destination / "generations" / "G1" / "workspace.sqlite3").is_file())
-                self.assertFalse((destination / "current.json.tmp").exists())
+                self.assertTrue((shadow_generation(destination) / "workspace.sqlite3").is_file())
+                self.assertFalse((destination / ".chapterwhale" / "current.json.tmp").exists())
+
+
+class ShadowGuardTests(unittest.TestCase):
+    def test_empty_workspace_is_refused_before_any_pointer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "empty"
+            workspace.mkdir()
+            destination = Path(tmp) / "shadow"
+            result, _detail = run_shadow(workspace, destination)
+            self.assertEqual("failed", result["state"])
+            codes = [row["code"] for row in result["unresolved"]]
+            self.assertIn("no_books", codes)
+            self.assertFalse((destination / ".chapterwhale" / "current.json").exists())
+            self.assertFalse((destination / ".chapterwhale" / "generations").exists())
+
+    def test_root_level_chapters_are_refused_with_a_named_problem(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "root-layout"
+            (workspace / "正文").mkdir(parents=True)
+            (workspace / "正文" / "0001 第一章.md").write_text("# 第一章\n\n根级正文。\n", encoding="utf-8")
+            (workspace / "大纲").mkdir()
+            (workspace / "大纲" / "第一卷.md").write_text("# 第一卷\n", encoding="utf-8")
+            destination = Path(tmp) / "shadow"
+            result, _detail = run_shadow(workspace, destination)
+            self.assertEqual("failed", result["state"])
+            codes = [row["code"] for row in result["unresolved"]]
+            self.assertIn("root_chapters_unsupported", codes)
+            self.assertFalse((destination / ".chapterwhale" / "current.json").exists())
+
+    def test_hard_problem_blocks_shadow_even_when_one_book_is_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "workspace"
+            db_path = workspace / "integration_data" / "manager.sqlite3"
+            db_path.parent.mkdir(parents=True)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL)")
+                conn.execute("INSERT INTO projects VALUES ('gone', ?)", (str(Path(tmp) / "missing"),))
+                conn.commit()
+            finally:
+                conn.close()
+            destination = Path(tmp) / "shadow"
+            result, _detail = run_shadow(workspace, destination)
+            self.assertEqual("failed", result["state"])
+            self.assertIn("book_root_missing", [row["code"] for row in result["unresolved"]])
+            self.assertFalse((destination / ".chapterwhale" / "current.json").exists())
+
+    def test_allow_empty_is_explicit_and_writes_an_empty_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "empty"
+            workspace.mkdir()
+            destination = Path(tmp) / "shadow"
+            result, _detail = run_shadow(workspace, destination, allow_empty=True)
+            self.assertEqual("shadow-complete", result["state"], result["unresolved"])
+            pointer = read_current(destination)
+            self.assertEqual([], pointer["books"])
+            self.assertTrue((shadow_generation(destination) / "workspace.sqlite3").is_file())
+            self.assertTrue((shadow_generation(destination) / "books").is_dir())
+
+    def test_manifest_books_list_is_recorded_not_crashing(self):
+        with fixture("0.8.0") as built:
+            manifest_path = built.workspace / "integration_data" / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({"books": [{"account": "a", "project": str(built.books[0].path)}]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                destination = Path(tmp) / "shadow"
+                result, _detail = run_shadow(built.workspace, destination)
+                self.assertEqual("shadow-complete", result["state"], result["unresolved"])
+                conn = _workspace_db(destination)
+                try:
+                    codes = {row[0] for row in conn.execute("SELECT code FROM unresolved")}
+                finally:
+                    conn.close()
+                self.assertIn("manifest_books_not_object", codes)
+                self.assertIn(
+                    "manifest_books_not_object",
+                    [row["code"] for row in result["unresolved"]],
+                )
+                # A retry must still be idempotent, not stuck in 'running'.
+                second, _ = run_shadow(built.workspace, destination)
+                self.assertEqual("shadow-complete", second["state"], second["unresolved"])
+
+    def test_account_object_is_owner_only(self):
+        with fixture("0.8.0") as built:
+            with tempfile.TemporaryDirectory() as tmp:
+                destination = Path(tmp) / "shadow"
+                run_shadow(built.workspace, destination)
+                conn = _workspace_db(destination)
+                try:
+                    row = conn.execute("SELECT account_id, object_path FROM accounts").fetchone()
+                finally:
+                    conn.close()
+                self.assertIsNotNone(row)
+                object_path = shadow_generation(destination) / row[1]
+                self.assertEqual(0o600, stat.S_IMODE(object_path.stat().st_mode))
 
 
 class ShadowInterruptionTests(unittest.TestCase):
@@ -228,6 +326,7 @@ class ShadowInterruptionTests(unittest.TestCase):
         built = __import__("tests.fixtures.make_legacy", fromlist=["build_fixture"]).build_fixture(
             tag, Path(temporary.name) / "fixture"
         )
+        confirm_external_roots(built)
         destination = Path(temporary.name) / "shadow"
         os.environ["CW_MIGRATE_INTERRUPT_AT"] = point
         try:
@@ -268,7 +367,7 @@ class ShadowInterruptionTests(unittest.TestCase):
                     with self.assertRaises(ShadowError) as context:
                         run_shadow(built.workspace, Path(tmp) / "shadow")
                 self.assertIn("source changed", str(context.exception))
-                self.assertFalse((Path(tmp) / "shadow" / "current.json").exists())
+                self.assertFalse((Path(tmp) / "shadow" / ".chapterwhale" / "current.json").exists())
 
 
 if __name__ == "__main__":

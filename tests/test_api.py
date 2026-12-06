@@ -23,6 +23,7 @@ class ApiTests(unittest.TestCase):
         from cw_adapters.api.server import create_app
 
         self.client = TestClient(create_app(self.app, author_token="tok_test"))
+        self.client.headers.update({"Authorization": "Bearer tok_test"})
         book = self.client.post("/api/v1/books", json={"title": "测试书"}).json()
         self.book_id = book["bookId"]
         session = self.client.post("/api/v1/sessions", json={"bookId": self.book_id}).json()
@@ -49,7 +50,21 @@ class ApiTests(unittest.TestCase):
 
     def test_approval_requires_author_channel(self):
         response = self.client.post("/api/v1/approvals/unknown/decision",
-                                    json={"decision": "allow", "nonce": "x"})
+                                    json={"decision": "allow", "nonce": "x"},
+                                    headers={"Authorization": "Bearer wrong"})
+        self.assertEqual(403, response.status_code)
+
+    def test_every_route_requires_author_token(self):
+        anonymous = TestClient(self.client.app)
+        self.assertEqual(403, anonymous.get("/api/v1/books").status_code)
+        self.assertEqual(403, anonymous.post("/api/v1/books", json={"title": "x"}).status_code)
+        self.assertEqual(403, anonymous.get("/api/v1/costs").status_code)
+        self.assertEqual(403, anonymous.get(f"/api/v1/sessions/{self.session_id}/snapshot").status_code)
+        self.assertEqual(200, anonymous.get("/api/v1/capabilities").status_code)
+        self.assertEqual("tok_test", anonymous.get("/api/v1/auth/session").json()["token"])
+
+    def test_host_header_must_be_loopback(self):
+        response = self.client.get("/api/v1/books", headers={"Host": "attacker.example"})
         self.assertEqual(403, response.status_code)
 
     def test_price_upsert_and_costs(self):

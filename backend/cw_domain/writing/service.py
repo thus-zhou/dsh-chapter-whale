@@ -47,6 +47,11 @@ class WritingService:
                      "factId": fact["factId"], "authority": fact["authority"]}
                     for fact in memory["facts"]
                 ],
+                "memoryCoverage": {
+                    "coverage": memory["contextManifest"]["coverage"],
+                    "omitted": memory["contextManifest"]["omitted"],
+                    "manifestHash": memory["contextManifest"]["manifestHash"],
+                },
                 "styleProfile": style_profile or {},
                 "instructions": extra_instructions,
             }, ensure_ascii=False)},
@@ -76,16 +81,25 @@ class WritingService:
             raise Invalid("selection is empty")
         chapter = self.store.chapter(chapter_id)
         current = self.store.read_chapter(chapter_id) or ""
-        if selection not in current:
+        occurrences = current.count(selection)
+        if occurrences == 0:
             raise Invalid("selection no longer exists in the current chapter")
+        if occurrences != 1:
+            raise Invalid("selection is not unique; provide a larger selection")
         result = self.skills.run("novel.natural_edit", self.model, self.binding, {
             "selection": selection,
             "styleProfile": style_profile or {},
             "keepFacts": keep_facts or [],
         })
-        revised = current
+        start = current.find(selection)
+        end = start + len(selection)
+        interior = current[start:end]
         for edit in result["edits"]:
-            revised = revised.replace(edit["expected"], edit["replacement"], 1)
+            expected = edit.get("expected") or ""
+            if not expected or expected not in interior:
+                raise Invalid("edit target is not inside the selected range")
+            interior = interior.replace(expected, edit.get("replacement") or "", 1)
+        revised = current[:start] + interior + current[end:]
         return {"selection": selection, "edits": result["edits"], "revisedText": revised,
                 "chapterId": chapter_id, "baseVersionId": chapter["currentVersionId"],
                 "revisedSha256": hashlib.sha256(revised.encode("utf-8")).hexdigest()}

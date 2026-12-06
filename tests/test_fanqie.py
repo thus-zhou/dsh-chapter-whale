@@ -69,6 +69,50 @@ class FanqieTests(unittest.TestCase):
         with self.assertRaises(Exception):
             PlaywrightTransport("/tmp/profile").submit({})
 
+    def test_playwright_never_advertises_writes_even_when_enabled(self):
+        caps = PlaywrightTransport("/tmp/profile", write_enabled=True).capabilities()
+        self.assertFalse(caps.submit_now)
+        self.assertFalse(caps.verify)
+
+    def test_fixture_rankings_feed_the_reader_service(self):
+        self.transport.fixtures["rankings"] = [{"rank": 1, "title": "A"}]
+        snapshot = self.transport.read_rankings("都市", "hot", "day")
+        snapshot_id = self.service.record_rankings(snapshot)
+        row = self.db.one("SELECT * FROM ranking_snapshots WHERE snapshot_id=?", (snapshot_id,))
+        self.assertEqual("都市", row["genre"])
+        self.assertEqual("hot", row["list_id"])
+        self.assertEqual("day", row["window"])
+
+    def test_ranking_snapshots_keep_every_observation(self):
+        self.transport.fixtures["rankings"] = [{"rank": 1, "title": "A"}]
+        first = self.transport.read_rankings("都市", "hot", "day")
+        first["observedAt"] = "2026-12-01T00:00:00Z"
+        second = dict(first)
+        second["rows"] = [{"rank": 1, "title": "B"}]
+        second["observedAt"] = "2026-12-02T00:00:00Z"
+        first_id = self.service.record_rankings(first)
+        second_id = self.service.record_rankings(second)
+        self.assertNotEqual(first_id, second_id)
+        rows = self.db.query("SELECT * FROM ranking_snapshots ORDER BY observed_utc")
+        self.assertEqual(2, len(rows))
+        self.assertIn("B", rows[-1]["rows_json"])
+
+    def test_complete_snapshot_soft_deletes_missing_comments(self):
+        first_page = self.transport.read_comments("ac", "book", None)
+        second_page = self.transport.read_comments("ac", "book", first_page["nextCursor"])
+        items = first_page["items"] + second_page["items"]
+        self.service.ingest_comments("bk", items)
+        remaining = [item for item in items if item["platformCommentId"] != "2"]
+        result = self.service.ingest_comments("bk", remaining, coverage={"complete": True})
+        self.assertEqual(1, result["deleted"])
+        row = self.db.one("SELECT deleted FROM comments WHERE book_id='bk' AND platform_comment_id='2'")
+        self.assertEqual(1, row["deleted"])
+        brief = self.service.create_brief(book_id="bk", window_start="2025-12-31T00:00:00Z",
+                                          window_end="2026-01-02T00:00:00Z", policy_rev=2)
+        chapter_two = [finding for finding in brief["payload"]["findings"]
+                       if finding["chapterRef"] == "2"][0]
+        self.assertEqual(1, chapter_two["sampleSize"])
+
 
 if __name__ == "__main__":
     unittest.main()

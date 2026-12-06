@@ -7,10 +7,12 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from cw_core.errors import CwError
 from cw_core.paths import is_within, real
 
 from . import (
     MigrationError,
+    atomic_write_json,
     empty_result,
     ensure_absolute,
     normalize_result,
@@ -19,6 +21,13 @@ from . import (
     utc_stamp,
 )
 from . import backup, inventory, legacy, shadow
+from .cutover import (
+    SHADOW_MANIFEST,
+    VERIFY_MARKER,
+    Generation,
+    generation_layout,
+    resolve_generation,
+)
 
 GENERATION = "G1"
 
@@ -224,20 +233,55 @@ def _verify_backup(
     return failures, book_rows, detail
 
 
+def _shadow_generation(destination: Path) -> Optional[Generation]:
+    """Resolve the shadow generation the pointer names (fallback: G1)."""
+
+    current = shadow.read_current(destination)
+    generation_id = str((current or {}).get("generation") or GENERATION)
+    try:
+        return resolve_generation(destination, generation_id)
+    except CwError:
+        return None
+
+
+def _shadow_generation_root(destination: Path) -> Optional[Path]:
+    generation = _shadow_generation(destination)
+    if generation is None:
+        return None
+    if not (generation.root / "workspace.sqlite3").is_file():
+        return None
+    return generation.root
+
+
 def _verify_shadow(workspace: Path, destination: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
     failures: List[Dict[str, Any]] = []
     book_rows: List[Dict[str, Any]] = []
-    gen_root = destination / "generations" / GENERATION
-    workspace_db = gen_root / "workspace.sqlite3"
-    detail: Dict[str, Any] = {"kind": "shadow", "path": str(gen_root)}
+    _generations, pointer_path = generation_layout(destination)
     current = shadow.read_current(destination)
-    if not current or current.get("generation") != GENERATION:
-        failures.append(_failure("generation_pointer_missing", destination / "current.json"))
+    generation_id = str((current or {}).get("generation") or GENERATION)
+    try:
+        generation = resolve_generation(destination, generation_id)
+    except CwError:
+        failures.append(_failure("generation_pointer_missing", pointer_path))
+        detail = {"kind": "shadow", "path": str(generation_layout(destination)[0] / generation_id)}
+        return failures, book_rows, detail
+    gen_root = generation.root
+    workspace_db = gen_root / "workspace.sqlite3"
+    detail: Dict[str, Any] = {
+        "kind": "shadow",
+        "path": str(gen_root),
+        "generation": generation.generation_id,
+    }
+    if not current or current.get("generation") != generation.generation_id:
+        failures.append(_failure("generation_pointer_missing", pointer_path))
     elif current.get("books"):
         detail["pointerBooks"] = len(current["books"])
     if not workspace_db.is_file():
         failures.append(_failure("shadow_workspace_database_missing", workspace_db))
         return failures, book_rows, detail
+    manifest_path = gen_root / SHADOW_MANIFEST
+    if not manifest_path.is_file():
+        failures.append(_failure("shadow_manifest_missing", manifest_path))
     try:
         wdb = legacy.connect_ro(workspace_db)
     except legacy.LegacyReadError as exc:
@@ -263,6 +307,31 @@ def _verify_shadow(workspace: Path, destination: Path) -> Tuple[List[Dict[str, A
         wdb.close()
 
     plan = inventory.build_plan(workspace)
+    if manifest_path.is_file():
+        manifest_doc = legacy.try_read_json(manifest_path) or {}
+        manifest_generation = str(manifest_doc.get("generation") or "")
+        manifest_signature = str(manifest_doc.get("sourceSignature") or "")
+        detail["manifestSourceSignature"] = manifest_signature
+        if manifest_generation and manifest_generation != generation.generation_id:
+            failures.append(
+                _failure(
+                    "shadow_manifest_generation_mismatch",
+                    manifest_path,
+                    f"manifest={manifest_generation} pointer={generation.generation_id}",
+                )
+            )
+        if (
+            manifest_signature
+            and detail.get("sourceSignature")
+            and manifest_signature != detail["sourceSignature"]
+        ):
+            failures.append(
+                _failure(
+                    "shadow_manifest_signature_mismatch",
+                    manifest_path,
+                    f"manifest={manifest_signature} database={detail['sourceSignature']}",
+                )
+            )
     if detail.get("sourceSignature") and detail["sourceSignature"] != plan.source_signature:
         failures.append(
             _failure(
@@ -387,7 +456,33 @@ def _verify_shadow(workspace: Path, destination: Path) -> Tuple[List[Dict[str, A
     detail["chapters"] = sum(row.get("chapters", 0) for row in book_rows)
     detail["resources"] = sum(row.get("resources", 0) for row in book_rows)
     detail["facts"] = sum(row.get("facts", 0) for row in book_rows)
+    detail["books"] = len(book_rows)
     return failures, book_rows, detail
+
+
+def _write_shadow_marker(
+    gen_root: Path,
+    detail: Dict[str, Any],
+    source_signature: str,
+) -> Dict[str, Any]:
+    """Write ``verify.json`` bound to the exact bytes that were verified."""
+
+    marker = {
+        "schema": 1,
+        "state": "shadow-verified",
+        "generation": detail.get("generation"),
+        "sourceSignature": str(source_signature),
+        "shadowManifestSha256": sha256_file(gen_root / SHADOW_MANIFEST),
+        "workspaceDbSha256": sha256_file(gen_root / "workspace.sqlite3"),
+        "verifiedUtc": utc_stamp(),
+        "books": int(detail.get("books") or 0),
+        "chapters": int(detail.get("chapters") or 0),
+        "resources": int(detail.get("resources") or 0),
+        "facts": int(detail.get("facts") or 0),
+        "allowEmpty": int(detail.get("books") or 0) == 0,
+    }
+    atomic_write_json(gen_root / VERIFY_MARKER, marker)
+    return marker
 
 
 def run_verify(
@@ -409,7 +504,7 @@ def run_verify(
     targets: List[Tuple[str, Path]] = []
     if (destination_path / backup.MANIFEST_NAME).is_file():
         targets.append(("backup", destination_path))
-    if (destination_path / "generations" / GENERATION / "workspace.sqlite3").is_file():
+    if _shadow_generation_root(destination_path) is not None:
         targets.append(("shadow", destination_path))
     if backup_dir is not None:
         backup_path = ensure_absolute(backup_dir, label="--backup")
@@ -430,9 +525,16 @@ def run_verify(
             plan = inventory.build_plan(workspace_path)
             fingerprint = str(plan.fingerprint)
             migration_id = stable_migration_id(plan)
+            manifest_path = gen_root_manifest(path)
             manifest_hash = sha256_bytes(
-                (gen_root_manifest(path).read_bytes() if gen_root_manifest(path).is_file() else b"")
+                (manifest_path.read_bytes() if manifest_path.is_file() else b"")
             )
+            if not found and manifest_path.is_file():
+                marker = _write_shadow_marker(
+                    Path(detail["path"]), detail, plan.source_signature
+                )
+                detail["verifyMarker"] = str(Path(detail["path"]) / VERIFY_MARKER)
+                detail["verifiedUtc"] = marker["verifiedUtc"]
         failures.extend(found)
         details[kind] = detail
         if not book_rows:
@@ -472,4 +574,8 @@ def stable_migration_id(plan: inventory.Plan) -> str:
 
 
 def gen_root_manifest(destination: Path) -> Path:
-    return destination / "generations" / GENERATION / "shadow-manifest.json"
+    generation = _shadow_generation(destination)
+    if generation is not None:
+        return generation.root / SHADOW_MANIFEST
+    generations, _marker = generation_layout(destination)
+    return generations / GENERATION / SHADOW_MANIFEST

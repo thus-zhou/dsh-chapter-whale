@@ -9,6 +9,7 @@ The workbench build (if present) is served at /workbench/.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 
@@ -56,7 +57,8 @@ def main(argv=None) -> int:
     if dist.is_dir():
         web.mount("/workbench", StaticFiles(directory=str(dist), html=True), name="workbench")
     print(json.dumps({"authorChannelHeader": AUTHOR_HEADER,
-                      "authorToken": web.state.author_token,
+                      "authorToken": None if token else web.state.author_token,
+                      "tokenSource": "env" if token else "generated",
                       "workbench": dist.is_dir()}, ensure_ascii=False))
     uvicorn.run(web, host=args.host, port=args.port, log_level="info")
     return 0

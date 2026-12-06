@@ -51,12 +51,12 @@ class SessionJournal:
         }
 
     def bump_session_revision(self, session_id: str, expected: Optional[int] = None) -> int:
-        row = self.db.one("SELECT revision FROM sessions WHERE session_id=?", (session_id,))
-        if row is None:
-            raise NotFound(f"session {session_id} not found")
-        if expected is not None and int(row["revision"]) != int(expected):
-            raise Conflict("session revision changed", details={"currentRevision": int(row["revision"])})
         with self.db.tx():
+            row = self.db.one("SELECT revision FROM sessions WHERE session_id=?", (session_id,))
+            if row is None:
+                raise NotFound(f"session {session_id} not found")
+            if expected is not None and int(row["revision"]) != int(expected):
+                raise Conflict("session revision changed", details={"currentRevision": int(row["revision"])})
             self.db.execute("UPDATE sessions SET revision=revision+1 WHERE session_id=?", (session_id,))
         return int(self.db.scalar("SELECT revision FROM sessions WHERE session_id=?", (session_id,)))
 
@@ -93,7 +93,18 @@ class SessionJournal:
 
     def events_after(self, session_id: str, after_seq: int, limit: int = 500) -> List[Dict[str, Any]]:
         lowest = self.db.scalar("SELECT MIN(seq) FROM events WHERE session_id=?", (session_id,))
-        if lowest is not None and int(after_seq) + 1 < int(lowest):
+        if lowest is not None and int(after_seq) == 0:
+            # A fresh subscriber (the workbench always starts at 0) must get the
+            # session's whole retained history.  The old code compared a global
+            # AUTOINCREMENT seq with a per-session MIN, so every session after
+            # the first raised ResyncRequired.  Only a pruned session.created
+            # marker means the initial window is genuinely gone.
+            first_type = self.db.scalar(
+                "SELECT type FROM events WHERE session_id=? ORDER BY seq LIMIT 1", (session_id,)
+            )
+            if first_type != "session.created":
+                raise ResyncRequired("event cursor is outside the retained window")
+        elif lowest is not None and int(after_seq) + 1 < int(lowest):
             raise ResyncRequired("event cursor is outside the retained window")
         rows = self.db.query(
             "SELECT * FROM events WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?",
@@ -172,7 +183,8 @@ class SessionJournal:
 
     def messages(self, session_id: str, limit: int = 200) -> List[Dict[str, Any]]:
         rows = self.db.query(
-            "SELECT * FROM messages WHERE session_id=? ORDER BY created_utc, rowid LIMIT ?",
+            "SELECT * FROM (SELECT messages.*, messages.rowid AS _rowid FROM messages WHERE session_id=?"
+            " ORDER BY created_utc DESC, _rowid DESC LIMIT ?) ORDER BY created_utc, _rowid",
             (session_id, int(limit)),
         )
         return [self._message_row(r) for r in rows]

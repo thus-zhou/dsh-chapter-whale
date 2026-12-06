@@ -125,8 +125,28 @@ var AuthorApprovalChannel = class _AuthorApprovalChannel {
     this.issued.set(approvalId, policyRev);
     return { approvalId, expiresAt: new Date(expiresAt).toISOString() };
   }
+  /**
+   * 取得挑战令牌但不消费：请求成功（2xx）后再 confirm。
+   * 网络失败或 5xx 不烧掉令牌，作者可以安全重试。
+   */
+  acquire(approvalId, expectedPolicyRev) {
+    return this.validate(approvalId, expectedPolicyRev).token;
+  }
+  /** 在收到 2xx 回执后把挑战标记为已使用。 */
+  confirm(approvalId, token) {
+    const challenge = this.pending.get(approvalId);
+    if (!challenge || challenge.token !== token) {
+      throw new AuthorChannelError("forbidden", "\u5BA1\u6279\u6311\u6218\u4E0D\u5B58\u5728\u6216\u5DF2\u5931\u6548", { approvalId });
+    }
+    challenge.used = true;
+  }
   /** 只在可信 transport 内部调用；消费即失效，重复使用按 forbidden 处理。 */
   consume(approvalId, expectedPolicyRev) {
+    const token = this.acquire(approvalId, expectedPolicyRev);
+    this.confirm(approvalId, token);
+    return token;
+  }
+  validate(approvalId, expectedPolicyRev) {
     const challenge = this.pending.get(approvalId);
     if (!challenge) {
       throw new AuthorChannelError("forbidden", "\u5BA1\u6279\u6311\u6218\u4E0D\u5B58\u5728\u6216\u5DF2\u5931\u6548", { approvalId });
@@ -144,8 +164,7 @@ var AuthorApprovalChannel = class _AuthorApprovalChannel {
         actual: challenge.policyRev
       });
     }
-    challenge.used = true;
-    return challenge.token;
+    return challenge;
   }
   hasPending(approvalId) {
     const challenge = this.pending.get(approvalId);
@@ -168,8 +187,10 @@ var DshTransport = class {
   kind = "dsh";
   channel;
   base;
+  authorToken;
   constructor(options) {
     this.channel = options.authorChannel ?? new AuthorApprovalChannel();
+    this.authorToken = options.authorToken ?? options.sessionToken ?? null;
     this.base = new HttpTransport({
       baseUrl: options.baseUrl,
       ...options.sessionToken ? { tokenProvider: options.sessionToken } : {},
@@ -189,14 +210,33 @@ var DshTransport = class {
     return this.base.controlRun(runId, input);
   }
   async decideApproval(approvalId, input) {
-    const challenge = this.channel.consume(approvalId, input.expectedPolicyRev);
-    return this.base.decideApproval(approvalId, { ...input, challenge });
+    const challenge = this.channel.acquire(approvalId, input.expectedPolicyRev);
+    const headers = {};
+    if (this.authorToken) headers["X-Author-Channel"] = await this.authorToken();
+    const receipt = await this.base.decideApproval(
+      approvalId,
+      { ...input, challenge, nonce: challenge },
+      headers
+    );
+    this.channel.confirm(approvalId, challenge);
+    return receipt;
   }
   getSnapshot(sessionId) {
     return this.base.getSnapshot(sessionId);
   }
   subscribeEvents(sessionId, cursor, onEvent, onError) {
-    return this.base.subscribeEvents(sessionId, cursor, onEvent, onError);
+    return this.base.subscribeEvents(
+      sessionId,
+      cursor,
+      (event) => {
+        if (event.kind === "persisted" && event.type === "approval.requested") {
+          const approval = event.payload.approval;
+          this.channel.issue(approval.approvalId, approval.policyRev);
+        }
+        onEvent(event);
+      },
+      onError
+    );
   }
   getCapabilities() {
     return this.base.getCapabilities();

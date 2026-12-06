@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 from tests.fixtures.make_legacy import TAGS, build_fixture
-from tests.migration.support import shadow_counts, tree_hashes
+from tests.migration.support import confirm_external_roots, shadow_counts, shadow_generation, tree_hashes
 
 from cw_migrate import backup, inventory, restore, shadow, verify
 
@@ -14,6 +14,7 @@ class AllGenerationsTests(unittest.TestCase):
             for tag in TAGS:
                 with self.subTest(tag=tag):
                     built = build_fixture(tag, Path(tmp) / tag.replace(".", "_"))
+                    confirm_external_roots(built)
                     before = tree_hashes(built.workspace)
                     external_before = tree_hashes(built.external_book.path) if built.external_book else {}
 
@@ -60,6 +61,7 @@ class AllGenerationsTests(unittest.TestCase):
     def test_05_wal_row_is_visible_in_every_artifact(self):
         with tempfile.TemporaryDirectory() as tmp:
             built = build_fixture("0.7.5", Path(tmp) / "fixture")
+            confirm_external_roots(built)
             backup_dir = Path(tmp) / "backup"
             _result, manifest = backup.run_backup(built.workspace, backup_dir)
             costs = next(entry for entry in manifest["files"] if entry["archivePath"].endswith("integration_data/costs.sqlite3"))
@@ -68,7 +70,7 @@ class AllGenerationsTests(unittest.TestCase):
             shadow.run_shadow(built.workspace, shadow_dir)
             import sqlite3
 
-            conn = sqlite3.connect(str(shadow_dir / "generations" / "G1" / "workspace.sqlite3"))
+            conn = sqlite3.connect(str(shadow_generation(shadow_dir) / "workspace.sqlite3"))
             try:
                 payloads = [row[0] for row in conn.execute("SELECT payload_json FROM costs")]
             finally:

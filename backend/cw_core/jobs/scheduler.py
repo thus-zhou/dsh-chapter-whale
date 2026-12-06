@@ -11,6 +11,10 @@ from ..errors import Conflict, Invalid, NotFound
 from ..ids import new_id
 from ..timeutil import iso_utc, parse_iso
 
+MAX_MATERIALIZE_SLOTS = 5000
+DEFAULT_MAX_CATCHUP_MINUTES = 24 * 60
+ACTIVE_RUN_STATES = ("running", "awaiting_approval", "waiting_dependency", "paused")
+
 
 class Schedule:
     def __init__(self, payload: Dict[str, Any]) -> None:
@@ -26,6 +30,8 @@ class Schedule:
             raise Invalid("once schedule needs instantUtc")
         if self.mode == "interval" and not self.interval_minutes:
             raise Invalid("interval schedule needs intervalMinutes")
+        if self.mode == "interval" and int(self.interval_minutes) <= 0:
+            raise Invalid("intervalMinutes must be positive")
 
     def occurrences(self, tz: str, start: datetime, end: datetime) -> List[Tuple[str, datetime]]:
         zone = ZoneInfo(tz)
@@ -47,13 +53,18 @@ class Schedule:
                     out.append((local.strftime("%Y-%m-%dT%H:%M"), instant))
                 cursor += timedelta(days=1)
             return out
-        step = timedelta(minutes=int(self.interval_minutes))
-        cursor = start.astimezone(zone).replace(second=0, microsecond=0)
-        while cursor.astimezone(timezone.utc) < end:
-            instant = cursor.astimezone(timezone.utc)
-            if instant >= start:
-                out.append((cursor.strftime("%Y-%m-%dT%H:%M"), instant))
-            cursor += step
+        # Interval occurrences are anchored to a fixed UTC grid, never to the
+        # materialization instant, so repeated ticks derive identical keys.
+        step_seconds = int(self.interval_minutes) * 60
+        start_utc = start.astimezone(timezone.utc)
+        end_utc = end.astimezone(timezone.utc)
+        epoch_seconds = int(start_utc.timestamp())
+        aligned = epoch_seconds - (epoch_seconds % step_seconds)
+        cursor = datetime.fromtimestamp(aligned, timezone.utc)
+        while cursor < end_utc:
+            if cursor >= start_utc:
+                out.append((_local_key(cursor, zone), cursor))
+            cursor += timedelta(seconds=step_seconds)
         return out
 
 
@@ -65,19 +76,41 @@ class JobStore:
     def __init__(self, db, clock) -> None:
         self.db = db
         self.clock = clock
+        # A persistent materialization cursor lets misfire policies see
+        # occurrences that are older than a fixed lookback window.
+        with self.db.tx():
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS job_cursors (job_id TEXT PRIMARY KEY,"
+                " last_instant_utc TEXT NOT NULL)"
+            )
 
     def create(self, spec: Dict[str, Any]) -> Dict[str, Any]:
         job_id = spec.get("jobId") or new_id("jb")
         Schedule(spec["schedule"])
+        grants = spec.get("grants") or []
+        if not isinstance(grants, list):
+            raise Invalid("job grants must be a list")
+        for grant in grants:
+            if not isinstance(grant, dict) or not (grant.get("toolPattern") or grant.get("tool")):
+                raise Invalid("each job grant needs a toolPattern")
+        now = iso_utc(self.clock.now())
+        principal = spec.get("principalId") or f"job:{job_id}"
+        if not str(principal).startswith("job:"):
+            raise Invalid("job principalId must be a job-scoped principal")
         with self.db.tx():
             self.db.execute(
                 "INSERT INTO jobs (job_id, book_id, principal_id, kind, schedule_json, tz, misfire_policy,"
                 " grants_json, budget_group, enabled, revision, created_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (job_id, spec["bookId"], spec.get("principalId") or f"job:{job_id}", spec["kind"],
+                (job_id, spec["bookId"], principal, spec["kind"],
                  json.dumps(spec["schedule"], ensure_ascii=False), spec["tz"],
-                 spec.get("misfirePolicy", "coalesce"), json.dumps(spec.get("grants") or []),
+                 spec.get("misfirePolicy", "coalesce"), json.dumps(grants),
                  spec.get("budgetGroup", "default"), 1 if spec.get("enabled", True) else 0,
-                 int(spec.get("revision") or 1), iso_utc(self.clock.now())),
+                 int(spec.get("revision") or 1), now),
+            )
+            self.db.execute(
+                "INSERT INTO job_cursors (job_id, last_instant_utc) VALUES (?,?)"
+                " ON CONFLICT(job_id) DO UPDATE SET last_instant_utc=excluded.last_instant_utc",
+                (job_id, now),
             )
         return self.job(job_id)
 
@@ -90,7 +123,7 @@ class JobStore:
             "kind": row["kind"], "schedule": json.loads(row["schedule_json"]), "tz": row["tz"],
             "misfirePolicy": row["misfire_policy"], "grants": json.loads(row["grants_json"]),
             "budgetGroup": row["budget_group"], "enabled": bool(row["enabled"]),
-            "revision": int(row["revision"]),
+            "revision": int(row["revision"]), "createdUtc": row["created_utc"],
         }
 
     def set_enabled(self, job_id: str, enabled: bool) -> Dict[str, Any]:
@@ -100,30 +133,60 @@ class JobStore:
         return self.job(job_id)
 
     def materialize(self, job_id: str, *, lookback_minutes: int = 120,
-                    lookahead_minutes: int = 60) -> List[Dict[str, Any]]:
+                    lookahead_minutes: int = 60,
+                    max_catchup_minutes: int = DEFAULT_MAX_CATCHUP_MINUTES) -> List[Dict[str, Any]]:
         job = self.job(job_id)
         if not job["enabled"]:
             return []
         now = self.clock.now()
-        start = now - timedelta(minutes=lookback_minutes)
         end = now + timedelta(minutes=lookahead_minutes)
         schedule = Schedule(job["schedule"])
-        created = []
-        for local_occurrence, instant in schedule.occurrences(job["tz"], start, end):
-            slot_key = f"{job['jobId']}|{local_occurrence}|{job['tz']}|fold=0"
-            existing = self.db.one("SELECT slot_id FROM job_slots WHERE slot_key=?", (slot_key,))
-            if existing:
-                continue
-            slot_id = new_id("slot")
-            with self.db.tx():
-                self.db.execute(
-                    "INSERT INTO job_slots (slot_id, job_id, slot_key, book_id, local_occurrence, tz, instant_utc,"
-                    " job_revision, state, fence, attempts, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        created: List[str] = []
+        with self.db.tx():
+            row = self.db.one("SELECT last_instant_utc FROM job_cursors WHERE job_id=?", (job_id,))
+            if row:
+                cursor = parse_iso(row["last_instant_utc"])
+            else:
+                cursor = now - timedelta(minutes=lookback_minutes)
+            if schedule.mode == "interval":
+                # Interval schedules only walk the cursor; deriving them from a
+                # moving lookback is what made slot keys drift.  Bound the
+                # catch-up so a long outage cannot explode the slot table.
+                span = timedelta(minutes=int(schedule.interval_minutes) * MAX_MATERIALIZE_SLOTS)
+                interval_floor = end - span
+                if cursor < interval_floor:
+                    cursor = interval_floor
+            else:
+                # Daily/once keep the caller's lookback union so a worker that
+                # starts after the occurrence still materializes today's slot;
+                # the persistent cursor covers anything older than that.
+                lookback_start = now - timedelta(minutes=lookback_minutes)
+                if lookback_start < cursor:
+                    cursor = lookback_start
+                catchup_floor = now - timedelta(minutes=max_catchup_minutes)
+                if cursor < catchup_floor:
+                    cursor = catchup_floor
+            occurrences = schedule.occurrences(job["tz"], cursor, end)
+            if len(occurrences) > MAX_MATERIALIZE_SLOTS:
+                occurrences = occurrences[-MAX_MATERIALIZE_SLOTS:]
+            for local_occurrence, instant in occurrences:
+                slot_key = f"{job['jobId']}|{local_occurrence}|{job['tz']}|fold=0"
+                slot_id = new_id("slot")
+                cursor_row = self.db.execute(
+                    "INSERT INTO job_slots (slot_id, job_id, slot_key, book_id, local_occurrence, tz,"
+                    " instant_utc, job_revision, state, fence, attempts, updated_utc)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(slot_key) DO NOTHING",
                     (slot_id, job_id, slot_key, job["bookId"], local_occurrence, job["tz"], iso_utc(instant),
                      job["revision"], "queued", 0, 0, iso_utc(now)),
                 )
-            created.append(self.slot(slot_id))
-        return created
+                if cursor_row.rowcount == 1:
+                    created.append(slot_id)
+            self.db.execute(
+                "INSERT INTO job_cursors (job_id, last_instant_utc) VALUES (?,?)"
+                " ON CONFLICT(job_id) DO UPDATE SET last_instant_utc=excluded.last_instant_utc",
+                (job_id, iso_utc(end)),
+            )
+        return [self.slot(slot_id) for slot_id in created]
 
     def slot(self, slot_id: str) -> Dict[str, Any]:
         row = self.db.one("SELECT * FROM job_slots WHERE slot_id=?", (slot_id,))
@@ -136,6 +199,22 @@ class JobStore:
             "state": row["state"], "leaseOwner": row["lease_owner"], "leaseUntilUtc": row["lease_until_utc"],
             "fence": int(row["fence"]), "attempts": int(row["attempts"]),
         }
+
+    def run_state_for_slot(self, slot_id: str) -> Optional[str]:
+        """Return the state of the run a slot launched, if any."""
+        message = self.db.one("SELECT response_json FROM messages WHERE client_message_id=?",
+                              (f"job-{slot_id}",))
+        if message is None or not message["response_json"]:
+            return None
+        try:
+            payload = json.loads(message["response_json"])
+        except ValueError:
+            return None
+        run_id = payload.get("runId") if isinstance(payload, dict) else None
+        if not run_id:
+            return None
+        run = self.db.one("SELECT state FROM runs WHERE run_id=?", (run_id,))
+        return run["state"] if run else None
 
     def claim(self, owner: str, *, lease_seconds: int = 120) -> Optional[Dict[str, Any]]:
         now = self.clock.now()
@@ -155,8 +234,30 @@ class JobStore:
                 return None
         return self.slot(row["slot_id"])
 
+    def extend_lease(self, slot_id: str, fence: int, *, seconds: int = 300) -> bool:
+        now = self.clock.now()
+        with self.db.tx():
+            cursor = self.db.execute(
+                "UPDATE job_slots SET lease_until_utc=?, updated_utc=?"
+                " WHERE slot_id=? AND fence=? AND state='leased'",
+                (iso_utc(now + timedelta(seconds=seconds)), iso_utc(now), slot_id, int(fence)),
+            )
+        return cursor.rowcount == 1
+
+    def requeue(self, slot_id: str, *, fence: int) -> Dict[str, Any]:
+        """Give a leased slot back for another attempt (same owner)."""
+        with self.db.tx():
+            cursor = self.db.execute(
+                "UPDATE job_slots SET state='queued', lease_owner=NULL, lease_until_utc=NULL, updated_utc=?"
+                " WHERE slot_id=? AND fence=? AND state='leased'",
+                (iso_utc(self.clock.now()), slot_id, int(fence)),
+            )
+            if cursor.rowcount != 1:
+                raise Conflict("slot fence is stale")
+        return self.slot(slot_id)
+
     def complete(self, slot_id: str, state: str, *, fence: int) -> Dict[str, Any]:
-        if state not in ("done", "failed", "skipped", "needs_reconciliation"):
+        if state not in ("done", "failed", "skipped", "needs_reconciliation", "needs_author_grant"):
             raise Invalid("invalid slot completion state")
         with self.db.tx():
             cursor = self.db.execute(
@@ -165,17 +266,40 @@ class JobStore:
                 (state, iso_utc(self.clock.now()), slot_id, int(fence)),
             )
             if cursor.rowcount == 0:
+                current = self.db.one("SELECT state, fence FROM job_slots WHERE slot_id=?", (slot_id,))
+                if current is None:
+                    raise NotFound(f"slot {slot_id} not found")
+                if current["state"] in ("done", "failed", "skipped", "needs_reconciliation",
+                                        "needs_author_grant") and int(current["fence"]) == int(fence):
+                    return self.slot(slot_id)
                 raise Conflict("slot fence is stale")
         return self.slot(slot_id)
 
     def release_expired(self) -> int:
-        now = iso_utc(self.clock.now())
+        now = self.clock.now()
+        rows = self.db.query(
+            "SELECT * FROM job_slots WHERE state='leased' AND lease_until_utc<?", (iso_utc(now),),
+        )
+        released = 0
         with self.db.tx():
-            cursor = self.db.execute(
-                "UPDATE job_slots SET state='queued', lease_owner=NULL, lease_until_utc=NULL, updated_utc=?"
-                " WHERE state='leased' AND lease_until_utc<?", (now, now),
-            )
-        return cursor.rowcount
+            for row in rows:
+                run_state = self.run_state_for_slot(row["slot_id"])
+                if run_state in ACTIVE_RUN_STATES:
+                    # The run is still alive; extend instead of handing the
+                    # slot to a second worker.
+                    self.db.execute(
+                        "UPDATE job_slots SET lease_until_utc=?, updated_utc=?"
+                        " WHERE slot_id=? AND state='leased'",
+                        (iso_utc(now + timedelta(seconds=120)), iso_utc(now), row["slot_id"]),
+                    )
+                    continue
+                cursor = self.db.execute(
+                    "UPDATE job_slots SET state='queued', lease_owner=NULL, lease_until_utc=NULL,"
+                    " fence=fence+1, updated_utc=? WHERE slot_id=? AND state='leased'",
+                    (iso_utc(now), row["slot_id"]),
+                )
+                released += cursor.rowcount
+        return released
 
     def apply_misfire(self, job_id: str) -> Dict[str, Any]:
         job = self.job(job_id)

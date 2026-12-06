@@ -12,13 +12,14 @@ from cw_adapters.models.fake import FakeModel
 from cw_adapters.models.tools import register_model_tools
 from cw_adapters.os_tools.fs import register_fs_tools
 from cw_adapters.os_tools.shell import register_shell_tools
+from cw_adapters.secrets.vault import build_secret_vault
 from cw_adapters.sqlite.workspace import WorkspaceDatabase
 from cw_adapters.tools_books import register_book_tools
 from cw_adapters.web.tools import register_web_tools
 from cw_core.agent.loop import AgentLoop, LoopLimits
 from cw_core.agent.registry import ToolRegistry
 from cw_core.agent.steps import RunStore
-from cw_core.errors import Conflict, NotFound
+from cw_core.errors import Conflict, Forbidden, NotFound
 from cw_core.ids import new_id
 from cw_core.models.config import ConfigService
 from cw_core.models.ledger import UsageLedger
@@ -62,8 +63,11 @@ class Application:
         self.store = RunStore(self.db, self.clock)
         self.grants = GrantStore(self.db, self.clock)
         self.approvals = ApprovalService(self.db, self.clock)
+        self.vault = build_secret_vault(self.db, self.clock, self.root,
+                                        authorizer=lambda **_: True)
         self.host = host or HostCapabilities()
-        self.policy = PolicyEngine(self.grants, self.approvals, self.clock, host_policy=host_policy)
+        self.host_policy = host_policy or HostPolicy()
+        self.policy = PolicyEngine(self.grants, self.approvals, self.clock, host_policy=self.host_policy)
         self.prices = PriceBook(self.db, self.clock)
         self.ledger = UsageLedger(self.db, self.clock, self.prices)
         self.config = ConfigService(self.db, self.clock)
@@ -96,6 +100,7 @@ class Application:
             "writing": self.writing,
             "jobs": self.jobs,
             "publication": self.publication,
+            "secrets": self.vault,
             "readers": self.readers,
             "search": None,
         }
@@ -163,14 +168,18 @@ class Application:
 
     def submit_turn(self, session_id: str, text: str, *, client_message_id: Optional[str] = None,
                     run_mode: str = "interactive", attachments: Optional[List[Dict[str, Any]]] = None,
-                    subject: str = "author:local") -> Dict[str, Any]:
+                    subject: str = "author:local",
+                    expected_session_rev: Optional[int] = None) -> Dict[str, Any]:
         session = self.journal.session(session_id)
+        if expected_session_rev is not None and int(session["revision"]) != int(expected_session_rev):
+            raise Conflict("session revision changed", details={"currentRevision": session["revision"]})
         started = self.loop.start_run(
             session_id=session_id, book_id=session["bookId"], subject=subject, text=text,
             client_message_id=client_message_id, attachments=attachments, run_mode=run_mode,
         )
         if started.get("deduped"):
             return {"deduped": True, **started["response"]}
+        self.journal.bump_session_revision(session_id)
         run_id = started["run"]["runId"]
         scope = self._scope(session["bookId"])
         result = self.loop.execute(run_id, user_text=text, scope=scope, run_mode=run_mode)
@@ -182,7 +191,7 @@ class Application:
             "finalText": result.get("finalText", ""),
         }
         if result.get("awaiting"):
-            response["approval"] = self.approvals.pending(subject)
+            response["approval"] = self.approvals.pending(subject, run_id=run_id)
             response["card"] = {"kind": "approval", "runId": run_id}
         return response
 
@@ -192,6 +201,8 @@ class Application:
             row = self.db.one("SELECT root_path FROM books WHERE book_id=?", (book_id,))
             if row is None:
                 raise NotFound(f"book {book_id} not found")
+            if not self.host_policy.allows_root(row["root_path"]):
+                raise Forbidden("book root is outside the host policy")
             scope["bookId"] = book_id
             scope["rootIds"] = [row["root_path"]]
         else:
@@ -199,14 +210,28 @@ class Application:
         return scope
 
     def decide_approval(self, approval_id: str, *, decision: str, nonce: str, scope_choice: str = "once",
-                        expected_policy_rev: Optional[int] = None) -> Dict[str, Any]:
+                        expected_policy_rev: Optional[int] = None, author_channel: bool = False) -> Dict[str, Any]:
+        if scope_choice not in ("once", "session"):
+            raise Conflict("scopeChoice must be 'once' or 'session'")
         approval = self.approvals.get(approval_id)
+        if author_channel:
+            # The bearer/X-Author-Channel token is the real boundary; the UI's
+            # per-approval challenge is not the server nonce.  Use the stored
+            # server nonce after the route has verified the author token.
+            nonce = self.approvals.get(approval_id).get("nonce") or nonce
+        if expected_policy_rev is not None and int(approval["policyRev"]) != int(expected_policy_rev):
+            raise Conflict("policy revision changed", details={"currentRev": approval["policyRev"]})
         result = self.approvals.decide(approval_id, decision=decision, nonce=nonce, scope_choice=scope_choice)
         if decision == "allow":
+            # An approval authorises this call; "session" keeps the grant for the
+            # current book workflow but still expires instead of becoming a
+            # forever write-anywhere permission.
             uses = 1 if scope_choice == "once" else None
             self.grants.add(subject=approval["subject"], tool_pattern=approval["toolId"],
                             risk_ceiling=approval["risk"], scope=approval["scope"],
-                            policy_rev=approval["policyRev"] + 1, uses_remaining=uses)
+                            constraints=approval.get("constraints") or {},
+                            policy_rev=approval["policyRev"] + 1, uses_remaining=uses,
+                            expires_at=approval["expiresAt"] if scope_choice == "session" else None)
         run_id = approval["runId"]
         if run_id and decision == "allow":
             self.resume_run(run_id)
@@ -216,7 +241,11 @@ class Application:
         run = self.store.run(run_id)
         messages = self.journal.messages(run["sessionId"])
         user_text = next((m["text"] for m in reversed(messages) if m["role"] == "user"), "")
-        return self.loop.execute(run_id, user_text=user_text, scope=self._scope(run["bookId"]))
+        return self.loop.execute(run_id, user_text=user_text, scope=self._scope(run["bookId"]),
+                                 run_mode=run.get("runMode") or "interactive")
+
+    def recover_run(self, run_id: str) -> Dict[str, Any]:
+        return self.loop.recover(run_id)
 
     # -- costs ------------------------------------------------------------
     def costs(self, **filters) -> Dict[str, Any]:

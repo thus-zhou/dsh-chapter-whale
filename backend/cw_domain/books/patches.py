@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from cw_core.errors import Conflict, Invalid
 
 MAX_CONTEXT = 200
+OFFSET_UNITS = ("codepoint",)
 
 
 def _codepoints(text: str) -> List[str]:
@@ -27,8 +28,14 @@ def relocate(text: str, anchor: Dict[str, Any]) -> Optional[Tuple[int, int]]:
         index = text.find(selection, start)
         if index < 0:
             break
-        prefix_ok = not before or text[:index].endswith(before)
-        suffix_ok = not after or text[index + len(selection):].startswith(after)
+        prefix = text[:index]
+        suffix = text[index + len(selection):]
+        # Context may be separated by a line break; compare across a single
+        # newline boundary without weakening the context itself.
+        prefix_ok = (not before or prefix.endswith(before)
+                     or prefix.rstrip("\r\n").endswith(before))
+        suffix_ok = (not after or suffix.startswith(after)
+                     or suffix.lstrip("\r\n").startswith(after))
         if prefix_ok and suffix_ok:
             return index, index + len(selection)
         start = index + 1
@@ -36,6 +43,26 @@ def relocate(text: str, anchor: Dict[str, Any]) -> Optional[Tuple[int, int]]:
         index = text.find(selection)
         return index, index + len(selection)
     return None
+
+
+def _occurrences(text: str, needle: str) -> List[int]:
+    out: List[int] = []
+    start = 0
+    while True:
+        index = text.find(needle, start)
+        if index < 0:
+            return out
+        out.append(index)
+        start = index + 1
+
+
+def _offset_unit(data: Dict[str, Any]) -> str:
+    anchor = data.get("anchor") or {}
+    unit = data.get("offsetUnit") or (anchor.get("offsetUnit") if isinstance(anchor, dict) else None)
+    unit = unit or "codepoint"
+    if unit not in OFFSET_UNITS:
+        raise Invalid(f"unsupported offsetUnit {unit!r}; convert offsets to Unicode code points")
+    return unit
 
 
 @dataclass
@@ -56,34 +83,74 @@ class Patch:
         }
 
 
+def _resolve_hunk(base: str, hunk: Dict[str, Any], patch_anchor: Optional[Dict[str, Any]]) -> Tuple[int, int, str]:
+    expected = hunk.get("expected") or ""
+    replacement = hunk.get("replacement") or ""
+    if not expected:
+        raise Invalid("hunk.expected is required")
+    if not isinstance(expected, str) or not isinstance(replacement, str):
+        raise Invalid("hunk.expected and hunk.replacement must be strings")
+
+    if "start" in hunk or "end" in hunk:
+        if "start" not in hunk or "end" not in hunk:
+            raise Invalid("hunk.start and hunk.end must be supplied together")
+        start, end = int(hunk["start"]), int(hunk["end"])
+        if not 0 <= start <= end <= len(base):
+            raise Invalid("hunk range is outside the base text")
+        if base[start:end] != expected:
+            raise Conflict("hunk range no longer matches the base text",
+                           details={"expected": expected[:80]})
+        return start, end, replacement
+
+    anchor = hunk.get("anchor") if isinstance(hunk.get("anchor"), dict) else patch_anchor
+    located = relocate(base, anchor) if anchor else None
+    occurrences = _occurrences(base, expected)
+    if not occurrences:
+        raise Conflict("hunk context no longer matches the base text",
+                       details={"expected": expected[:80]})
+    if located is not None:
+        # Keep only occurrences that overlap the anchored selection.  This is
+        # what lets an anchor pick the second of two identical sentences.
+        candidates = [index for index in occurrences
+                      if index < located[1] and index + len(expected) > located[0]]
+        if len(candidates) != 1:
+            raise Conflict("hunk.expected is ambiguous inside its anchor selection",
+                           details={"expected": expected[:80], "occurrences": len(candidates)})
+        index = candidates[0]
+    elif len(occurrences) == 1:
+        index = occurrences[0]
+    else:
+        raise Conflict("hunk.expected occurs more than once; provide an anchor or explicit range",
+                       details={"expected": expected[:80], "occurrences": len(occurrences)})
+    return index, index + len(expected), replacement
+
+
 def apply_patch(base: str, patch: Patch | Dict[str, Any]) -> str:
     data = patch.to_dict() if isinstance(patch, Patch) else dict(patch)
     base_version = data.get("baseVersionId")
-    if base_version is None:
+    if not isinstance(base_version, str) or not base_version.strip():
         raise Invalid("patch.baseVersionId is required")
+    _offset_unit(data)
     hunks = data.get("hunks") or []
     if not isinstance(hunks, list) or not hunks:
         raise Invalid("patch.hunks must be a non-empty list")
-    result = base
-    # apply right-to-left on the original coordinates
-    positions: List[Tuple[int, int, str]] = []
+
+    ranges: List[Tuple[int, int, str]] = []
     for hunk in hunks:
-        expected = hunk.get("expected") or ""
-        replacement = hunk.get("replacement") or ""
-        if not expected:
-            raise Invalid("hunk.expected is required")
-        index = result.find(expected)
-        if index < 0:
-            anchor = data.get("anchor")
-            located = relocate(result, anchor) if anchor else None
-            if located:
-                index = located[0]
-            else:
-                raise Conflict("hunk context no longer matches the base text",
-                               details={"expected": expected[:80]})
-        positions.append((index, index + len(expected), replacement))
-    positions.sort(key=lambda item: item[0], reverse=True)
-    for start, end, replacement in positions:
+        if not isinstance(hunk, dict):
+            raise Invalid("hunk must be an object")
+        ranges.append(_resolve_hunk(base, hunk, data.get("anchor")))
+
+    # Duplicate or overlapping hunks would silently delete text between them.
+    ordered = sorted(ranges, key=lambda item: (item[0], item[1]))
+    for previous, current in zip(ordered, ordered[1:]):
+        if current[0] < previous[1]:
+            raise Conflict("patch hunks overlap",
+                           details={"first": [previous[0], previous[1]],
+                                    "second": [current[0], current[1]]})
+
+    result = base
+    for start, end, replacement in sorted(ranges, key=lambda item: item[0], reverse=True):
         result = result[:start] + replacement + result[end:]
     return result
 
@@ -109,7 +176,12 @@ def _render(base: List[str], start: int, end: int, blocks: List[Tuple[int, int, 
 
 
 def merge3(base_text: str, ours: str, theirs: str) -> Dict[str, Any]:
-    """Line-based three-way merge returning text, conflicts and six-state hunk info."""
+    """Line-based three-way merge returning text, conflicts and six-state hunk info.
+
+    Resolved output is directly applicable.  Unresolved output carries
+    ``<<<<<<< ours`` / ``=======`` / ``>>>>>>> theirs`` markers so callers can
+    never mistake one side for a valid merge.
+    """
     base = base_text.splitlines(keepends=True)
     a_blocks = _blocks(base, ours.splitlines(keepends=True))
     b_blocks = _blocks(base, theirs.splitlines(keepends=True))
@@ -157,17 +229,28 @@ def merge3(base_text: str, ours: str, theirs: str) -> Dict[str, Any]:
             merged.extend(a_part)
         else:
             states.append("conflict")
+            ours_text = text_of(a_part)
+            theirs_text = text_of(b_part)
             conflicts.append({
                 "state": "conflict",
                 "base": "".join(base[start:end]),
-                "ours": text_of(a_part),
-                "theirs": text_of(b_part),
+                "ours": ours_text,
+                "theirs": theirs_text,
                 "start": len("".join(merged)),
                 "startLine": start,
                 "endLine": end,
             })
-            merged.extend(a_part)
+            merged.append("<<<<<<< ours\n")
+            merged.append(ours_text)
+            if ours_text and not ours_text.endswith("\n"):
+                merged.append("\n")
+            merged.append("=======\n")
+            merged.append(theirs_text)
+            if theirs_text and not theirs_text.endswith("\n"):
+                merged.append("\n")
+            merged.append(">>>>>>> theirs\n")
         cursor = end
     merged.extend(base[cursor:])
     return {"text": "".join(merged), "conflicts": conflicts, "resolved": not conflicts,
-            "hunkStates": states, "conflictCount": len(conflicts)}
+            "hunkStates": states, "conflictCount": len(conflicts),
+            "applicable": not conflicts}

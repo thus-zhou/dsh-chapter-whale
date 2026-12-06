@@ -1357,12 +1357,21 @@ async function requestUpstream(config, method, path, body, signal) {
       headers['x-novel-helper'] = '1';
       payload = JSON.stringify(body ?? {});
     }
-    const response = await fetch(`${baseUrl(config)}${path}`, {
+    if (path.startsWith('/api/v1/')) {
+      const token = process.env.CW_AUTHOR_TOKEN || cachedAuthorToken;
+      if (token) headers.authorization = `Bearer ${token}`;
+    }
+    const doFetch = async (extraHeaders = {}) => fetch(`${baseUrl(config)}${path}`, {
       method,
-      headers,
+      headers: { ...headers, ...extraHeaders },
       body: payload,
       signal: controller.signal,
     });
+    let response = await doFetch();
+    if (response.status === 403 && path.startsWith('/api/v1/')) {
+      const token = await authorToken(config);
+      if (token) response = await doFetch({ authorization: `Bearer ${token}` });
+    }
     const text = await response.text();
     let parsed;
     try {
@@ -1375,6 +1384,24 @@ async function requestUpstream(config, method, path, body, signal) {
     clearTimeout(timer);
     signal?.removeEventListener('abort', forwardAbort);
   }
+}
+
+let cachedAuthorToken = null;
+async function authorToken(config) {
+  if (process.env.CW_AUTHOR_TOKEN) return process.env.CW_AUTHOR_TOKEN;
+  if (cachedAuthorToken) return cachedAuthorToken;
+  try {
+    const response = await fetch(`${baseUrl(config)}/api/v1/auth/session`, {
+      headers: { accept: 'application/json', 'x-novel-helper': '1' },
+    });
+    if (response.ok) {
+      const body = await response.json();
+      if (body && typeof body.token === 'string') cachedAuthorToken = body.token;
+    }
+  } catch {
+    // Leave the token empty; the server will return a clear 403.
+  }
+  return cachedAuthorToken;
 }
 
 function assertToolPath(path, method) {

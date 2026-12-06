@@ -5,17 +5,60 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
 
-from cw_core.errors import Conflict, Forbidden, Invalid
+from cw_core.errors import Forbidden, Invalid
 from cw_core.ids import new_id
 from cw_core.timeutil import iso_utc
 
 MAX_AUTO_REVIEWS = 2
+RULES = ("empty", "too_short", "duplicate_paragraph", "meta_reference",
+         "banned_phrase", "weak_hook")
 BANNED_PATTERNS = (
     (r"(?i)(作为|身为)(一个)?(AI|人工智能|语言模型)", "meta_reference", "正文提到 AI/语言模型"),
     (r"(本章完|未完待续)\s*$", "trailing_marker", "结尾出现章节标记"),
 )
+
+
+@dataclass(frozen=True)
+class QualityPolicy:
+    """Server-owned quality contract; callers never supply these values."""
+
+    min_chars: int = 200
+    require_hook: bool = False
+    banned: Tuple[str, ...] = field(default_factory=tuple)
+    max_auto_reviews: int = MAX_AUTO_REVIEWS
+
+    def contract(self) -> Dict[str, Any]:
+        return {
+            "rules": list(RULES),
+            "minChars": int(self.min_chars),
+            "requireHook": bool(self.require_hook),
+            "banned": list(self.banned),
+        }
+
+    def contract_hash(self) -> str:
+        return hashlib.sha256(json.dumps(self.contract(), sort_keys=True,
+                                         ensure_ascii=False).encode("utf-8")).hexdigest()
+
+    @classmethod
+    def from_dict(cls, payload: Dict[str, Any]) -> "QualityPolicy":
+        if not isinstance(payload, dict):
+            raise Invalid("quality policy must be a JSON object")
+        banned = payload.get("banned") or []
+        if not isinstance(banned, (list, tuple)) or not all(isinstance(item, str) for item in banned):
+            raise Invalid("quality policy banned must be a list of strings")
+        try:
+            min_chars = int(payload.get("minChars", 200))
+            max_reviews = int(payload.get("maxAutoReviews", MAX_AUTO_REVIEWS))
+        except (TypeError, ValueError) as exc:
+            raise Invalid("quality policy has non-numeric limits") from exc
+        return cls(min_chars=min_chars, require_hook=bool(payload.get("requireHook", False)),
+                   banned=tuple(banned), max_auto_reviews=max_reviews)
+
+
+DEFAULT_POLICY = QualityPolicy()
 
 
 def run_checks(text: str, *, min_chars: int = 200, require_hook: bool = False,
@@ -51,35 +94,57 @@ def run_checks(text: str, *, min_chars: int = 200, require_hook: bool = False,
     blockers = [issue for issue in issue_list if issue["severity"] == "blocker"]
     decision = "blocked" if blockers else ("warn" if issue_list else "pass")
     contract = {
-        "rules": ["empty", "too_short", "duplicate_paragraph", "meta_reference", "banned_phrase", "weak_hook"],
-        "minChars": min_chars,
-        "requireHook": require_hook,
+        "rules": list(RULES),
+        "minChars": int(min_chars),
+        "requireHook": bool(require_hook),
+        "banned": list(banned or []),
     }
     return {
         "decision": decision,
         "issues": issue_list,
-        "contractHash": hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest(),
+        "contract": contract,
+        "contractHash": hashlib.sha256(json.dumps(contract, sort_keys=True,
+                                                  ensure_ascii=False).encode("utf-8")).hexdigest(),
     }
 
 
 class QualityGate:
-    """Auto reviews stop at MAX_AUTO_REVIEWS; 0 means author review immediately."""
+    """Auto reviews stop at the policy's max; 0 means author review immediately."""
 
-    def __init__(self, store) -> None:
+    def __init__(self, store, policy: Optional[QualityPolicy] = None) -> None:
         self.store = store
         self.db = store.db
         self.clock = store.clock
+        self.policy = policy or self._load_policy()
 
-    def review(self, version_id: str, *, min_chars: int = 200, require_hook: bool = False,
-               banned: Optional[List[str]] = None) -> Dict[str, Any]:
+    def _load_policy(self) -> QualityPolicy:
+        raw = self.store.meta("quality_policy")
+        if not raw:
+            return DEFAULT_POLICY
+        try:
+            payload = json.loads(raw)
+        except ValueError as exc:
+            raise Invalid("server quality policy is not valid JSON") from exc
+        return QualityPolicy.from_dict(payload)
+
+    def review(self, version_id: str, *, policy: Optional[QualityPolicy] = None,
+               **_legacy_args) -> Dict[str, Any]:
+        """Review a version under the server policy.
+
+        Contract knobs from old callers are accepted but deliberately ignored;
+        only the policy supplied by the server (or a trusted explicit policy)
+        determines the contract.
+        """
+        active = policy or self.policy
         text = self.store.read_version(version_id)
         previous = int(self.db.execute(
-            "SELECT COUNT(*) FROM quality q JOIN versions v ON v.version_id=q.version_id"
-            " WHERE v.chapter_id=(SELECT chapter_id FROM versions WHERE version_id=?)",
-            (version_id,),
+            "SELECT COUNT(*) FROM quality WHERE version_id=?", (version_id,)
         ).fetchone()[0])
-        result = run_checks(text, min_chars=min_chars, require_hook=require_hook, banned=banned)
-        needs_human = previous >= MAX_AUTO_REVIEWS
+        result = run_checks(text, min_chars=active.min_chars, require_hook=active.require_hook,
+                            banned=list(active.banned))
+        if result["contractHash"] != active.contract_hash():
+            raise Invalid("quality contract hash mismatch")
+        needs_human = previous >= active.max_auto_reviews
         if needs_human and result["decision"] != "blocked":
             result["decision"] = "needs_human_review"
         quality_id = new_id("q")
@@ -110,9 +175,14 @@ class QualityGate:
         latest = self.latest(version_id)
         if latest is None:
             raise Forbidden("version has no quality review")
+        # A receipt produced under a different contract cannot certify this
+        # version under the current server policy.
+        if latest["contractHash"] != self.policy.contract_hash():
+            raise Forbidden("quality receipt was produced under a different contract; re-review")
         decision = latest["decision"]
         if decision == "pass" or (decision in ("warn", "needs_human_review") and author_approved):
-            return {"allowed": True, "decision": decision, "authorApproved": author_approved}
+            return {"allowed": True, "decision": decision, "authorApproved": author_approved,
+                    "contractHash": latest["contractHash"]}
         if decision == "needs_human_review":
             raise Forbidden("needs author review before publishing")
         raise Forbidden("quality gate blocked this version")

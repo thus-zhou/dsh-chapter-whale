@@ -72,20 +72,23 @@ def _memory_search(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
 
 def _memory_add(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     facts = ctx.require("facts")(ctx.scope["bookId"])
+    authority = args.get("authority") or "extracted"
+    if authority not in ("extracted", "confirmed"):
+        raise Invalid("the model may only add extracted or confirmed facts")
     return facts.add(subject=args["subject"], predicate=args["predicate"], value=args["value"],
                      source_version_id=args.get("sourceVersionId"), quote=args.get("quote") or "",
                      valid_from_chapter=args.get("validFromChapter"),
                      valid_to_chapter=args.get("validToChapter"),
-                     authority=args.get("authority") or "extracted")
+                     authority=authority)
 
 
 def _quality(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     store = _book(ctx)
     from cw_domain.quality.gates import QualityGate
 
-    return QualityGate(store).review(args["versionId"], min_chars=int(args.get("minChars") or 200),
-                                     require_hook=bool(args.get("requireHook")),
-                                     banned=args.get("banned") or [])
+    # The contract is server policy.  Model-supplied minChars/banned used to let
+    # a model mark a one-character "pass" receipt for a full chapter.
+    return QualityGate(store).review(args["versionId"])
 
 
 def _jobs_create(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
@@ -111,7 +114,9 @@ def _publish_prepare(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
         remote_book_id=args["remoteBookId"], remote_chapter_slot=str(args["remoteChapterSlot"]),
         version_id=version_id, body_sha256=version["bodySha256"], policy_rev=int(args.get("policyRev") or 0),
         mode=args.get("mode") or "now", scheduled_utc=args.get("scheduledUtc"), op_id=args.get("opId") or "",
-        author_approved=bool(args.get("authorApproved")),
+        # Never trust an author flag from the model.  A warn/needs-review
+        # version must go through the author channel, not a tool argument.
+        author_approved=False,
     )
 
 
@@ -149,7 +154,10 @@ def register_book_tools(registry: ToolRegistry) -> None:
     registry.register(Tool(_spec("chapter.draft", 2, "model_call", "按大纲与事实起草一章",
                                  {"type": "object", "properties": {"chapterNumber": {"type": "integer"},
                                                                     "outline": {"type": "string"},
-                                                                    "targetWords": {"type": "integer"}},
+                                                                    "targetWords": {"type": "integer"},
+                                                                    "styleProfile": {"type": "object"},
+                                                                    "instructions": {"type": "string"},
+                                                                    "scene": {"type": "string"}},
                                   "required": ["chapterNumber"]}), _draft))
     registry.register(Tool(_spec("chapter.commit", 1, "write_local", "提交章节新版本",
                                  {"type": "object", "properties": {"chapterId": {"type": "string"},
@@ -161,12 +169,17 @@ def register_book_tools(registry: ToolRegistry) -> None:
                                  idempotency="operation_key"), _commit_chapter))
     registry.register(Tool(_spec("memory.search", 0, "read", "检索本书事实",
                                  {"type": "object", "properties": {"chapterNumber": {"type": "integer"},
-                                                                    "query": {"type": "string"}},
+                                                                    "query": {"type": "string"},
+                                                                    "limit": {"type": "integer"}},
                                   "required": ["chapterNumber"]}), _memory_search))
     registry.register(Tool(_spec("memory.add", 1, "write_local", "记录候选事实",
                                  {"type": "object", "properties": {"subject": {"type": "string"},
                                                                     "predicate": {"type": "string"},
-                                                                    "value": {"type": "string"}},
+                                                                    "value": {"type": "string"},
+                                                                    "sourceVersionId": {"type": "string"},
+                                                                    "quote": {"type": "string"},
+                                                                    "validFromChapter": {"type": "integer"},
+                                                                    "validToChapter": {"type": "integer"}},
                                   "required": ["subject", "predicate", "value"]}, idempotency="operation_key"),
                             _memory_add))
     registry.register(Tool(_spec("quality.check", 1, "write_local", "质量检查并记录回执",
@@ -174,13 +187,22 @@ def register_book_tools(registry: ToolRegistry) -> None:
                                   "required": ["versionId"]}, idempotency="operation_key"), _quality))
     registry.register(Tool(_spec("jobs.create", 1, "write_local", "创建日更任务",
                                  {"type": "object", "properties": {"schedule": {"type": "object"},
-                                                                    "tz": {"type": "string"}},
+                                                                    "kind": {"type": "string"},
+                                                                    "tz": {"type": "string"},
+                                                                    "misfirePolicy": {"type": "string"},
+                                                                    "grants": {"type": "array"},
+                                                                    "budgetGroup": {"type": "string"},
+                                                                    "enabled": {"type": "boolean"}},
                                   "required": ["schedule"]}, idempotency="operation_key"), _jobs_create))
     registry.register(Tool(_spec("publish.prepare", 2, "platform_write", "创建发布意图",
                                  {"type": "object", "properties": {"versionId": {"type": "string"},
                                                                     "accountId": {"type": "string"},
                                                                     "remoteBookId": {"type": "string"},
-                                                                    "remoteChapterSlot": {"type": "string"}},
+                                                                    "remoteChapterSlot": {"type": "string"},
+                                                                    "mode": {"type": "string"},
+                                                                    "scheduledUtc": {"type": "string"},
+                                                                    "policyRev": {"type": "integer"},
+                                                                    "opId": {"type": "string"}},
                                   "required": ["versionId", "accountId", "remoteBookId", "remoteChapterSlot"]},
                                  idempotency="operation_key", scope=("bookId", "accountId", "remoteBookId")),
                             _publish_prepare))
@@ -188,10 +210,11 @@ def register_book_tools(registry: ToolRegistry) -> None:
                                  {"type": "object", "properties": {"intentId": {"type": "string"}},
                                   "required": ["intentId"]}, idempotency="reconcile_required",
                                  scope=("bookId", "accountId", "remoteBookId")), _publish_submit))
-    registry.register(Tool(_spec("publish.reconcile", 0, "read", "只读核验发布结果",
+    registry.register(Tool(_spec("publish.reconcile", 1, "write_local", "核验发布结果（会更新意图状态）",
                                  {"type": "object", "properties": {"intentId": {"type": "string"}},
                                   "required": ["intentId"]}), _publish_reconcile))
-    registry.register(Tool(_spec("readers.brief", 0, "read", "生成评论简报",
+    registry.register(Tool(_spec("readers.brief", 1, "write_local", "生成评论简报并落库",
                                  {"type": "object", "properties": {"windowStart": {"type": "string"},
-                                                                    "windowEnd": {"type": "string"}},
+                                                                    "windowEnd": {"type": "string"},
+                                                                    "policyRev": {"type": "integer"}},
                                   "required": ["windowStart", "windowEnd"]}), _brief))

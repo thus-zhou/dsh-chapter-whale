@@ -359,7 +359,28 @@ def build_plan(
         add_walked(book.path, "book", book.book_id, book.path)
 
     if require_books and not accepted:
-        unresolved.append({"code": "no_books", "path": str(locator.root), "detail": ""})
+        row = {"code": "no_books", "path": str(locator.root), "detail": ""}
+        unresolved.append(row)
+        # A shadow migration must never report success while importing zero
+        # books; making this a hard problem lets run_shadow refuse before it
+        # writes a generation or advances current.json.
+        hard_problems.append(dict(row))
+
+    root_body = locator.root / "正文"
+    if root_body.is_dir():
+        root_chapters = [
+            path
+            for path in root_body.rglob("*")
+            if path.is_file() and not path.is_symlink() and path.suffix.lower() == ".md"
+        ]
+        if root_chapters:
+            row = {
+                "code": "root_chapters_unsupported",
+                "path": str(root_body),
+                "detail": f"{len(root_chapters)} chapter file(s) at the workspace root; register the book or move 正文/ under books/<name>/",
+            }
+            unresolved.append(row)
+            hard_problems.append(dict(row))
 
     source_signature = sha256_text(
         canonical_json(

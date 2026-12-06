@@ -10,8 +10,9 @@ from unittest import mock
 
 from tests.migration.support import fixture, find_entry, tree_hashes
 
-from cw_migrate import backup, legacy
+from cw_migrate import backup, legacy, verify
 from cw_migrate.backup import BackupError, DestinationInvalid, run_backup
+from cw_migrate.restore import run_restore
 
 
 class BackupTests(unittest.TestCase):
@@ -154,6 +155,74 @@ class BackupTests(unittest.TestCase):
                 first, _ = run_backup(built.workspace, Path(tmp) / "backup-a", passphrase_file=passphrase)
                 second, _ = run_backup(built.workspace, Path(tmp) / "backup-b", passphrase_file=passphrase)
                 self.assertEqual(first["manifestHash"], second["manifestHash"])
+
+    def test_rerun_stages_and_swaps_without_losing_the_previous_snapshot(self):
+        with fixture("0.7.2") as built:
+            with tempfile.TemporaryDirectory() as tmp:
+                backup_dir = Path(tmp) / "backup"
+                first, _manifest = run_backup(built.workspace, backup_dir)
+                self.assertEqual("backup-complete", first["state"])
+                new_chapter = built.books[0].path / "正文" / "第3章 新章.md"
+                new_chapter.write_text("# 第三章 新章\n\n备份刷新后新增。\n", encoding="utf-8")
+                try:
+                    second, second_manifest = run_backup(built.workspace, backup_dir)
+                    self.assertEqual("backup-complete", second["state"], second["unresolved"])
+                    self.assertNotEqual(first["manifestHash"], second["manifestHash"])
+                    self.assertTrue(
+                        any(entry["archivePath"].endswith("第3章 新章.md") for entry in second_manifest["files"])
+                    )
+                    self.assertEqual("verified", backup.verify_manifest(backup_dir, second_manifest) or "verified")
+                    self.assertEqual("verified", verify.run_verify(built.workspace, backup_dir)["state"])
+                    restore_dir = Path(tmp) / "restore"
+                    restored, _map = run_restore(backup_dir, restore_dir)
+                    self.assertEqual("restore-verified", restored["state"])
+                    self.assertTrue((restore_dir / "books").is_dir())
+                finally:
+                    new_chapter.unlink()
+                leftovers = [
+                    entry.name
+                    for entry in Path(tmp).iterdir()
+                    if ".staging-" in entry.name or ".previous-" in entry.name
+                ]
+                self.assertEqual([], leftovers)
+
+    def test_failed_refresh_keeps_the_last_known_good_snapshot(self):
+        with fixture("0.7.2") as built:
+            with tempfile.TemporaryDirectory() as tmp:
+                backup_dir = Path(tmp) / "backup"
+                run_backup(built.workspace, backup_dir)
+                original = backup.load_manifest(backup_dir)
+                chapter = built.books[0].path / "正文" / "第3章 新章.md"
+                chapter.write_text("# 第三章 新章\n\n刷新失败。\n", encoding="utf-8")
+                try:
+                    with mock.patch("cw_migrate.backup.write_manifest", side_effect=RuntimeError("disk full")):
+                        with self.assertRaises(RuntimeError):
+                            run_backup(built.workspace, backup_dir)
+                finally:
+                    chapter.unlink()
+                after = backup.load_manifest(backup_dir)
+                self.assertEqual(original["manifestHash"], after["manifestHash"])
+                self.assertEqual("verified", verify.run_verify(built.workspace, backup_dir)["state"])
+                leftovers = [
+                    entry.name
+                    for entry in Path(tmp).iterdir()
+                    if ".staging-" in entry.name or ".previous-" in entry.name
+                ]
+                self.assertEqual([], leftovers)
+
+    def test_keyfile_must_be_a_safe_single_component(self):
+        with fixture("0.8.0") as built:
+            with tempfile.TemporaryDirectory() as tmp:
+                backup_dir = Path(tmp) / "backup"
+                _result, manifest = run_backup(built.workspace, backup_dir)
+                kdf = manifest.get("kdf") or {}
+                for key_file in ("../escape.key", "sub/backup.key", str(backup_dir / "backup.key")):
+                    with self.subTest(keyFile=key_file):
+                        with self.assertRaises(BackupError):
+                            backup.key_from_manifest(
+                                {"keyFile": key_file, "kdf": kdf, "passphraseSource": "generated-keyfile"},
+                                backup_dir,
+                            )
 
 
 def stat_mode(path: Path) -> int:

@@ -12,7 +12,12 @@ export function Permissions({
   store: WorkbenchStore;
   state: WorkbenchState;
 }): React.ReactElement {
-  const { grants, grantsLoading, grantsError } = state.settings;
+  const { grantsLoading, grantsError } = state.settings;
+  const bookId = state.project.currentBookId;
+  // 即使传输层回包迟到，也绝不把上一本书的授权渲染到当前书。
+  const grants = state.settings.grants.filter(
+    (grant) => !bookId || !grant.scope.bookId || grant.scope.bookId === bookId,
+  );
 
   return (
     <div className="wb-permissions">

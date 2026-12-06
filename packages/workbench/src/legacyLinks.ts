@@ -24,10 +24,32 @@ const KIND_BY_SEGMENT: Record<string, CanvasKind> = {
 };
 
 export function parseLegacyLink(input: string, base = 'https://legacy.invalid'): LegacyLink | null {
+  let baseUrl: URL;
+  try {
+    baseUrl = new URL(base);
+  } catch {
+    return null;
+  }
+  const raw = input.trim();
+  if (raw === '') return null;
+  // 旧深链只接受本地/相对入口：外部绝对 URL（含协议相对 //host）一律拒绝，
+  // 避免把工作台当成开放重定向或把外部页面当成授权入口。
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw);
+  if (hasScheme && !/^(https?|file):/i.test(raw)) return null;
+  if (/^\/\//.test(raw)) return null;
+
   let url: URL;
   try {
-    url = new URL(input, base);
+    url = new URL(raw, baseUrl);
   } catch {
+    return null;
+  }
+  if (url.username || url.password) return null;
+  if (url.protocol === 'file:') {
+    if (baseUrl.protocol !== 'file:') return null;
+  } else if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return null;
+  } else if (url.origin !== baseUrl.origin) {
     return null;
   }
   const params = url.searchParams;

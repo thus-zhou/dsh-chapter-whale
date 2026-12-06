@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -78,12 +81,23 @@ class AgentLoop:
         if existing:
             return {"deduped": True, "message": existing["message"], "response": existing["response"]}
         run = self.store.create_run(session_id=session_id, book_id=book_id, subject=subject,
-                                    purpose=purpose, budget=budget)
-        message = self.journal.add_message(
-            session_id, role="user", text=text, client_message_id=client_message_id,
-            attachments=attachments or [], status="accepted",
-            request_digest=digest,
-        )
+                                    purpose=purpose, budget=budget, run_mode=run_mode)
+        try:
+            message = self.journal.add_message(
+                session_id, role="user", text=text, client_message_id=client_message_id,
+                attachments=attachments or [], status="accepted",
+                request_digest=digest,
+            )
+        except Exception:
+            # A concurrent retry won the UNIQUE(session_id, client_message_id)
+            # insert.  Drop the run we just created and return the winner's
+            # stored response instead of surfacing a raw IntegrityError.
+            with self.store.db.tx():
+                self.store.db.execute("DELETE FROM runs WHERE run_id=?", (run["runId"],))
+            existing = self.journal.dedupe_turn(session_id, client_message_id, digest) if client_message_id else None
+            if existing:
+                return {"deduped": True, "message": existing["message"], "response": existing["response"]}
+            raise
         self.journal.append(
             "run.queued",
             {"runId": run["runId"], "messageId": message["messageId"], "text": text},
@@ -114,8 +128,12 @@ class AgentLoop:
         scope: Dict[str, Any],
         run_mode: str = "interactive",
         approved_calls: Optional[set[str]] = None,
-        owner: str = "worker:local",
+        owner: Optional[str] = None,
     ) -> Dict[str, Any]:
+        # A constant owner made acquire_lease re-entrant for every caller, so two
+        # concurrent executes both won the same run.  Each execution gets its own
+        # identity; a process restart simply leaves the old lease to expire.
+        owner = owner or f"worker:{os.getpid()}:{uuid.uuid4().hex}"
         run = self.store.run(run_id)
         if run["state"] in ("completed", "failed", "cancelled"):
             return {"run": run, "events": []}
@@ -203,21 +221,24 @@ class AgentLoop:
                 final_reason = None
                 error = None
                 cancel = CancelToken()
-                for event in self.model.stream(request, cancel):
-                    if event.type == "text_delta":
-                        text_parts.append(event.text)
-                        if event.text:
-                            self.journal.append("text.delta", {"runId": run_id, "text": event.text},
-                                                session_id=current["sessionId"], book_id=current["bookId"],
-                                                durable=False)
-                    elif event.type == "tool_call_delta" and event.tool_call:
-                        tool_calls.append(event.tool_call)
-                    elif event.type == "usage":
-                        usage = event.usage
-                    elif event.type == "final":
-                        final_reason = event.finish_reason
-                    elif event.type == "error":
-                        error = event.error
+                try:
+                    for event in self.model.stream(request, cancel):
+                        if event.type == "text_delta":
+                            text_parts.append(event.text)
+                            if event.text:
+                                self.journal.append("text.delta", {"runId": run_id, "text": event.text},
+                                                    session_id=current["sessionId"], book_id=current["bookId"],
+                                                    durable=False)
+                        elif event.type == "tool_call_delta" and event.tool_call:
+                            tool_calls.append(event.tool_call)
+                        elif event.type == "usage":
+                            usage = event.usage
+                        elif event.type == "final":
+                            final_reason = event.finish_reason
+                        elif event.type == "error":
+                            error = event.error
+                except Exception as exc:  # noqa: BLE001 - provider/stream failure must settle the run
+                    error = f"{type(exc).__name__}: {exc}"
                 if self.ledger is not None and attempt_id:
                     from ..models.pricing import Usage
 
@@ -245,25 +266,35 @@ class AgentLoop:
                 assistant_text = "".join(text_parts)
                 if assistant_text:
                     self.journal.add_message(current["sessionId"], role="assistant", text=assistant_text)
-                    messages.append({"role": "assistant", "content": assistant_text})
+                    if not tool_calls:
+                        messages.append({"role": "assistant", "content": assistant_text})
                 if not tool_calls:
                     self.store.transition(run_id, "completed")
                     self.journal.append("run.completed", {"runId": run_id, "text": assistant_text},
                                         session_id=current["sessionId"], book_id=current["bookId"])
                     self._store_turn_response(current["sessionId"],
-                                              self._client_message_id(run_id),
+                                              self._client_message_id(run_id, current["sessionId"]),
                                               {"runId": run_id, "finalText": assistant_text})
                     return self._finish(run_id, "completed", assistant_text, messages, fence)
 
                 # 3) persist calls, then execute allowed ones
                 plan_rev = self.store.run(run_id)["planRev"]
                 call_ids: List[str] = []
+                assistant_tool_calls: List[Dict[str, Any]] = []
+                deferred_errors: List[Dict[str, Any]] = []
                 for raw in tool_calls:
+                    raw_id = raw.get("id") or new_id("cal")
+                    raw_name = raw.get("name") or raw.get("toolId") or ""
                     try:
-                        tool_id = self.tools.resolve_model_name(raw.get("name") or raw.get("toolId") or "")
+                        tool_id = self.tools.resolve_model_name(raw_name)
                     except Invalid as exc:
-                        messages.append({"role": "tool", "tool_call_id": raw.get("id", ""),
-                                         "content": json.dumps({"error": str(exc)}, ensure_ascii=False)})
+                        assistant_tool_calls.append({
+                            "id": raw_id, "type": "function",
+                            "function": {"name": raw_name or "unknown",
+                                         "arguments": json.dumps(raw.get("arguments") or {}, ensure_ascii=False)},
+                        })
+                        deferred_errors.append({"role": "tool", "tool_call_id": raw_id,
+                                                "content": json.dumps({"error": str(exc)}, ensure_ascii=False)})
                         continue
                     tool = self.tools.get(tool_id)
                     args = raw.get("arguments") or {}
@@ -275,9 +306,14 @@ class AgentLoop:
                     if not isinstance(args, dict):
                         self.journal.append("tool.invalid_args", {"runId": run_id, "toolId": tool_id},
                                             session_id=current["sessionId"], book_id=current["bookId"])
-                        messages.append({"role": "tool", "tool_call_id": raw.get("id", ""),
-                                         "content": json.dumps({"error": "arguments must be a JSON object"},
-                                                               ensure_ascii=False)})
+                        assistant_tool_calls.append({
+                            "id": raw_id, "type": "function",
+                            "function": {"name": tool_id.replace(".", "__"),
+                                         "arguments": json.dumps(raw.get("arguments") or {}, ensure_ascii=False)},
+                        })
+                        deferred_errors.append({"role": "tool", "tool_call_id": raw_id,
+                                                "content": json.dumps({"error": "arguments must be a JSON object"},
+                                                                      ensure_ascii=False)})
                         continue
                     signature = json.dumps({"tool": tool_id, "args": args}, sort_keys=True, ensure_ascii=False)
                     if signature == last_signature:
@@ -299,6 +335,19 @@ class AgentLoop:
                                                  tool_version=tool.spec.version, op_id=new_id("op"),
                                                  args=args, plan_rev=plan_rev)
                     call_ids.append(record["callId"])
+                    assistant_tool_calls.append({
+                        "id": record["callId"], "type": "function",
+                        "function": {"name": tool_id.replace(".", "__"),
+                                     "arguments": json.dumps(args, ensure_ascii=False)},
+                    })
+
+                # The provider needs the assistant tool_calls turn before any
+                # role:"tool" message.  Omitting it made every real multi-step
+                # conversation fail with HTTP 400; FakeModel hid the defect.
+                if assistant_tool_calls:
+                    messages.append({"role": "assistant", "content": assistant_text,
+                                     "tool_calls": assistant_tool_calls})
+                messages.extend(deferred_errors)
 
                 for call_id in call_ids:
                     call = self.store.call(call_id)
@@ -329,10 +378,11 @@ class AgentLoop:
             self.store.release_lease(run_id, owner)
             self.current_fence.pop(run_id, None)
 
-    def _client_message_id(self, run_id: str) -> str:
+    def _client_message_id(self, run_id: str, session_id: str) -> str:
         row = self.store.db.one(
-            "SELECT client_message_id FROM messages WHERE response_json IS NULL AND role='user'"
-            " ORDER BY created_utc DESC LIMIT 1"
+            "SELECT client_message_id FROM messages WHERE session_id=? AND response_json IS NULL AND role='user'"
+            " ORDER BY created_utc DESC, rowid DESC LIMIT 1",
+            (session_id,),
         )
         return row["client_message_id"] if row else ""
 
@@ -345,18 +395,34 @@ class AgentLoop:
                       run_mode: str, fence: int, approved: set[str]) -> str:
         tool = self.tools.get(call["toolId"])
         spec = tool.spec
-        call_scope = dict(scope)
-        for field in spec.scope_fields:
-            if field in call["args"]:
-                call_scope[field] = call["args"][field]
+        if self.store.run(run_id)["state"] == "cancelled":
+            self.store.mark_error(call["callId"], {"code": "cancelled", "message": "run was cancelled"})
+            return "cancelled"
+        # Authorization scope must never come from model output.  The old code
+        # copied spec.scope_fields out of call["args"], which let a prompt turn
+        # rootIds/bookId/domainIds into a grant for any path or book.  Build the
+        # scope only from the server-side run/session record.
+        allowed_scope_keys = ("workspaceId", "workspacePath", "bookId", "rootIds", "domainIds")
+        call_scope = {key: scope[key] for key in allowed_scope_keys if key in scope}
         policy_scope = {"workspaceId": scope.get("workspaceId", "")}
-        if scope.get("bookId"):
-            policy_scope["bookId"] = scope["bookId"]
-        for field in spec.scope_fields:
-            if field in call_scope:
-                policy_scope[field] = call_scope[field]
+        for key in ("bookId", "rootIds", "domainIds"):
+            if key in call_scope:
+                policy_scope[key] = call_scope[key]
+        try:
+            self.tools.validate_args(spec.id, call["args"])
+        except Invalid as exc:
+            self.store.mark_error(call["callId"], exc.to_dict(), fence=fence)
+            self.journal.append("tool.invalid_args",
+                                {"runId": run_id, "callId": call["callId"], "toolId": spec.id,
+                                 "error": exc.to_dict()},
+                                session_id=self.store.run(run_id)["sessionId"],
+                                book_id=self.store.run(run_id)["bookId"])
+            return "error"
+        args_json = json.dumps(call["args"], ensure_ascii=False, sort_keys=True)
+        constraints = {"bytes": len(args_json), "args": call["args"],
+                       "argsDigest": hashlib.sha256(args_json.encode("utf-8")).hexdigest()}
         decision = self.policy.decide(subject=self.store.run(run_id)["subject"], tool=spec,
-                                      scope=policy_scope, constraints={"bytes": len(json.dumps(call["args"]))},
+                                      scope=policy_scope, constraints=constraints,
                                       run_mode=run_mode, run_id=run_id)
         run = self.store.run(run_id)
         if decision.outcome == "ask" and call["callId"] not in approved:
@@ -389,13 +455,22 @@ class AgentLoop:
             result = tool(call["args"], ctx)
         except CwError as exc:
             if tool.spec.idempotency == "reconcile_required" and call["dispatchStarted"]:
-                self.store.mark_unknown(call["callId"], {"code": "needs_reconciliation", "message": exc.message})
+                self.store.mark_unknown(call["callId"], {"code": "needs_reconciliation", "message": exc.message}, fence=fence)
                 return "unknown"
-            self.store.mark_error(call["callId"], exc.to_dict())
+            self.store.mark_error(call["callId"], exc.to_dict(), fence=fence)
             self.journal.append("tool.error", {"runId": run_id, "callId": call["callId"], "error": exc.to_dict()},
                                 session_id=run["sessionId"], book_id=run["bookId"])
             return "error"
-        self.store.mark_result(call["callId"], result)
+        except Exception as exc:  # noqa: BLE001 - a bad tool argument must not wedge the run
+            error = {"code": "invalid", "message": f"{type(exc).__name__}: {exc}"}
+            if tool.spec.idempotency == "reconcile_required" and call["dispatchStarted"]:
+                self.store.mark_unknown(call["callId"], {"code": "needs_reconciliation", "message": error["message"]}, fence=fence)
+                return "unknown"
+            self.store.mark_error(call["callId"], error, fence=fence)
+            self.journal.append("tool.error", {"runId": run_id, "callId": call["callId"], "error": error},
+                                session_id=run["sessionId"], book_id=run["bookId"])
+            return "error"
+        self.store.mark_result(call["callId"], result, fence=fence)
         self.journal.append("tool.result", {"runId": run_id, "callId": call["callId"], "toolId": spec.id},
                             session_id=run["sessionId"], book_id=run["bookId"])
         return "done"

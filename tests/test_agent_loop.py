@@ -127,6 +127,50 @@ class LoopTests(unittest.TestCase):
         self.assertEqual("failed", superseded["status"])
         self.assertEqual("superseded", superseded["error"]["code"])
 
+    def test_tool_call_round_uses_protocol_messages(self):
+        target = self.book_dir / "protocol.txt"
+        target.write_text("协议测试", encoding="utf-8")
+        loop = self._loop([
+            {"toolCalls": [{"name": "fs.read", "args": {"path": str(target)}}]},
+            {"text": "读完了。"},
+        ])
+        started = self._start(loop, text="读文件", cid="cm_protocol")
+        result = loop.execute(started["run"]["runId"], user_text="读文件", scope=self.scope)
+        self.assertEqual("completed", result["run"]["state"])
+        second = loop.model.requests[1].messages
+        assistant = [m for m in second if m.get("role") == "assistant" and m.get("tool_calls")]
+        self.assertEqual(1, len(assistant))
+        call_id = assistant[0]["tool_calls"][0]["id"]
+        tools = [m for m in second if m.get("role") == "tool"]
+        self.assertEqual(1, len(tools))
+        self.assertEqual(call_id, tools[0]["tool_call_id"])
+
+    def test_model_cannot_inject_scope_or_cross_book(self):
+        # A prompt can add undeclared scope fields; schema validation must reject
+        # them before the handler and the read must not succeed.
+        loop = self._loop([
+            {"toolCalls": [{"name": "fs.read",
+                            "args": {"path": "/etc/hostname", "rootIds": ["/"]}}]},
+            {"text": "结束。"},
+        ])
+        started = self._start(loop, text="读系统文件", cid="cm_scope")
+        result = loop.execute(started["run"]["runId"], user_text="读系统文件", scope=self.scope)
+        self.assertEqual("completed", result["run"]["state"])
+        calls = self.store.calls(started["run"]["runId"])
+        self.assertEqual("failed", calls[0]["status"])
+        self.assertIn("unknown argument", (calls[0]["error"] or {}).get("message", ""))
+
+    def test_malformed_tool_args_do_not_wedge_run(self):
+        loop = self._loop([
+            {"toolCalls": [{"name": "fs.read", "args": {}}]},
+            {"text": "参数错误，已停止。"},
+        ])
+        started = self._start(loop, text="读文件", cid="cm_badargs")
+        result = loop.execute(started["run"]["runId"], user_text="读文件", scope=self.scope)
+        self.assertEqual("completed", result["run"]["state"])
+        calls = self.store.calls(started["run"]["runId"])
+        self.assertEqual("failed", calls[0]["status"])
+
     def test_recover_replays_pure_and_reconciles_external(self):
         loop = self._loop([{"text": "完成"}])
         started = self._start(loop)

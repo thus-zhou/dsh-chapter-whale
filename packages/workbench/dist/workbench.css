@@ -1536,7 +1536,7 @@
   --wb-grad-c: rgba(154, 130, 235, 0.22);
   --wb-ink: #111318;
   --wb-ink-2: rgba(20, 24, 32, 0.86);
-  --wb-muted: rgba(51, 60, 76, 0.66);
+  --wb-muted: rgba(51, 60, 76, 0.86);
   --wb-gold: #9e6d08;
   --wb-gold-soft: rgba(158, 109, 8, 0.11);
   --wb-accent: #2f5fe3;
@@ -1589,7 +1589,7 @@
   --wb-canvas: #f4f6fa;
   --wb-ink: #141821;
   --wb-ink-2: rgba(20, 24, 33, 0.86);
-  --wb-muted: rgba(56, 68, 88, 0.66);
+  --wb-muted: rgba(56, 68, 88, 0.88);
   --wb-gold: #8a6a1f;
   --wb-accent: #3b6bd6;
   --wb-border: rgba(20, 24, 33, 0.12);

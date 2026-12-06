@@ -72,3 +72,19 @@ class HostPolicy:
             if tool_id == pattern or pattern.endswith(".*") and tool_id.startswith(pattern[:-1]):
                 return f"host policy denies {pattern}"
         return None
+
+    def allows_root(self, path: str) -> bool:
+        if not self.allowedRoots:
+            return True
+        from pathlib import Path as _Path
+
+        target = _Path(path).resolve()
+        for root in self.allowedRoots:
+            candidate = _Path(root).expanduser().resolve()
+            try:
+                target.relative_to(candidate)
+                return True
+            except ValueError:
+                if target == candidate:
+                    return True
+        return False

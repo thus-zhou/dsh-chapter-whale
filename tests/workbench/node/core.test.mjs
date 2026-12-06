@@ -235,6 +235,54 @@ test('另一本书的画布目标不会在当前书打开', () => {
   assert.ok(next.notices.some((notice) => notice.text.includes('另一本书')));
 });
 
+test('切书清空上一本的授权与成本，SNAPSHOT 容忍缺省集合', () => {
+  let state = baseState();
+  state = reducer(state, {
+    type: 'GRANTS_LOADED',
+    grants: [
+      {
+        grantId: 'g1',
+        subject: 'author:local',
+        effect: 'allow',
+        toolPattern: 'fs.write',
+        riskCeiling: 'R1',
+        scope: { workspaceId: 'ws-1', bookId: 'book-1' },
+        constraints: {},
+        expiresAt: null,
+        usesRemaining: null,
+        policyRev: 1,
+        revokedAt: null,
+      },
+    ],
+  });
+  state = reducer(state, {
+    type: 'COSTS_LOADED',
+    report: { asOf: '', groupBy: 'chapter', totals: [], groups: [], nextCursor: null },
+  });
+  state = reducer(state, { type: 'BOOK_ACTIVATED', bookId: 'book-2', session: null, generation: 2 });
+  assert.deepEqual(state.settings.grants, []);
+  assert.equal(state.settings.costs, null);
+
+  state = reducer(state, { type: 'SESSION_ACTIVATED', session: { ...session, sessionId: 'sess-2', bookId: 'book-2' } });
+  state = reducer(state, {
+    type: 'SNAPSHOT',
+    meta: { sessionId: 'sess-2', bookId: 'book-2', generation: 2 },
+    snapshot: {
+      sessionId: 'sess-2',
+      scope: 'book',
+      bookId: 'book-2',
+      sessionRev: 1,
+      asOfSeq: 3,
+      messages: [message({ messageId: 'm-new', text: '快照消息' })],
+    },
+  });
+  assert.equal(state.project.status, 'ready');
+  assert.equal(state.timeline.messages[0].text, '快照消息');
+  assert.deepEqual(state.approvals, {});
+  assert.deepEqual(state.canvasResources, {});
+  assert.equal(state.activeRun.run, null);
+});
+
 test('布局测量只按容器宽度切换三档', () => {
   let state = baseState();
   const modes = [];

@@ -77,6 +77,54 @@ class CliContractTests(unittest.TestCase):
                 self.assertEqual(1, process.returncode)
                 self.assertEqual("verify-failed", cli_json(process)["state"])
 
+    def test_shadow_refuses_empty_and_root_level_workspaces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = Path(tmp) / "empty"
+            empty.mkdir()
+            destination = Path(tmp) / "shadow-empty"
+            process = run_cli(["shadow", "--workspace", str(empty), "--destination", str(destination)])
+            self.assertEqual(1, process.returncode, process.stderr)
+            payload = cli_json(process)
+            self.assertEqual("failed", payload["state"])
+            self.assertIn("no_books", [row["code"] for row in payload["unresolved"]])
+            self.assertFalse((destination / ".chapterwhale" / "current.json").exists())
+
+            process = run_cli(
+                ["shadow", "--workspace", str(empty), "--destination", str(destination), "--allow-empty"]
+            )
+            self.assertEqual(0, process.returncode, process.stderr)
+            self.assertEqual("shadow-complete", cli_json(process)["state"])
+
+            root_layout = Path(tmp) / "root-layout"
+            (root_layout / "正文").mkdir(parents=True)
+            (root_layout / "正文" / "0001 第一章.md").write_text("# 第一章\n", encoding="utf-8")
+            process = run_cli(
+                ["shadow", "--workspace", str(root_layout), "--destination", str(Path(tmp) / "shadow-root")]
+            )
+            self.assertEqual(1, process.returncode, process.stderr)
+            payload = cli_json(process)
+            self.assertEqual("failed", payload["state"])
+            self.assertIn("root_chapters_unsupported", [row["code"] for row in payload["unresolved"]])
+
+    def test_restore_drill_workspace_mismatch_fails(self):
+        with fixture("0.7.0") as built:
+            with tempfile.TemporaryDirectory() as tmp:
+                backup_dir = Path(tmp) / "backup"
+                run_cli(["backup", "--workspace", str(built.workspace), "--destination", str(backup_dir)])
+                process = run_cli(
+                    [
+                        "restore-drill",
+                        "--workspace",
+                        str(Path(tmp) / "wrong-workspace"),
+                        "--destination",
+                        str(Path(tmp) / "restore"),
+                        "--backup",
+                        str(backup_dir),
+                    ]
+                )
+                self.assertEqual(1, process.returncode, process.stderr)
+                self.assertEqual("failed", cli_json(process)["state"])
+
     def test_unknown_command_does_not_emit_json(self):
         process = run_cli(["nope"])
         self.assertNotEqual(0, process.returncode)

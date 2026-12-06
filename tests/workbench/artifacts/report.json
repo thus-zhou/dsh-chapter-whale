@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-06T11:43:39Z",
+  "generatedAt": "2026-12-06T13:29:19Z",
   "phase": 5,
   "command": "PLAYWRIGHT_BROWSERS_PATH=<playwright cache> python tests/workbench/run.py",
   "viewport": {
@@ -11,8 +11,8 @@
     "executable": "/home/ubuntu/.cache/ms-playwright/chromium-1200/chrome-linux64/chrome"
   },
   "summary": {
-    "total": 93,
-    "passed": 93,
+    "total": 104,
+    "passed": 104,
     "failed": 0
   },
   "checks": [
@@ -22,7 +22,7 @@
       "expected": "产物不含作者数据、本机路径或密钥",
       "actual": "clean",
       "status": "PASS",
-      "details": "400636 bytes · clean"
+      "details": "420845 bytes · clean"
     },
     {
       "id": "bundle-exports",
@@ -35,14 +35,14 @@
     {
       "id": "node-unit-tests",
       "category": "unit",
-      "expected": "reducer 与宿主通道 12 项通过",
+      "expected": "reducer、宿主通道与 HTTP 契约 24 项通过",
       "actual": {
-        "passed": 12,
+        "passed": 24,
         "failed": 0,
         "exit": 0
       },
       "status": "PASS",
-      "details": "pass 12 · fail 0 · exit 0"
+      "details": "pass 24 · fail 0 · exit 0"
     },
     {
       "id": "layout-320",
@@ -830,9 +830,9 @@
       "id": "keyboard-price-save",
       "category": "settings",
       "expected": "键盘为无历史价目模型保存并显示三项计数",
-      "actual": "已保存 1 条；补算 1 条；仍缺 2 条\n\necho / echo-large · 版本 2\n\nlocal-mini：缺少币种",
+      "actual": "已保存 1 条；补算 1 条；仍缺 2 条\n\necho / echo-large · 版本 1\n\nlocal-mini：缺少币种",
       "status": "PASS",
-      "details": "已保存 1 条；补算 1 条；仍缺 2 条 /  / echo / echo-large · 版本 2 /  / local-mini：缺少币种"
+      "details": "已保存 1 条；补算 1 条；仍缺 2 条 /  / echo / echo-large · 版本 1 /  / local-mini：缺少币种"
     },
     {
       "id": "price-receipt-state",
@@ -842,7 +842,7 @@
         "priceId": "price-echo-echo-large-2",
         "providerId": "echo",
         "modelId": "echo-large",
-        "rev": 2,
+        "rev": 1,
         "saved": 1,
         "backfilled": 1,
         "missing": 2,
@@ -855,7 +855,7 @@
         "message": "已保存 1 条；补算 1 条；仍缺 2 条"
       },
       "status": "PASS",
-      "details": "{\"priceId\": \"price-echo-echo-large-2\", \"providerId\": \"echo\", \"modelId\": \"echo-large\", \"rev\": 2, \"saved\": 1, \"backfilled\": 1, \"missing\": 2, \"failures\": [{\"modelI"
+      "details": "{\"priceId\": \"price-echo-echo-large-2\", \"providerId\": \"echo\", \"modelId\": \"echo-large\", \"rev\": 1, \"saved\": 1, \"backfilled\": 1, \"missing\": 2, \"failures\": [{\"modelI"
     },
     {
       "id": "keyboard-focus-restore",
@@ -1174,6 +1174,129 @@
       "details": "mode=medium"
     },
     {
+      "id": "muted-contrast-aurora",
+      "category": "accessibility",
+      "expected": "浅色 muted 对比度 >= 4.5:1",
+      "actual": {
+        "var": "rgba(51, 60, 76, 0.86)",
+        "ratio": 5.07
+      },
+      "status": "PASS",
+      "details": "rgba(51, 60, 76, 0.86) · 5.07:1"
+    },
+    {
+      "id": "muted-contrast-frost",
+      "category": "accessibility",
+      "expected": "浅色 muted 对比度 >= 4.5:1",
+      "actual": {
+        "var": "rgba(56, 68, 88, 0.88)",
+        "ratio": 4.76
+      },
+      "status": "PASS",
+      "details": "rgba(56, 68, 88, 0.88) · 4.76:1"
+    },
+    {
+      "id": "book-switch-dirty-confirm",
+      "category": "draft",
+      "expected": "有未保存画布修改时切书先确认，取消后留在原书",
+      "actual": {
+        "book": "book-a",
+        "overlay": "book-switch-confirm"
+      },
+      "status": "PASS",
+      "details": "overlay=book-switch-confirm · 仍为 book-a"
+    },
+    {
+      "id": "book-switch-cancel",
+      "category": "draft",
+      "expected": "取消后留在原书且草稿仍在",
+      "actual": {
+        "book": "book-a",
+        "dirty": true
+      },
+      "status": "PASS",
+      "details": "cancel keeps book-a + dirty"
+    },
+    {
+      "id": "book-switch-confirm",
+      "category": "draft",
+      "expected": "确认后切到书二并清空书一授权",
+      "actual": {
+        "book": "book-b",
+        "grants": []
+      },
+      "status": "PASS",
+      "details": "book-b · grants cleared"
+    },
+    {
+      "id": "brief-adopt-preserves-draft",
+      "category": "draft",
+      "expected": "采纳建议不覆盖作者未发送的输入框草稿",
+      "actual": {
+        "composer": "作者未发送的草稿",
+        "turns": 1
+      },
+      "status": "PASS",
+      "details": "composer='作者未发送的草稿'"
+    },
+    {
+      "id": "cross-http-bootstrap",
+      "category": "http",
+      "expected": "真实 GET /books 信封驱动 bootstrap 到 ready",
+      "actual": {
+        "status": "ready",
+        "titles": [
+          "真实 HTTP 作品"
+        ]
+      },
+      "status": "PASS",
+      "details": "status=ready · titles=['真实 HTTP 作品']"
+    },
+    {
+      "id": "cross-http-snapshot",
+      "category": "http",
+      "expected": "真实 {session,asOfSeq,messages} 快照应用到时间线",
+      "actual": {
+        "messages": [
+          "真实 HTTP 快照消息：写第 18 章。",
+          "真实 HTTP 助手回复：已读取当前章。"
+        ],
+        "lastSeq": 1
+      },
+      "status": "PASS",
+      "details": "lastSeq=1"
+    },
+    {
+      "id": "cross-http-snapshot-dom",
+      "category": "http",
+      "expected": "快照历史渲染到真实页面",
+      "actual": true,
+      "status": "PASS",
+      "details": "snapshot rendered"
+    },
+    {
+      "id": "cross-http-price",
+      "category": "http",
+      "expected": "真实 PUT prices 接受数字 expectedRev 并返回回执",
+      "actual": {
+        "receipt": "已保存 1 条；补算 0 条；仍缺 0 条 /  / fixture-provider / http-model · 版本 1",
+        "rev": 1
+      },
+      "status": "PASS",
+      "details": "已保存 1 条；补算 0 条；仍缺 0 条 /  / fixture-provider / http-model · 版本 1"
+    },
+    {
+      "id": "cross-http-costs",
+      "category": "http",
+      "expected": "真实 GET /costs 结果按工作台报表形状归一化",
+      "actual": {
+        "groupBy": "chapter",
+        "totals": []
+      },
+      "status": "PASS",
+      "details": "groupBy=chapter · totals=0"
+    },
+    {
       "id": "runtime-errors",
       "category": "runtime",
       "expected": "无未捕获页面异常",
@@ -1212,17 +1335,17 @@
   ],
   "build": {
     "workbenchJs": "packages/workbench/dist/workbench.js",
-    "workbenchJsBytes": 400636,
+    "workbenchJsBytes": 420845,
     "workbenchCss": "packages/workbench/dist/workbench.css",
     "workbenchCssBytes": 35672,
     "hygiene": "clean"
   },
   "nodeTests": {
-    "command": "node --test tests/workbench/node/core.test.mjs tests/workbench/node/host-dsh.test.mjs",
+    "command": "node --test tests/workbench/node",
     "exitCode": 0,
-    "passed": 12,
+    "passed": 24,
     "failed": 0,
-    "outputTail": "✔ 乐观消息在 ack 与事件重放后只保留一条 (2.436035ms)\n✔ 旧书/旧代次的异步结果被拒收 (0.250441ms)\n✔ 事件 seq 单调，重放不重复追加卡片 (0.47409ms)\n✔ 草稿按 bookId 隔离，切书不丢另一本 (0.279966ms)\n✔ 画布固定或未保存时自动打开只进入待查看 (0.465364ms)\n✔ 另一本书的画布目标不会在当前书打开 (0.331533ms)\n✔ 布局测量只按容器宽度切换三档 (0.769836ms)\n✔ 审批挑战签发后只能消费一次 (2.474928ms)\n✔ 策略版本变化与过期都返回 stale_approval (0.303159ms)\n✔ 模型路径永远不能提交审批决定 (0.317196ms)\n✔ 同一元素重复挂载只创建一套根，引用计数归零才卸载 (0.327385ms)\n✔ Cordis effect 释放时只卸载一次 (0.295986ms)\nℹ tests 12\nℹ suites 0\nℹ pass 12\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 90.817854"
+    "outputTail": "✔ 乐观消息在 ack 与事件重放后只保留一条 (2.804734ms)\n✔ 旧书/旧代次的异步结果被拒收 (0.245901ms)\n✔ 事件 seq 单调，重放不重复追加卡片 (0.382298ms)\n✔ 草稿按 bookId 隔离，切书不丢另一本 (0.263744ms)\n✔ 画布固定或未保存时自动打开只进入待查看 (0.779223ms)\n✔ 另一本书的画布目标不会在当前书打开 (0.310863ms)\n✔ 切书清空上一本的授权与成本，SNAPSHOT 容忍缺省集合 (0.828415ms)\n✔ 布局测量只按容器宽度切换三档 (0.375434ms)\n✔ 审批挑战签发后只能消费一次 (2.284037ms)\n✔ 策略版本变化与过期都返回 stale_approval (0.306165ms)\n✔ 模型路径永远不能提交审批决定 (0.286307ms)\n✔ 同一元素重复挂载只创建一套根，引用计数归零才卸载 (0.349156ms)\n✔ Cordis effect 释放时只卸载一次 (0.307978ms)\n✔ DshTransport 以 nonce + X-Author-Channel 提交审批，失败不烧挑战 (35.923305ms)\n✔ 宿主收到 approval.requested 时自动签发挑战 (23.56005ms)\n✔ GET /books 解包 {books: []} 并拒绝非数组 (47.573211ms)\n✔ tokenProvider 为空时自动取 auth/session；取不到给出明确 403 (14.645388ms)\n✔ 真实 snapshot {session,asOfSeq,messages} 展平后驱动 SNAPSHOT 就绪 (27.171859ms)\n✔ bootstrap 遇到非数组 books 显示 contract_mismatch 而不是卡在 loading (5.982008ms)\n✔ SSE 正常结束后带 last seq 指数退避重连，取消后停止 (102.067653ms)\n✔ costs 使用服务端 fromUtc/toUtc 参数并归一化真实报表 (4.071121ms)\n✔ 价目保存发送数字 expectedRev 并归一化真实回执 (5.539969ms)\n✔ legacyLinks 只接受本地/相对入口 (0.602752ms)\n✔ 采纳建议不清空作者未发送的输入框草稿 (3.438975ms)\nℹ tests 24\nℹ suites 0\nℹ pass 24\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 329.042267"
   },
   "consoleErrors": []
 }

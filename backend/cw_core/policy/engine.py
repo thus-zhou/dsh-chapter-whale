@@ -57,12 +57,17 @@ class Decision:
 
 
 def _scope_matches(grant_scope: Dict[str, Any], required: Dict[str, Any]) -> bool:
-    for key, value in required.items():
-        if key not in grant_scope:
+    # Fail closed: every key the grant restricts must be present in the call
+    # scope.  The old loop iterated `required`, so omitting bookId/domainIds (or
+    # sending an empty list) made a narrow grant match the whole workspace.
+    for key, allowed in grant_scope.items():
+        if key not in required:
             return False
-        allowed = grant_scope[key]
-        if isinstance(value, list):
-            if not isinstance(allowed, list) or not all(item in allowed for item in value):
+        value = required[key]
+        if isinstance(allowed, list):
+            if not allowed or not isinstance(value, list) or not value:
+                return False
+            if not all(item in allowed for item in value):
                 return False
         elif allowed != value:
             return False
@@ -146,17 +151,25 @@ class PolicyEngine:
         if grant_constraints.get("runMode") and grant_constraints["runMode"] != run_mode:
             return "run mode mismatch"
         max_bytes = grant_constraints.get("maxBytes")
-        if max_bytes is not None and call_constraints.get("bytes") is not None:
+        if max_bytes is not None:
+            if call_constraints.get("bytes") is None:
+                return "payload size unknown"
             if int(call_constraints["bytes"]) > int(max_bytes):
                 return "payload exceeds grant"
         actions = grant_constraints.get("actions")
-        if actions and call_constraints.get("action") and call_constraints["action"] not in actions:
-            return "action not permitted"
+        if actions:
+            if not call_constraints.get("action"):
+                return "action unknown"
+            if call_constraints["action"] not in actions:
+                return "action not permitted"
+        digest = grant_constraints.get("argsDigest")
+        if digest and call_constraints.get("argsDigest") != digest:
+            return "argument digest changed"
         template = grant_constraints.get("commandTemplateId")
-        if template and call_constraints.get("commandTemplateId") not in (None, template):
+        if template and call_constraints.get("commandTemplateId") != template:
             return "command template mismatch"
         script = grant_constraints.get("scriptSha256")
-        if script and call_constraints.get("scriptSha256") not in (None, script):
+        if script and call_constraints.get("scriptSha256") != script:
             return "script hash changed"
         return ""
 

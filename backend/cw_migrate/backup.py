@@ -36,6 +36,7 @@ from cw_core.paths import is_within, real
 from . import (
     DestinationInvalid,
     MigrationError,
+    _fsync_dir,
     atomic_write_bytes,
     atomic_write_json,
     canonical_json,
@@ -171,7 +172,15 @@ def key_from_manifest(
         key_file = manifest.get("keyFile")
         if not key_file:
             raise BackupError("this backup needs its original passphrase file")
-        path = backup_dir / str(key_file)
+        try:
+            relative = legacy.safe_relpath(str(key_file))
+        except legacy.LegacyReadError as exc:
+            raise BackupError(f"backup keyFile is not a safe relative path: {key_file!r}") from exc
+        if Path(relative).name != relative:
+            raise BackupError(f"backup keyFile must be a single file name: {key_file!r}")
+        path = backup_dir / relative
+        if not is_within(path, backup_dir):
+            raise BackupError(f"backup keyFile escapes the backup directory: {path}")
         if not path.is_file():
             raise BackupError(f"backup key file missing: {path}")
         material = path.read_bytes()
@@ -208,6 +217,48 @@ def _destination_state(destination: Path) -> None:
     if (destination / MANIFEST_NAME).is_file():
         return
     raise DestinationInvalid("destination is not empty and has no backup manifest")
+
+
+def _staging_path(destination: Path) -> Path:
+    return destination.parent / (
+        f".{destination.name}.staging-{os.getpid()}-{secrets.token_hex(8)}"
+    )
+
+
+def _publish_snapshot(staging: Path, destination: Path) -> None:
+    """Swap a fully written snapshot into place without touching the old one.
+
+    The previous snapshot is renamed aside first.  If the final rename fails it
+    is restored, so an interrupted refresh cannot corrupt the last known-good
+    backup (the caller removes ``staging`` on failure).
+    """
+
+    previous: Optional[Path] = None
+    if destination.exists():
+        if not destination.is_dir():
+            raise DestinationInvalid("destination exists and is not a directory")
+        entries = [entry for entry in destination.iterdir() if entry.name not in {".DS_Store"}]
+        if entries:
+            if not (destination / MANIFEST_NAME).is_file():
+                raise DestinationInvalid("destination is not empty and has no backup manifest")
+            previous = destination.parent / (
+                f".{destination.name}.previous-{os.getpid()}-{secrets.token_hex(6)}"
+            )
+            os.replace(destination, previous)
+        else:
+            shutil.rmtree(destination)
+    try:
+        os.replace(staging, destination)
+    except BaseException:
+        if previous is not None and not destination.exists():
+            try:
+                os.replace(previous, destination)
+            except OSError:
+                pass
+        raise
+    if previous is not None:
+        shutil.rmtree(previous, ignore_errors=True)
+    _fsync_dir(destination.parent)
 
 
 def _required_bytes(plan: inventory.Plan) -> int:
@@ -465,52 +516,60 @@ def run_backup(
     _assert_destination(workspace_path, destination_path, plan.books)
     _destination_state(destination_path)
     _check_free_space(destination_path, _required_bytes(plan))
-    destination_path.mkdir(parents=True, exist_ok=True)
+    destination_path.parent.mkdir(parents=True, exist_ok=True)
 
-    key = load_or_create_key(destination_path, passphrase_file=passphrase_file)
-    migration_id = _migration_id(plan)
-    problems: List[Dict[str, Any]] = list(plan.hard_problems)
-    unresolved: List[Dict[str, Any]] = list(plan.unresolved)
+    staging = _staging_path(destination_path)
+    staging.mkdir(parents=True, exist_ok=False)
+    try:
+        key = load_or_create_key(staging, passphrase_file=passphrase_file)
+        migration_id = _migration_id(plan)
+        problems: List[Dict[str, Any]] = list(plan.hard_problems)
+        unresolved: List[Dict[str, Any]] = list(plan.unresolved)
 
-    for entry in plan.entries():
-        if entry.type == "symlink":
-            continue
-        if entry.excluded_reason:
-            continue
-        try:
-            if entry.type == "sqlite":
-                summary = _copy_sqlite(entry, destination_path)
-                entry.sqlite = summary
-                if summary and summary.get("ok") is False:
-                    problems.append(
-                        {
-                            "code": "sqlite_backup_failed",
-                            "path": str(entry.source_path),
-                            "detail": str(summary.get("error") or ""),
-                        }
-                    )
-                    unresolved.append(
-                        {
-                            "code": "sqlite_backup_failed",
-                            "path": str(entry.source_path),
-                            "detail": str(summary.get("error") or ""),
-                        }
-                    )
-            elif entry.type in {"sqlite-wal", "sqlite-shm", "sqlite-journal"}:
-                _copy_sidecar(entry, destination_path)
-            else:
-                _copy_regular(entry, destination_path, key)
-        except (OSError, BackupError) as exc:
-            unresolved.append(
-                {"code": "backup_copy_failed", "path": str(entry.source_path), "detail": str(exc)}
-            )
-            problems.append(
-                {"code": "backup_copy_failed", "path": str(entry.source_path), "detail": str(exc)}
-            )
-            entry.error = str(exc)
+        for entry in plan.entries():
+            if entry.type == "symlink":
+                continue
+            if entry.excluded_reason:
+                continue
+            try:
+                if entry.type == "sqlite":
+                    summary = _copy_sqlite(entry, staging)
+                    entry.sqlite = summary
+                    if summary and summary.get("ok") is False:
+                        problems.append(
+                            {
+                                "code": "sqlite_backup_failed",
+                                "path": str(entry.source_path),
+                                "detail": str(summary.get("error") or ""),
+                            }
+                        )
+                        unresolved.append(
+                            {
+                                "code": "sqlite_backup_failed",
+                                "path": str(entry.source_path),
+                                "detail": str(summary.get("error") or ""),
+                            }
+                        )
+                elif entry.type in {"sqlite-wal", "sqlite-shm", "sqlite-journal"}:
+                    _copy_sidecar(entry, staging)
+                else:
+                    _copy_regular(entry, staging, key)
+            except (OSError, BackupError) as exc:
+                unresolved.append(
+                    {"code": "backup_copy_failed", "path": str(entry.source_path), "detail": str(exc)}
+                )
+                problems.append(
+                    {"code": "backup_copy_failed", "path": str(entry.source_path), "detail": str(exc)}
+                )
+                entry.error = str(exc)
 
-    manifest = build_manifest(plan, key=key, migration_id=migration_id)
-    digest = write_manifest(destination_path, manifest)
+        manifest = build_manifest(plan, key=key, migration_id=migration_id)
+        digest = write_manifest(staging, manifest)
+        verify_manifest(staging, manifest)
+        _publish_snapshot(staging, destination_path)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
 
     result = empty_result(
         fingerprint=str(plan.fingerprint), migration_id=migration_id, manifest_hash=digest
@@ -531,6 +590,10 @@ def run_backup(
         "bytes": sum(item.stored_length or 0 for item in plan.files),
         "encryptedFiles": sum(1 for item in plan.files if item.encrypted and item.stored_path),
         "passphraseSource": key.source,
-        "keyFile": str(key.key_file) if key.key_file else None,
+        "keyFile": (
+            str(destination_path / KEY_NAME)
+            if key.source == "generated-keyfile"
+            else (str(key.key_file) if key.key_file else None)
+        ),
     }
     return normalize_result(result), manifest

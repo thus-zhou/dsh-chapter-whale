@@ -81,6 +81,9 @@ class FixtureTransport:
         rows = self.fixtures.get("rankings", [])
         return {
             "snapshotId": f"rank:{genre}:{list_id}:{window}",
+            "genre": genre,
+            "listId": list_id,
+            "window": window,
             "rows": rows,
             "sourceUrl": f"https://fanqienovel.com/rank/{list_id}",
             "observedAt": "2026-12-01T00:00:00Z",
@@ -129,8 +132,10 @@ class PlaywrightTransport:
         self.write_enabled = write_enabled
 
     def capabilities(self) -> Capability:
+        # submit()/verify() still raise CapabilityUnavailable, so never
+        # advertise a write capability this transport cannot honour.
         return Capability(login=False, read_comments=False, read_rankings=False,
-                          submit_now=self.write_enabled, schedule=False, verify=False)
+                          submit_now=False, schedule=False, verify=False)
 
     def read_comments(self, account_id: str, remote_book_id: str, cursor: Optional[str] = None,
                       until: Optional[str] = None) -> Dict[str, Any]:

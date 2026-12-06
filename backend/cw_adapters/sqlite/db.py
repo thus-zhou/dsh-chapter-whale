@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence
@@ -15,6 +16,12 @@ class Database:
         self.readonly = readonly
         if not readonly:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+        # sqlite3 objects are not safe to share across threads even with
+        # check_same_thread=False: concurrent BEGIN/COMMIT pairs interleave and
+        # one request can commit or roll back another's statements.  The local
+        # app is small and serialising DB access is cheaper than a connection
+        # pool, so every statement and every transaction holds this RLock.
+        self._lock = threading.RLock()
         self._conn = self._connect()
 
     def _connect(self) -> sqlite3.Connection:
@@ -36,23 +43,28 @@ class Database:
         return self._conn
 
     def close(self) -> None:
-        try:
-            self._conn.close()
-        except sqlite3.Error:
-            pass
+        with self._lock:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
 
     def execute(self, sql: str, params: Sequence[Any] | Dict[str, Any] = ()) -> sqlite3.Cursor:
-        return self._conn.execute(sql, params)
+        with self._lock:
+            return self._conn.execute(sql, params)
 
     def executescript(self, script: str) -> None:
-        self._conn.executescript(script)
+        with self._lock:
+            self._conn.executescript(script)
 
     def query(self, sql: str, params: Sequence[Any] | Dict[str, Any] = ()) -> List[sqlite3.Row]:
-        return list(self._conn.execute(sql, params).fetchall())
+        with self._lock:
+            return list(self._conn.execute(sql, params).fetchall())
 
     def one(self, sql: str, params: Sequence[Any] | Dict[str, Any] = ()) -> Optional[sqlite3.Row]:
-        row = self._conn.execute(sql, params).fetchone()
-        return row
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+            return row
 
     def scalar(self, sql: str, params: Sequence[Any] | Dict[str, Any] = (), default: Any = None) -> Any:
         row = self.one(sql, params)
@@ -62,13 +74,14 @@ class Database:
 
     @contextmanager
     def tx(self, *, immediate: bool = True) -> Iterator[sqlite3.Connection]:
-        self._conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
-        try:
-            yield self._conn
-            self._conn.execute("COMMIT")
-        except BaseException:
-            self._conn.execute("ROLLBACK")
-            raise
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            try:
+                yield self._conn
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def migrate(self, target: int, migrations: Dict[int, str]) -> None:
         current = int(self.scalar("PRAGMA user_version", default=0) or 0)

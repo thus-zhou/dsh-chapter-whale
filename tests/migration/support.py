@@ -39,9 +39,29 @@ def fixture(tag: str) -> Iterator[Any]:
     with tempfile.TemporaryDirectory() as tmp:
         built = build_fixture(tag, Path(tmp) / "fixture")
         try:
+            confirm_external_roots(built)
             yield built
         finally:
             built.close()
+
+
+def confirm_external_roots(built: Any) -> None:
+    """Register the fixture's external book root the way an author would.
+
+    The workspace locator treats registry rows outside the workspace as data,
+    not authorization, so migration fixtures must carry the explicit
+    ``.chapterwhale/external-roots.json`` confirmation.
+    """
+
+    external = getattr(built, "external_book", None)
+    if external is None:
+        return
+    path = Path(built.workspace) / ".chapterwhale" / "external-roots.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"externalRoots": [str(Path(external.path).parent)]}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
 
 def run_cli(args: Sequence[str], *, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
@@ -82,10 +102,14 @@ def database_counts(path: os.PathLike[str] | str) -> Dict[str, int]:
         conn.close()
 
 
+def shadow_generation(destination: os.PathLike[str] | str, generation: str = "G1") -> Path:
+    return Path(destination) / ".chapterwhale" / "generations" / generation
+
+
 def shadow_counts(destination: os.PathLike[str] | str) -> Dict[str, Any]:
     import sqlite3
 
-    gen = Path(destination) / "generations" / "G1"
+    gen = shadow_generation(destination)
     conn = sqlite3.connect(str(gen / "workspace.sqlite3"))
     try:
         books = [row[0] for row in conn.execute("SELECT book_id FROM books ORDER BY book_id")]

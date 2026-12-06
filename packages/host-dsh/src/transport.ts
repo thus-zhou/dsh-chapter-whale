@@ -33,21 +33,34 @@ export interface DshTransportOptions {
   baseUrl: string;
   authorChannel?: AuthorApprovalChannel;
   sessionToken?: () => string | Promise<string>;
+  /** 服务端 X-Author-Channel 凭据；未单独提供时与 sessionToken 同源。 */
+  authorToken?: () => string | Promise<string>;
   fetchImpl?: typeof fetch;
 }
+
+/** host-dsh 需要 HttpTransport 的额外 headers 参数；dist 类型声明只暴露接口。 */
+type HttpTransportLike = WorkbenchTransport & {
+  decideApproval(
+    approvalId: string,
+    input: ApprovalDecisionInput,
+    extraHeaders?: Record<string, string>,
+  ): Promise<ApprovalReceiptDTO>;
+};
 
 export class DshTransport implements WorkbenchTransport {
   readonly kind = 'dsh';
   readonly channel: AuthorApprovalChannel;
-  private readonly base: WorkbenchTransport;
+  private readonly base: HttpTransportLike;
+  private readonly authorToken: (() => string | Promise<string>) | null;
 
   constructor(options: DshTransportOptions) {
     this.channel = options.authorChannel ?? new AuthorApprovalChannel();
+    this.authorToken = options.authorToken ?? options.sessionToken ?? null;
     this.base = new HttpTransport({
       baseUrl: options.baseUrl,
       ...(options.sessionToken ? { tokenProvider: options.sessionToken } : {}),
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-    });
+    }) as HttpTransportLike;
   }
 
   createSession(input: CreateSessionInput): Promise<SessionDTO> {
@@ -67,8 +80,17 @@ export class DshTransport implements WorkbenchTransport {
   }
 
   async decideApproval(approvalId: string, input: ApprovalDecisionInput): Promise<ApprovalReceiptDTO> {
-    const challenge = this.channel.consume(approvalId, input.expectedPolicyRev);
-    return this.base.decideApproval(approvalId, { ...input, challenge });
+    // 先租用挑战但不消费；服务端成功接收决定后才烧掉令牌。
+    const challenge = this.channel.acquire(approvalId, input.expectedPolicyRev);
+    const headers: Record<string, string> = {};
+    if (this.authorToken) headers['X-Author-Channel'] = await this.authorToken();
+    const receipt = await this.base.decideApproval(
+      approvalId,
+      { ...input, challenge, nonce: challenge },
+      headers,
+    );
+    this.channel.confirm(approvalId, challenge);
+    return receipt;
   }
 
   getSnapshot(sessionId: string): Promise<SessionSnapshotDTO> {
@@ -81,7 +103,18 @@ export class DshTransport implements WorkbenchTransport {
     onEvent: (event: WorkbenchEvent) => void,
     onError?: (error: import('../../workbench/src/types').TransportError) => void,
   ): Unsubscribe {
-    return this.base.subscribeEvents(sessionId, cursor, onEvent, onError);
+    return this.base.subscribeEvents(
+      sessionId,
+      cursor,
+      (event: WorkbenchEvent) => {
+        if (event.kind === 'persisted' && event.type === 'approval.requested') {
+          const approval = event.payload.approval;
+          this.channel.issue(approval.approvalId, approval.policyRev);
+        }
+        onEvent(event);
+      },
+      onError,
+    );
   }
 
   getCapabilities(): Promise<CapabilitiesDTO> {

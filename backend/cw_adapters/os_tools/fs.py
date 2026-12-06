@@ -1,11 +1,12 @@
-"""File tools with real-path guards and a recoverable trash."""
+"""File tools with real-path guards, bounded tree copies and a recoverable trash."""
 
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import shutil
+import stat
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -14,7 +15,13 @@ from cw_core.errors import Forbidden, Invalid, NotFound
 from cw_core.paths import is_within, real
 from cw_core.policy.engine import ToolSpec
 
+from .args import valid_args
+
 MAX_READ_BYTES = 2 * 1024 * 1024
+MAX_COPY_ENTRIES = 5000
+MAX_COPY_BYTES = 512 * 1024 * 1024
+
+Manifest = Dict[str, tuple]
 
 
 def _roots(ctx: ToolContext) -> List[Path]:
@@ -26,16 +33,14 @@ def _roots(ctx: ToolContext) -> List[Path]:
             continue
         resolved.append(real(path))
     if not resolved:
-        base = ctx.scope.get("workspacePath")
-        if base:
-            resolved.append(real(base))
-    if not resolved:
+        # Authorization never falls back to "the whole workspace": a missing
+        # rootIds is a malformed call, not an unrestricted one.
         raise Forbidden("no authorized root in this call scope")
     return resolved
 
 
 def _resolve(ctx: ToolContext, raw: str) -> Path:
-    if not raw:
+    if not isinstance(raw, str) or not raw:
         raise Invalid("path is required")
     candidate = Path(raw).expanduser()
     if not candidate.is_absolute():
@@ -54,6 +59,80 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _atomic_write(target: Path, payload: bytes) -> None:
+    """Write via ``mkstemp`` (O_CREAT|O_EXCL) + ``os.replace``; never follow a planted symlink."""
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        mode = 0o644
+    descriptor, temporary = tempfile.mkstemp(prefix=".cwtmp-", dir=str(target.parent))
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, target)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def _replace(destination: Path, source: Path, *, overwrite: bool) -> None:
+    if destination.exists() or destination.is_symlink():
+        if not overwrite:
+            raise Invalid("destination exists", code="file_exists")
+        if destination.is_dir() and not destination.is_symlink():
+            shutil.rmtree(destination)
+        else:
+            destination.unlink()
+    os.replace(source, destination)
+
+
+def _tree_manifest(root: Path, roots: List[Path]) -> Manifest:
+    """Describe a source tree without following symlinks, with entry/byte caps.
+
+    Every symlink must resolve inside an authorized root: the copy preserves
+    links (``symlinks=True``) so a link that escaped the root would otherwise
+    smuggle host bytes into the book directory.
+    """
+
+    manifest: Manifest = {}
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        base = Path(dirpath)
+        for name in list(dirnames) + filenames:
+            entry = base / name
+            relative = entry.relative_to(root).as_posix()
+            try:
+                info = entry.lstat()
+            except OSError as exc:
+                raise Invalid(f"cannot inspect {relative}: {exc}") from exc
+            if len(manifest) >= MAX_COPY_ENTRIES:
+                raise Invalid("source tree has too many entries", code="copy_too_large")
+            if stat.S_ISLNK(info.st_mode):
+                target = os.readlink(entry)
+                resolved = Path(os.path.realpath(entry))
+                if not any(is_within(resolved, allowed) or resolved == allowed for allowed in roots):
+                    raise Forbidden(
+                        "source tree contains a symlink that escapes the authorized roots",
+                        details={"path": str(entry), "target": target},
+                    )
+                manifest[relative] = ("link", target)
+            elif stat.S_ISDIR(info.st_mode):
+                manifest[relative] = ("dir", 0)
+            elif stat.S_ISREG(info.st_mode):
+                total += info.st_size
+                if total > MAX_COPY_BYTES:
+                    raise Invalid("source tree is larger than the copy limit", code="copy_too_large")
+                manifest[relative] = ("file", info.st_size, _sha256(entry))
+            else:
+                raise Invalid(f"unsupported file type in source tree: {relative}")
+    return manifest
+
+
 def _trash_root(ctx: ToolContext) -> Path:
     base = Path(ctx.scope.get("workspacePath") or (_roots(ctx)[0]))
     return base / ".chapterwhale" / "trash"
@@ -68,6 +147,7 @@ def _move_to_trash(ctx: ToolContext, target: Path) -> Path:
     return destination
 
 
+@valid_args
 def _list(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     target = _resolve(ctx, args["path"])
     if not target.is_dir():
@@ -75,27 +155,29 @@ def _list(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     entries = []
     for entry in sorted(target.iterdir(), key=lambda p: p.name):
         try:
-            stat = entry.lstat()
+            info = entry.lstat()
         except OSError:
             continue
         entries.append({
             "name": entry.name,
             "type": "dir" if entry.is_dir() else ("link" if entry.is_symlink() else "file"),
-            "size": stat.st_size,
-            "modifiedUtc": ctx.clock.now().fromtimestamp(stat.st_mtime, tz=ctx.clock.now().tzinfo).isoformat(),
+            "size": info.st_size,
+            "modifiedUtc": ctx.clock.now().fromtimestamp(info.st_mtime, tz=ctx.clock.now().tzinfo).isoformat(),
         })
     return {"path": str(target), "entries": entries[:2000]}
 
 
+@valid_args
 def _stat(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     target = _resolve(ctx, args["path"])
     if not target.exists():
         raise NotFound(f"no such path {target}")
-    stat = target.stat()
-    return {"path": str(target), "size": stat.st_size, "isDir": target.is_dir(),
+    info = target.stat()
+    return {"path": str(target), "size": info.st_size, "isDir": target.is_dir(),
             "sha256": _sha256(target) if target.is_file() else None}
 
 
+@valid_args
 def _read(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     target = _resolve(ctx, args["path"])
     if not target.is_file():
@@ -121,52 +203,84 @@ def _read(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     return {"path": str(target), "text": text, "encoding": encoding, "sha256": _sha256(target), "bytes": size}
 
 
+@valid_args
 def _write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     target = _resolve(ctx, args["path"])
     text = args.get("text")
     if text is None:
         raise Invalid("text is required")
-    if target.exists() and not args.get("overwrite"):
+    if not isinstance(text, str):
+        raise Invalid("text must be a string")
+    if (target.exists() or target.is_symlink()) and not args.get("overwrite"):
         raise Invalid("file exists; pass overwrite=true to replace", code="file_exists")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(target.name + ".cwtmp")
-    with open(tmp, "w", encoding=args.get("encoding") or "utf-8", newline="") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, target)
+    encoding = args.get("encoding") or "utf-8"
+    _atomic_write(target, text.encode(encoding))
     return {"path": str(target), "sha256": _sha256(target), "bytes": target.stat().st_size}
 
 
+@valid_args
 def _mkdir(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     target = _resolve(ctx, args["path"])
     target.mkdir(parents=True, exist_ok=True)
     return {"path": str(target), "created": True}
 
 
+@valid_args
 def _copy(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     source = _resolve(ctx, args["source"])
     destination = _resolve(ctx, args["destination"])
     if not source.exists():
         raise NotFound("source does not exist")
-    if destination.exists() and not args.get("overwrite"):
+    if not source.is_dir() and not source.is_file():
+        raise Invalid("source is not a regular file or directory")
+    if source == destination:
+        raise Invalid("source and destination are the same path")
+    overwrite = bool(args.get("overwrite"))
+    if (destination.exists() or destination.is_symlink()) and not overwrite:
         raise Invalid("destination exists", code="file_exists")
-    if destination.is_dir():
+    if destination.is_dir() and not destination.is_symlink():
         destination = destination / source.name
+        if source == destination:
+            raise Invalid("source and destination are the same path")
+        if (destination.exists() or destination.is_symlink()) and not overwrite:
+            raise Invalid("destination exists", code="file_exists")
+    if source.is_dir() and (is_within(destination, source) or destination == source):
+        raise Invalid("destination must not be inside the source directory")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    tmp = destination.with_name(destination.name + ".cwcopy")
+    roots = _roots(ctx)
+
     if source.is_dir():
-        shutil.copytree(source, tmp, symlinks=False)
-    else:
-        shutil.copy2(source, tmp)
-    expected = _sha256(source) if source.is_file() else None
-    if expected and _sha256(tmp) != expected:
-        shutil.rmtree(tmp, ignore_errors=True) if tmp.is_dir() else tmp.unlink(missing_ok=True)
-        raise Invalid("copy verification failed")
-    os.replace(tmp, destination)
-    return {"destination": str(destination), "sha256": expected}
+        manifest = _tree_manifest(source, roots)
+        staging = Path(tempfile.mkdtemp(prefix=".cwcopy-", dir=str(destination.parent)))
+        try:
+            payload = staging / "payload"
+            shutil.copytree(source, payload, symlinks=True)
+            if _tree_manifest(payload, roots) != manifest:
+                raise Invalid("directory copy verification failed", code="copy_verification_failed")
+            _replace(destination, payload, overwrite=overwrite)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        return {"destination": str(destination), "sha256": None, "entries": len(manifest),
+                "manifestVerified": True}
+
+    expected = _sha256(source)
+    descriptor, temporary = tempfile.mkstemp(prefix=".cwcopy-", dir=str(destination.parent))
+    try:
+        with os.fdopen(descriptor, "wb") as out, open(source, "rb") as handle:
+            shutil.copyfileobj(handle, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(temporary, stat.S_IMODE(source.stat().st_mode))
+        if _sha256(Path(temporary)) != expected:
+            raise Invalid("copy verification failed", code="copy_verification_failed")
+        _replace(destination, Path(temporary), overwrite=overwrite)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    return {"destination": str(destination), "sha256": expected, "bytes": destination.stat().st_size}
 
 
+@valid_args
 def _move(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     source = _resolve(ctx, args["source"])
     destination = _resolve(ctx, args["destination"])
@@ -188,10 +302,13 @@ def _move(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     return {"moved": True, "source": str(source), "destination": str(destination)}
 
 
+@valid_args
 def _trash(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     target = _resolve(ctx, args["path"])
     if not target.exists():
         raise NotFound("path does not exist")
+    if any(target == root for root in _roots(ctx)):
+        raise Invalid("cannot trash an authorized root")
     moved = _move_to_trash(ctx, target)
     return {"trashed": str(target), "recoverableAt": str(moved)}
 
@@ -216,7 +333,7 @@ def register_fs_tools(registry: ToolRegistry) -> None:
         "type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"},
                                           "overwrite": {"type": "boolean"}, "encoding": {"type": "string"}},
         "required": ["path", "text"]}, effect="write_local", idempotency="operation_key"), _write))
-    registry.register(Tool(_spec("fs.copy", 1, "复制文件或目录", {
+    registry.register(Tool(_spec("fs.copy", 1, "复制文件或目录（不跟随源目录符号链接）", {
         "type": "object", "properties": {"source": {"type": "string"}, "destination": {"type": "string"},
                                           "overwrite": {"type": "boolean"}},
         "required": ["source", "destination"]}, effect="write_local", idempotency="operation_key"), _copy))

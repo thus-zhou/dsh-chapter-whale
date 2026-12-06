@@ -152,17 +152,19 @@ export function createWorld() {
           {
             providerId: 'host',
             label: 'DSH 宿主',
-            models: [{ modelId: 'author-default', label: '作者默认', hasPriceHistory: true }],
+            models: [
+              { modelId: 'author-default', label: '作者默认', hasPriceHistory: true, priceRev: 1 },
+            ],
           },
           {
             providerId: 'echo',
             label: '回声模型',
-            models: [{ modelId: 'echo-large', label: '回声大模型', hasPriceHistory: false }],
+            models: [{ modelId: 'echo-large', label: '回声大模型', hasPriceHistory: false, priceRev: 0 }],
           },
           {
             providerId: 'local',
             label: '本机模型',
-            models: [{ modelId: 'local-mini', label: '本机小模型', hasPriceHistory: false }],
+            models: [{ modelId: 'local-mini', label: '本机小模型', hasPriceHistory: false, priceRev: 0 }],
           },
         ],
       },

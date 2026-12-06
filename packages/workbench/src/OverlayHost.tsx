@@ -142,6 +142,24 @@ export function OverlayHost({
                   </button>
                 </div>
               </div>
+            ) : overlay.kind === 'book-switch-confirm' ? (
+              <div className="wb-dialog wb-dialog-small">
+                <h2 id="wb-overlay-title">切换作品会丢弃未保存的画布修改</h2>
+                <p>当前章节草稿还没有保存。留在本作品继续编辑，或放弃修改并切换到另一本书。</p>
+                <div className="wb-card-actions">
+                  <button type="button" className="wb-btn" data-action="cancel-book-switch" data-autofocus onClick={() => store.closeOverlay()}>
+                    继续编辑
+                  </button>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-danger"
+                    data-action="confirm-book-switch"
+                    onClick={() => void store.confirmBookSwitch(overlay.bookId)}
+                  >
+                    放弃并切换
+                  </button>
+                </div>
+              </div>
             ) : (
               <div className="wb-dialog wb-dialog-small">
                 <h2 id="wb-overlay-title">关闭画布？</h2>

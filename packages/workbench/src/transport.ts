@@ -95,6 +95,148 @@ export function toWorkbenchError(error: unknown, fallbackOpId: string | null = n
   );
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function contractMismatch(message: string, details: Record<string, unknown> = {}): WorkbenchApiError {
+  return new WorkbenchApiError(
+    { code: 'contract_mismatch', message, retryable: false, details, opId: null },
+    0,
+  );
+}
+
+function asString(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback;
+}
+
+function asNumber(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+/** 真实服务端的会话字段是 revision；客户端 DTO 统一用 sessionRev。 */
+function sessionRevOf(value: Record<string, unknown>): number {
+  return asNumber(value.sessionRev, asNumber(value.revision, 0));
+}
+
+/** 把 journal.snapshot 的 {session, asOfSeq, messages} 展平成工作台 DTO。 */
+export function normalizeSnapshot(payload: unknown): SessionSnapshotDTO {
+  if (!isRecord(payload)) {
+    throw contractMismatch('会话快照不是对象', { received: typeof payload });
+  }
+  const session = isRecord(payload.session) ? payload.session : payload;
+  const rawMessages = payload.messages;
+  if (!Array.isArray(rawMessages)) {
+    throw contractMismatch('会话快照缺少消息数组', { keys: Object.keys(payload) });
+  }
+  const messages = rawMessages.map((item, index): SessionSnapshotDTO['messages'][number] => {
+    if (!isRecord(item)) {
+      throw contractMismatch('快照消息不是对象', { index });
+    }
+    const role = item.role;
+    const status = item.status;
+    return {
+      messageId: asString(item.messageId, `snapshot-message-${index}`),
+      clientMessageId: typeof item.clientMessageId === 'string' ? item.clientMessageId : null,
+      role: role === 'user' || role === 'assistant' || role === 'system' || role === 'tool' ? role : 'assistant',
+      text: asString(item.text),
+      seq: asNumber(item.seq, index + 1),
+      createdAt: asString(item.createdAt, asString(item.createdUtc)),
+      status:
+        status === 'pending' || status === 'accepted' || status === 'streaming' || status === 'failed'
+          ? status
+          : 'completed',
+      opId: typeof item.opId === 'string' ? item.opId : null,
+      cards: Array.isArray(item.cards) ? item.cards : [],
+    };
+  });
+  const approvals = Array.isArray(payload.approvals) ? payload.approvals : [];
+  const resources = isRecord(payload.resources) ? payload.resources : {};
+  return {
+    sessionId: asString(session.sessionId),
+    scope: session.scope === 'workspace' ? 'workspace' : 'book',
+    bookId: typeof session.bookId === 'string' ? session.bookId : null,
+    sessionRev: sessionRevOf(session),
+    asOfSeq: asNumber(payload.asOfSeq),
+    messages,
+    run: isRecord(payload.run) ? (payload.run as unknown as SessionSnapshotDTO['run']) : null,
+    approvals: approvals as SessionSnapshotDTO['approvals'],
+    resources: resources as SessionSnapshotDTO['resources'],
+  };
+}
+
+/**
+ * 兼容工作台报表形状与 UsageLedger.costs 的真实形状：
+ * 服务端返回 {groupBy, groups:[{group, byCurrency}], unknownCount}。
+ */
+export function normalizeCostReport(payload: unknown, groupBy: CostQuery['groupBy']): CostReportDTO {
+  if (!isRecord(payload)) {
+    throw contractMismatch('成本报表不是对象', { received: typeof payload });
+  }
+  if (Array.isArray(payload.totals) && Array.isArray(payload.groups)) {
+    return {
+      asOf: asString(payload.asOf, new Date().toISOString()),
+      groupBy: (payload.groupBy as CostQuery['groupBy']) ?? groupBy,
+      totals: payload.totals as CostReportDTO['totals'],
+      groups: payload.groups as CostReportDTO['groups'],
+      nextCursor: typeof payload.nextCursor === 'string' ? payload.nextCursor : null,
+    };
+  }
+  if (!Array.isArray(payload.groups)) {
+    throw contractMismatch('成本报表缺少 groups', { keys: Object.keys(payload) });
+  }
+  const totals = new Map<string, { billed: number; rated: number; estimated: number }>();
+  const groups: CostReportDTO['groups'] = [];
+  const unknownCount = asNumber(payload.unknownCount);
+  let unknownAssigned = false;
+  for (const rawGroup of payload.groups) {
+    if (!isRecord(rawGroup) || !isRecord(rawGroup.byCurrency)) continue;
+    const key = asString(rawGroup.group, 'unattributed');
+    for (const [currency, rawBucket] of Object.entries(rawGroup.byCurrency)) {
+      if (!isRecord(rawBucket)) continue;
+      const billed = Number(rawBucket.billed ?? 0);
+      const rated = Number(rawBucket.rated ?? 0);
+      const estimated = Number(rawBucket.estimated ?? 0);
+      const bucket = totals.get(currency) ?? { billed: 0, rated: 0, estimated: 0 };
+      bucket.billed += Number.isFinite(billed) ? billed : 0;
+      bucket.rated += Number.isFinite(rated) ? rated : 0;
+      bucket.estimated += Number.isFinite(estimated) ? estimated : 0;
+      totals.set(currency, bucket);
+      groups.push({
+        key,
+        label: key,
+        currency: currency as CostReportDTO['groups'][number]['currency'],
+        billed: String(billed),
+        rated: String(rated),
+        estimated: String(estimated),
+        unknownCount: unknownAssigned ? 0 : unknownCount,
+      });
+      unknownAssigned = true;
+    }
+  }
+  let firstCurrency = true;
+  return {
+    asOf: asString(payload.asOf, new Date().toISOString()),
+    groupBy: (payload.groupBy as CostQuery['groupBy']) ?? groupBy,
+    totals: [...totals.entries()].map(([currency, bucket]) => {
+      const entry = {
+        key: currency,
+        label: currency,
+        currency: currency as CostReportDTO['totals'][number]['currency'],
+        billed: String(bucket.billed),
+        rated: String(bucket.rated),
+        estimated: String(bucket.estimated),
+        unknownCount: firstCurrency ? unknownCount : 0,
+      };
+      firstCurrency = false;
+      return entry;
+    }),
+    groups,
+    nextCursor: typeof payload.nextCursor === 'string' ? payload.nextCursor : null,
+  };
+}
+
+
 export interface SseFrame {
   id: string | null;
   event: string | null;
@@ -156,6 +298,9 @@ export interface HttpTransportOptions {
   baseUrl: string;
   tokenProvider?: () => string | Promise<string>;
   fetchImpl?: typeof fetch;
+  /** SSE 断流后的重连基数与上限，测试可缩短。 */
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
 }
 
 export class HttpTransport implements WorkbenchTransport {
@@ -163,19 +308,81 @@ export class HttpTransport implements WorkbenchTransport {
   private readonly baseUrl: string;
   private readonly tokenProvider: (() => string | Promise<string>) | null;
   private readonly fetchImpl: typeof fetch;
+  private readonly reconnectBaseMs: number;
+  private readonly reconnectMaxMs: number;
+  private authToken: string | null = null;
+  private authTokenPromise: Promise<string> | null = null;
 
   constructor(options: HttpTransportOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.tokenProvider = options.tokenProvider ?? null;
     this.fetchImpl = options.fetchImpl ?? fetch.bind(globalThis);
+    this.reconnectBaseMs = Math.max(1, options.reconnectBaseMs ?? 1000);
+    this.reconnectMaxMs = Math.max(this.reconnectBaseMs, options.reconnectMaxMs ?? 30_000);
+  }
+
+  /**
+   * tokenProvider 未配置时，从宿主的 loopback 会话入口取作者令牌并缓存。
+   * 取不到时返回明确 403，而不是让每个路由各自 403 后静默失败。
+   */
+  private async resolveToken(): Promise<string | null> {
+    if (this.tokenProvider) {
+      const token = await this.tokenProvider();
+      return token || null;
+    }
+    if (this.authToken) return this.authToken;
+    if (!this.authTokenPromise) {
+      this.authTokenPromise = (async () => {
+        const response = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/session`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        });
+        let body: unknown = null;
+        try {
+          body = await response.json();
+        } catch {
+          body = null;
+        }
+        if (!response.ok) {
+          throw new WorkbenchApiError(
+            {
+              code: 'forbidden',
+              message: `无法取得作者会话令牌（HTTP ${response.status}）`,
+              retryable: false,
+              details: { status: response.status, path: '/api/v1/auth/session' },
+              opId: null,
+            },
+            response.status,
+          );
+        }
+        const token = isRecord(body) && typeof body.token === 'string' ? body.token : '';
+        if (!token) {
+          throw new WorkbenchApiError(
+            {
+              code: 'forbidden',
+              message: '作者会话入口没有返回 token',
+              retryable: false,
+              details: { path: '/api/v1/auth/session' },
+              opId: null,
+            },
+            response.status,
+          );
+        }
+        this.authToken = token;
+        return token;
+      })().finally(() => {
+        this.authTokenPromise = null;
+      });
+    }
+    return this.authTokenPromise;
   }
 
   private async headers(extra: Record<string, string> = {}): Promise<Record<string, string>> {
-    const headers: Record<string, string> = { Accept: 'application/json', ...extra };
-    if (this.tokenProvider) {
-      const token = await this.tokenProvider();
-      if (token) headers.Authorization = `Bearer ${token}`;
-    }
+    const headers: Record<string, string> = { Accept: 'application/json', 'X-Novel-Helper': '1', ...extra };
+    const hasAuthorHeader = Object.keys(extra).some((key) => key.toLowerCase() === 'x-author-channel');
+    // 审批已带作者通道头时，不再强依赖 auth/session 引导。
+    const token = hasAuthorHeader && !this.tokenProvider ? null : await this.resolveToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
     return headers;
   }
 
@@ -198,15 +405,43 @@ export class HttpTransport implements WorkbenchTransport {
     return (await response.json()) as T;
   }
 
-  createSession(input: CreateSessionInput): Promise<SessionDTO> {
-    return this.request<SessionDTO>('/api/v1/sessions', {
+  async createSession(input: CreateSessionInput): Promise<SessionDTO> {
+    const raw = await this.request<unknown>('/api/v1/sessions', {
       method: 'POST',
       body: JSON.stringify(input),
     });
+    if (!isRecord(raw) || typeof raw.sessionId !== 'string') {
+      throw contractMismatch('创建会话返回结构不符合契约', { received: raw });
+    }
+    return {
+      sessionId: raw.sessionId,
+      scope: raw.scope === 'workspace' ? 'workspace' : 'book',
+      bookId: typeof raw.bookId === 'string' ? raw.bookId : null,
+      label: asString(raw.label),
+      sessionRev: sessionRevOf(raw),
+    };
   }
 
-  listBooks(): Promise<BookDTO[]> {
-    return this.request<BookDTO[]>('/api/v1/books', { method: 'GET' });
+  async listBooks(): Promise<BookDTO[]> {
+    const raw = await this.request<unknown>('/api/v1/books', { method: 'GET' });
+    const items = Array.isArray(raw) ? raw : isRecord(raw) && Array.isArray(raw.books) ? raw.books : null;
+    if (items === null) {
+      throw contractMismatch('GET /books 必须返回数组或 {books: []}', {
+        received: isRecord(raw) ? Object.keys(raw) : typeof raw,
+      });
+    }
+    return items.map((item, index) => {
+      if (!isRecord(item) || typeof item.bookId !== 'string' || typeof item.title !== 'string') {
+        throw contractMismatch('书籍条目缺少 bookId/title', { index, received: item });
+      }
+      return {
+        bookId: item.bookId,
+        title: item.title,
+        updatedAt: asString(item.updatedAt),
+        chapterCount: asNumber(item.chapterCount),
+        legacyAlias: typeof item.legacyAlias === 'string' ? item.legacyAlias : null,
+      };
+    });
   }
 
   submitTurn(sessionId: string, input: SubmitTurnInput): Promise<TurnAcceptedDTO> {
@@ -223,17 +458,48 @@ export class HttpTransport implements WorkbenchTransport {
     });
   }
 
-  decideApproval(approvalId: string, input: ApprovalDecisionInput): Promise<ApprovalReceiptDTO> {
-    return this.request<ApprovalReceiptDTO>(`/api/v1/approvals/${encodeURIComponent(approvalId)}/decision`, {
+  async decideApproval(
+    approvalId: string,
+    input: ApprovalDecisionInput,
+    extraHeaders: Record<string, string> = {},
+  ): Promise<ApprovalReceiptDTO> {
+    const nonce = input.nonce ?? input.challenge;
+    // 服务端词汇是 allow/deny；UI/契约词汇是 approve_once/approve_always/deny。
+    const body = {
+      ...input,
+      decision: input.decision === 'deny' ? 'deny' : 'allow',
+      ...(nonce ? { nonce } : {}),
+    };
+    const headers = { ...extraHeaders };
+    if (!Object.keys(headers).some((key) => key.toLowerCase() === 'x-author-channel')) {
+      const token = await this.resolveToken();
+      if (token) headers['X-Author-Channel'] = token;
+    }
+    return this.request<unknown>(`/api/v1/approvals/${encodeURIComponent(approvalId)}/decision`, {
       method: 'POST',
-      body: JSON.stringify(input),
+      headers,
+      body: JSON.stringify(body),
+    }).then((raw) => {
+      const record = isRecord(raw) ? raw : {};
+      const denied = record.decision === 'deny';
+      return {
+        approvalId: asString(record.approvalId, approvalId),
+        decision: denied ? 'deny' : input.decision,
+        scopeChoice: record.scopeChoice === 'book' || record.scopeChoice === 'tool' || record.scopeChoice === 'job'
+          ? record.scopeChoice
+          : input.scopeChoice,
+        policyRev: asNumber(record.policyRev, input.expectedPolicyRev + 1),
+        receiptId: asString(record.receiptId, `receipt-${approvalId}`),
+        decidedAt: asString(record.decidedAt, new Date().toISOString()),
+      };
     });
   }
 
-  getSnapshot(sessionId: string): Promise<SessionSnapshotDTO> {
-    return this.request<SessionSnapshotDTO>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/snapshot`, {
+  async getSnapshot(sessionId: string): Promise<SessionSnapshotDTO> {
+    const raw = await this.request<unknown>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/snapshot`, {
       method: 'GET',
     });
+    return normalizeSnapshot(raw);
   }
 
   subscribeEvents(
@@ -244,87 +510,187 @@ export class HttpTransport implements WorkbenchTransport {
   ): Unsubscribe {
     const controller = new AbortController();
     let closed = false;
+    let lastSeq = Math.max(0, Math.trunc(cursor));
+    let retries = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const readOnce = async (): Promise<void> => {
+      const headers = await this.headers({
+        Accept: 'text/event-stream',
+        'Last-Event-ID': String(lastSeq),
+      });
+      const response = await this.fetchImpl(
+        `${this.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/events?after=${lastSeq}`,
+        { method: 'GET', headers, signal: controller.signal },
+      );
+      if (!response.ok || !response.body) {
+        let body: unknown = null;
+        try {
+          body = await response.json();
+        } catch {
+          body = null;
+        }
+        throw new WorkbenchApiError(parseErrorEnvelope(body, response.status), response.status);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) return;
+        buffer += decoder.decode(value, { stream: true });
+        const { frames, rest } = extractSseFrames(buffer);
+        buffer = rest;
+        for (const frame of frames) {
+          const event = decodeEventFrame(frame, sessionId);
+          if (!event) continue;
+          if (event.kind === 'persisted' && event.seq > lastSeq) lastSeq = event.seq;
+          retries = 0;
+          onEvent(event);
+        }
+      }
+    };
 
     const run = async (): Promise<void> => {
-      try {
-        const headers = await this.headers({
-          Accept: 'text/event-stream',
-          'Last-Event-ID': String(cursor),
+      while (!closed) {
+        try {
+          await readOnce();
+          retries = 0;
+        } catch (error) {
+          if (closed || controller.signal.aborted) return;
+          const api = toWorkbenchError(error);
+          onError?.(api);
+          // 4xx 契约错误无法靠重连恢复；游标过期由 store 走快照重建。
+          if (!api.retryable) return;
+        }
+        if (closed) return;
+        const delay = Math.min(this.reconnectMaxMs, this.reconnectBaseMs * 2 ** retries);
+        retries += 1;
+        await new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, delay);
         });
-        const response = await this.fetchImpl(`${this.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/events`, {
-          method: 'GET',
-          headers,
-          signal: controller.signal,
-        });
-        if (!response.ok || !response.body) {
-          let body: unknown = null;
-          try {
-            body = await response.json();
-          } catch {
-            body = null;
-          }
-          throw new WorkbenchApiError(parseErrorEnvelope(body, response.status), response.status);
-        }
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder('utf-8');
-        let buffer = '';
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const { frames, rest } = extractSseFrames(buffer);
-          buffer = rest;
-          for (const frame of frames) {
-            const event = decodeEventFrame(frame, sessionId);
-            if (event) onEvent(event);
-          }
-        }
-      } catch (error) {
-        if (!closed && !controller.signal.aborted) {
-          onError?.(toWorkbenchError(error));
-        }
+        timer = null;
+        if (closed) return;
       }
     };
 
     void run();
     return () => {
       closed = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
       controller.abort();
     };
   }
 
-  getCapabilities(): Promise<CapabilitiesDTO> {
-    return this.request<CapabilitiesDTO>('/api/v1/capabilities', { method: 'GET' });
+  async getCapabilities(): Promise<CapabilitiesDTO> {
+    const raw = await this.request<unknown>('/api/v1/capabilities', { method: 'GET' });
+    if (!isRecord(raw)) {
+      throw contractMismatch('能力描述不是对象', { received: typeof raw });
+    }
+    const available = isRecord(raw.available) ? raw.available : {};
+    const pricing = isRecord(raw.pricing) ? raw.pricing : {};
+    const providers = Array.isArray(pricing.providers) ? pricing.providers : [];
+    return {
+      contractMajor: asNumber(raw.contractMajor, 1),
+      buildId: asString(raw.buildId, 'unavailable'),
+      generation: asString(raw.generation, 'unavailable'),
+      hostVersion: asString(raw.hostVersion, 'unavailable'),
+      available: {
+        models: Boolean(available.models && available.models !== 'unavailable'),
+        search: Boolean(available.search && available.search !== 'unavailable'),
+        authorChannel: Boolean(available.authorChannel),
+        protectedInput: Boolean(available.protectedInput),
+        filePicker: Boolean(available.filePicker),
+        notifications: Boolean(available.notifications),
+      },
+      degraded: Array.isArray(raw.degraded) ? (raw.degraded as CapabilitiesDTO['degraded']) : [],
+      pricing: {
+        providers: providers
+          .filter(isRecord)
+          .map((provider) => ({
+            providerId: asString(provider.providerId),
+            label: asString(provider.label, asString(provider.providerId)),
+            models: (Array.isArray(provider.models) ? provider.models : [])
+              .filter(isRecord)
+              .map((model) => ({
+                modelId: asString(model.modelId),
+                label: asString(model.label, asString(model.modelId)),
+                hasPriceHistory: Boolean(model.hasPriceHistory),
+                ...(typeof model.priceRev === 'number' ? { priceRev: model.priceRev } : {}),
+              })),
+          })),
+      },
+    };
   }
 
   getCosts(query: CostQuery): Promise<CostReportDTO> {
     const params = new URLSearchParams();
     if (query.bookId) params.set('bookId', query.bookId);
     if (query.chapterId) params.set('chapterId', query.chapterId);
-    if (query.from) params.set('from', query.from);
-    if (query.to) params.set('to', query.to);
+    // 服务端参数是 fromUtc/toUtc；from/to 只作为客户端查询字段。
+    if (query.from) params.set('fromUtc', query.from);
+    if (query.to) params.set('toUtc', query.to);
     if (query.tz) params.set('tz', query.tz);
     params.set('groupBy', query.groupBy);
-    return this.request<CostReportDTO>(`/api/v1/costs?${params.toString()}`, { method: 'GET' });
+    return this.request<unknown>(`/api/v1/costs?${params.toString()}`, { method: 'GET' }).then((raw) =>
+      normalizeCostReport(raw, query.groupBy),
+    );
   }
 
-  upsertPrice(providerId: string, input: PriceUpsertInput): Promise<PriceSaveReceiptDTO> {
-    return this.request<PriceSaveReceiptDTO>(`/api/v1/providers/${encodeURIComponent(providerId)}/prices`, {
+  async upsertPrice(providerId: string, input: PriceUpsertInput): Promise<PriceSaveReceiptDTO> {
+    const raw = await this.request<unknown>(`/api/v1/providers/${encodeURIComponent(providerId)}/prices`, {
       method: 'PUT',
       body: JSON.stringify(input),
     }, input.opId);
+    const record = isRecord(raw) ? raw : {};
+    const rev = asNumber(record.rev, input.expectedRev + 1);
+    return {
+      priceId: asString(record.priceId),
+      providerId: asString(record.providerId, providerId),
+      modelId: asString(record.modelId, input.modelId),
+      rev,
+      saved: asNumber(record.saved, 1),
+      backfilled: asNumber(record.backfilled, 0),
+      missing: asNumber(record.missing, 0),
+      failures: Array.isArray(record.failures) ? (record.failures as PriceSaveReceiptDTO['failures']) : [],
+      message: asString(record.message, `已保存 1 条；补算 0 条；仍缺 0 条`),
+    };
   }
 
-  listGrants(bookId?: string): Promise<GrantDTO[]> {
+  async listGrants(bookId?: string): Promise<GrantDTO[]> {
     const query = bookId ? `?bookId=${encodeURIComponent(bookId)}` : '';
-    return this.request<GrantDTO[]>(`/api/v1/grants${query}`, { method: 'GET' });
+    const raw = await this.request<unknown>(`/api/v1/grants${query}`, { method: 'GET' });
+    const items = Array.isArray(raw) ? raw : isRecord(raw) && Array.isArray(raw.grants) ? raw.grants : null;
+    if (items === null) {
+      throw contractMismatch('GET /grants 必须返回数组或 {grants: []}', {
+        received: isRecord(raw) ? Object.keys(raw) : typeof raw,
+      });
+    }
+    return items as GrantDTO[];
   }
 
-  revokeGrant(grantId: string, input: GrantRevokeInput): Promise<GrantDTO> {
-    return this.request<GrantDTO>(`/api/v1/grants/${encodeURIComponent(grantId)}/revoke`, {
+  async revokeGrant(grantId: string, input: GrantRevokeInput): Promise<GrantDTO> {
+    const raw = await this.request<unknown>(`/api/v1/grants/${encodeURIComponent(grantId)}/revoke`, {
       method: 'POST',
       body: JSON.stringify(input),
     }, input.opId);
+    const record = isRecord(raw) ? raw : {};
+    return {
+      grantId: asString(record.grantId, grantId),
+      subject: asString(record.subject),
+      effect: record.effect === 'deny' ? 'deny' : 'allow',
+      toolPattern: asString(record.toolPattern),
+      riskCeiling: 'R0',
+      scope: isRecord(record.scope) ? (record.scope as unknown as GrantDTO['scope']) : { workspaceId: '' },
+      constraints: {},
+      expiresAt: typeof record.expiresAt === 'string' ? record.expiresAt : null,
+      usesRemaining: null,
+      policyRev: asNumber(record.policyRev, input.expectedPolicyRev + 1),
+      revokedAt: record.revoked === false ? null : new Date().toISOString(),
+    };
   }
 
   commitChapter(input: ChapterCommitInput): Promise<ChapterCommitReceiptDTO> {

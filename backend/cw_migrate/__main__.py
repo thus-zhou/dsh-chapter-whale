@@ -43,9 +43,14 @@ def _parser() -> argparse.ArgumentParser:
     backup_parser.add_argument("--destination", required=True)
     backup_parser.add_argument("--passphrase-file", default=None)
 
-    shadow_parser = sub.add_parser("shadow", help="shadow migration into generations/G1")
+    shadow_parser = sub.add_parser("shadow", help="shadow migration into .chapterwhale/generations/G1")
     shadow_parser.add_argument("--workspace", required=True)
     shadow_parser.add_argument("--destination", required=True)
+    shadow_parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="allow a deliberately empty workspace (writes an empty generation)",
+    )
 
     verify_parser = sub.add_parser("verify", help="verify a backup or shadow generation")
     verify_parser.add_argument("--workspace", required=True)
@@ -98,7 +103,20 @@ def _failure_result(exc: BaseException, workspace: str) -> Dict[str, Any]:
         result["state"] = "failed"
         code = "internal_error"
     detail = str(exc) or exc.__class__.__name__
-    result["unresolved"] = [{"code": code, "path": workspace, "detail": detail}]
+    unresolved = [{"code": code, "path": workspace, "detail": detail}]
+    if isinstance(exc, MigrationError):
+        # Surface the concrete inventory/hard problems (no_books,
+        # root_chapters_unsupported, ...) so ops can act on the JSON result.
+        for row in exc.details.get("hardProblems") or []:
+            if isinstance(row, dict):
+                unresolved.append(
+                    {
+                        "code": str(row.get("code") or ""),
+                        "path": str(row.get("path") or ""),
+                        "detail": str(row.get("detail") or ""),
+                    }
+                )
+    result["unresolved"] = unresolved
     return normalize_result(result)
 
 
@@ -128,7 +146,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.workspace, args.destination, passphrase_file=args.passphrase_file
             )
         elif args.command == "shadow":
-            result, _detail = shadow_module.run_shadow(args.workspace, args.destination)
+            result, _detail = shadow_module.run_shadow(
+                args.workspace, args.destination, allow_empty=args.allow_empty
+            )
         elif args.command == "verify":
             result = verify_module.run_verify(
                 args.workspace,
@@ -138,7 +158,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         elif args.command == "restore-drill":
             result, _map = restore_module.run_restore(
-                args.backup, args.destination, passphrase_file=args.passphrase_file
+                args.backup,
+                args.destination,
+                passphrase_file=args.passphrase_file,
+                workspace=args.workspace,
             )
         else:  # pragma: no cover - argparse rejects unknown commands
             raise MigrationError(f"unknown command: {args.command}")

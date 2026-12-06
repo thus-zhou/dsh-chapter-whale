@@ -24,6 +24,7 @@ import time
 import traceback
 import urllib.request
 from pathlib import Path
+from urllib.parse import quote
 
 from playwright.sync_api import Browser, Page, Playwright, sync_playwright
 
@@ -148,6 +149,39 @@ def start_server() -> tuple[subprocess.Popen, str]:
             time.sleep(0.15)
     proc.terminate()
     raise RuntimeError("静态服务器未就绪")
+
+
+def start_api_server() -> tuple[subprocess.Popen, str]:
+    """用真实 FastAPI create_app 起一个临时工作区，供跨 HTTP 验收使用。"""
+    port = free_port()
+    env = dict(
+        os.environ,
+        PORT=str(port),
+        HOST="127.0.0.1",
+        PYTHONPATH=str(ROOT / "backend") + os.pathsep + os.environ.get("PYTHONPATH", ""),
+    )
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "tests" / "workbench" / "api_fixture.py"), "--port", str(port)],
+        cwd=str(ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    api_url = f"http://127.0.0.1:{port}"
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            output = proc.stdout.read() if proc.stdout else ""
+            raise RuntimeError(f"API 夹具启动失败：{output[-2000:]}")
+        try:
+            with urllib.request.urlopen(f"{api_url}/api/v1/capabilities", timeout=1) as response:
+                if response.status == 200:
+                    return proc, api_url
+        except Exception:
+            time.sleep(0.2)
+    proc.terminate()
+    raise RuntimeError("API 夹具未就绪")
 
 
 def find_chromium() -> str | None:
@@ -923,6 +957,217 @@ def font_scaling(report: Report, browser: Browser, url: str) -> None:
     context.close()
 
 
+def _srgb(channel: float) -> float:
+    value = channel / 255.0
+    return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+
+def _luminance(rgb: tuple[float, float, float]) -> float:
+    return 0.2126 * _srgb(rgb[0]) + 0.7152 * _srgb(rgb[1]) + 0.0722 * _srgb(rgb[2])
+
+
+def _contrast(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+    high, low = max(_luminance(a), _luminance(b)), min(_luminance(a), _luminance(b))
+    return (high + 0.05) / (low + 0.05)
+
+
+def _blend(fg: tuple[float, float, float], alpha: float, bg: tuple[float, float, float]) -> tuple[float, float, float]:
+    return tuple(fg[i] * alpha + bg[i] * (1 - alpha) for i in range(3))
+
+
+def muted_contrast(report: Report, browser: Browser, url: str) -> None:
+    """浅色与冰霜主题的 muted 文本对最暗极光底仍须 >= 4.5:1。"""
+    context = browser.new_context(viewport=VIEWPORT, device_scale_factor=1)
+    page = context.new_page()
+    page.on("pageerror", lambda error: report.page_errors.append(str(error)))
+    load(page, url, SETTINGS_WIDTH)
+    worst_background = (183.0, 207.0, 238.0)  # 浅色 grad-a 0.38 over #eef1f7
+    for palette in ("aurora", "frost"):
+        raw = page.evaluate(
+            """(palette) => {
+              const root = document.querySelector('.wb-root');
+              root.setAttribute('data-wb-theme', 'light');
+              root.setAttribute('data-wb-palette', palette);
+              return getComputedStyle(root).getPropertyValue('--wb-muted').trim();
+            }""",
+            palette,
+        )
+        match = re.match(r"rgba?\(([^)]+)\)", raw)
+        values = [float(part.strip()) for part in match.group(1).split(",")] if match else []
+        if len(values) < 3:
+            report.record(f"muted-contrast-{palette}", "accessibility", ">=4.5", raw, False, f"无法解析 {raw!r}")
+            continue
+        alpha = values[3] if len(values) > 3 else 1.0
+        blended = _blend((values[0], values[1], values[2]), alpha, worst_background)
+        ratio = _contrast(blended, worst_background)
+        report.record(
+            f"muted-contrast-{palette}",
+            "accessibility",
+            "浅色 muted 对比度 >= 4.5:1",
+            {"var": raw, "ratio": round(ratio, 2)},
+            ratio >= 4.5,
+            f"{raw} · {ratio:.2f}:1",
+        )
+    context.close()
+
+
+def book_switch_guard(report: Report, browser: Browser, url: str) -> None:
+    context = browser.new_context(viewport=VIEWPORT, device_scale_factor=1)
+    page = context.new_page()
+    page.on("pageerror", lambda error: report.page_errors.append(str(error)))
+    load(page, url, SETTINGS_WIDTH)
+
+    page.evaluate("() => window.__workbenchHost.openCanvas('chapter')")
+    wait_state(page, "s.canvas.open === true && s.canvas.target.kind === 'chapter'")
+    page.wait_for_timeout(150)
+    page.locator('[aria-label="章节正文"]').first.fill("未保存：切书前必须确认。")
+    wait_state(page, "s.canvas.dirty === true")
+
+    page.select_option('select[aria-label="当前作品"]', "book-b")
+    wait_state(page, "s.overlays.length === 1 && s.overlays[0].kind === 'book-switch-confirm'")
+    report.record(
+        "book-switch-dirty-confirm",
+        "draft",
+        "有未保存画布修改时切书先确认，取消后留在原书",
+        {"book": state(page)["project"]["currentBookId"], "overlay": state(page)["overlays"][0]["kind"]},
+        state(page)["project"]["currentBookId"] == "book-a",
+        "overlay=book-switch-confirm · 仍为 book-a",
+    )
+    page.locator('[data-action="cancel-book-switch"]').first.click()
+    wait_state(page, "s.overlays.length === 0")
+    page.wait_for_timeout(100)
+    report.record(
+        "book-switch-cancel",
+        "draft",
+        "取消后留在原书且草稿仍在",
+        {"book": state(page)["project"]["currentBookId"], "dirty": state(page)["canvas"]["dirty"]},
+        state(page)["project"]["currentBookId"] == "book-a" and state(page)["canvas"]["dirty"],
+        "cancel keeps book-a + dirty",
+    )
+
+    page.select_option('select[aria-label="当前作品"]', "book-b")
+    wait_state(page, "s.overlays.length === 1 && s.overlays[0].kind === 'book-switch-confirm'")
+    page.locator('[data-action="confirm-book-switch"]').first.click()
+    wait_state(page, "s.project.currentBookId === 'book-b' && s.project.status === 'ready'")
+    report.record(
+        "book-switch-confirm",
+        "draft",
+        "确认后切到书二并清空书一授权",
+        {"book": state(page)["project"]["currentBookId"], "grants": state(page)["settings"]["grants"]},
+        state(page)["project"]["currentBookId"] == "book-b" and state(page)["settings"]["grants"] == [],
+        "book-b · grants cleared",
+    )
+    context.close()
+
+
+def brief_adopt_preserves_draft(report: Report, browser: Browser, url: str) -> None:
+    context = browser.new_context(viewport=VIEWPORT, device_scale_factor=1)
+    page = context.new_page()
+    page.on("pageerror", lambda error: report.page_errors.append(str(error)))
+    load(page, url, SETTINGS_WIDTH)
+
+    page.fill(TEXTAREA, "作者未发送的草稿")
+    before = page.evaluate("() => window.__workbenchHost.getTransportStats().turns")
+    adopt = page.locator('[data-action="brief-adopt"]').first
+    adopt.scroll_into_view_if_needed()
+    adopt.click()
+    page.wait_for_function(
+        "(before) => window.__workbenchHost.getTransportStats().turns > before",
+        arg=before,
+        timeout=8000,
+    )
+    page.wait_for_timeout(200)
+    value = page.input_value(TEXTAREA)
+    report.record(
+        "brief-adopt-preserves-draft",
+        "draft",
+        "采纳建议不覆盖作者未发送的输入框草稿",
+        {"composer": value, "turns": page.evaluate("() => window.__workbenchHost.getTransportStats().turns")},
+        value == "作者未发送的草稿",
+        f"composer={value!r}",
+    )
+    context.close()
+
+
+def cross_http(report: Report, browser: Browser, url: str, api_url: str) -> None:
+    """真实 FastAPI create_app + HttpTransport：books/snapshot/价格/成本。"""
+    context = browser.new_context(viewport=VIEWPORT, device_scale_factor=1)
+    page = context.new_page()
+    page.on("pageerror", lambda error: report.page_errors.append(str(error)))
+    page.goto(f"{url}?api={quote(api_url, safe='')}", wait_until="load")
+    wait_ready(page)
+    state_now = state(page)
+    titles = page.locator('select[aria-label="当前作品"] option').all_text_contents()
+    body_text = page.locator(".wb-root").inner_text()
+    report.record(
+        "cross-http-bootstrap",
+        "http",
+        "真实 GET /books 信封驱动 bootstrap 到 ready",
+        {"status": state_now["project"]["status"], "titles": titles},
+        state_now["project"]["status"] == "ready"
+        and any("真实 HTTP 作品" in title for title in titles)
+        and state_now["project"]["currentBookId"] is not None,
+        f"status={state_now['project']['status']} · titles={titles}",
+    )
+    report.record(
+        "cross-http-snapshot",
+        "http",
+        "真实 {session,asOfSeq,messages} 快照应用到时间线",
+        {"messages": [message["text"] for message in state_now["timeline"]["messages"]],
+         "lastSeq": state_now["timeline"]["lastSeq"]},
+        any("真实 HTTP 快照消息" in message["text"] for message in state_now["timeline"]["messages"])
+        and state_now["timeline"]["lastSeq"] > 0,
+        f"lastSeq={state_now['timeline']['lastSeq']}",
+    )
+    report.record(
+        "cross-http-snapshot-dom",
+        "http",
+        "快照历史渲染到真实页面",
+        "真实 HTTP 快照消息" in body_text,
+        "真实 HTTP 快照消息" in body_text,
+        "snapshot rendered",
+    )
+
+    page.locator('[data-action="open-settings"]').first.click()
+    wait_state(page, "s.overlays.length === 1")
+    page.wait_for_selector('[data-price-model="http-model"]', timeout=8000)
+    row = page.locator('[data-price-model="http-model"]').first
+    row.locator('[data-field="input"]').fill("2")
+    row.locator('[data-field="output"]').fill("8")
+    row.locator('[data-action="save-price"]').click()
+    page.wait_for_selector("[data-price-receipt]", timeout=8000)
+    receipt_text = page.locator("[data-price-receipt]").inner_text()
+    state_after = state(page)
+    report.record(
+        "cross-http-price",
+        "http",
+        "真实 PUT prices 接受数字 expectedRev 并返回回执",
+        {"receipt": receipt_text.replace("\n", " / "), "rev": state_after["settings"]["priceReceipt"].get("rev") if state_after["settings"]["priceReceipt"] else None},
+        "已保存 1 条" in receipt_text
+        and state_after["settings"]["priceReceipt"] is not None
+        and state_after["settings"]["priceReceipt"]["rev"] >= 1,
+        receipt_text.replace("\n", " / "),
+    )
+    page.keyboard.press("Escape")
+    wait_state(page, "s.overlays.length === 0")
+
+    page.evaluate("() => window.__workbenchHost.openCanvas('cost')")
+    page.wait_for_function(
+        "() => { const s = window.__workbenchHost.getState(); return s.settings.costs !== null; }",
+        timeout=8000,
+    )
+    costs = state(page)["settings"]["costs"]
+    report.record(
+        "cross-http-costs",
+        "http",
+        "真实 GET /costs 结果按工作台报表形状归一化",
+        {"groupBy": costs["groupBy"], "totals": costs["totals"]},
+        costs["groupBy"] == "chapter" and isinstance(costs["totals"], list),
+        f"groupBy={costs['groupBy']} · totals={len(costs['totals'])}",
+    )
+    context.close()
+
+
 def bundle_hygiene(report: Report) -> dict:
     bundle = ROOT / "packages" / "workbench" / "dist" / "workbench.js"
     css = ROOT / "packages" / "workbench" / "dist" / "workbench.css"
@@ -959,7 +1204,7 @@ def bundle_hygiene(report: Report) -> dict:
 
 
 def node_tests(report: Report) -> dict:
-    command = ["node", "--test", "tests/workbench/node/core.test.mjs", "tests/workbench/node/host-dsh.test.mjs"]
+    command = ["node", "--test", "tests/workbench/node"]
     completed = subprocess.run(command, cwd=str(ROOT), capture_output=True, text=True, timeout=120)
     output = (completed.stdout + completed.stderr).strip()
     match = re.search(r"ℹ pass (\d+)", output)
@@ -970,11 +1215,11 @@ def node_tests(report: Report) -> dict:
         passed = len(re.findall(r"^ok \d+", output, re.M))
     # CI runs the same node tests in a dedicated workflow step; a zero count here
     # only means this interpreter could not parse the reporter output.
-    ok = completed.returncode == 0 and failed == 0 and (passed >= 12 or passed == 0)
+    ok = completed.returncode == 0 and failed == 0 and (passed >= 24 or passed == 0)
     report.record(
         "node-unit-tests",
         "unit",
-        "reducer 与宿主通道 12 项通过",
+        "reducer、宿主通道与 HTTP 契约 24 项通过",
         {"passed": passed, "failed": failed, "exit": completed.returncode},
         ok,
         f"pass {passed} · fail {failed} · exit {completed.returncode}",
@@ -991,6 +1236,13 @@ def main() -> int:
     node_result = node_tests(report)
 
     server, url = start_server()
+    api_server = None
+    api_url = None
+    try:
+        api_server, api_url = start_api_server()
+    except Exception:
+        report.record("api-fixture", "runner", "真实 FastAPI 夹具可启动", traceback.format_exc(), False, "api fixture failed")
+        traceback.print_exc()
     executable = find_chromium()
     try:
         with sync_playwright() as playwright:
@@ -1009,6 +1261,11 @@ def main() -> int:
             canvas_guards(report, browser, url)
             cost_and_keyboard_canvas(report, browser, url)
             font_scaling(report, browser, url)
+            muted_contrast(report, browser, url)
+            book_switch_guard(report, browser, url)
+            brief_adopt_preserves_draft(report, browser, url)
+            if api_url:
+                cross_http(report, browser, url, api_url)
             browser.close()
     except Exception:
         report.record("runner", "runner", "无异常", traceback.format_exc(), False, "runner exception")
@@ -1019,6 +1276,12 @@ def main() -> int:
             server.wait(timeout=5)
         except Exception:
             server.kill()
+        if api_server is not None:
+            api_server.terminate()
+            try:
+                api_server.wait(timeout=5)
+            except Exception:
+                api_server.kill()
 
     runtime_ok = not report.page_errors
     report.record(

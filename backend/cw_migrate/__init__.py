@@ -176,3 +176,23 @@ def dedupe_records(rows: Iterable[Dict[str, Any]], keys: tuple[str, ...]) -> Lis
 
 def utc_stamp() -> str:
     return iso_utc()
+
+
+def resolve_generation(workspace: os.PathLike[str] | str, generation: Optional[str] = None):
+    """Resolve the active (or named) generation through the one shared layout.
+
+    Re-exported here so the application bootstrap can import a single resolver
+    from ``cw_migrate`` rather than rebuilding ``.chapterwhale`` paths locally.
+    """
+
+    from .cutover import resolve_generation as _resolve_generation
+
+    return _resolve_generation(workspace, generation)
+
+
+def generation_layout(workspace: os.PathLike[str] | str):
+    """Return ``(generations_dir, current.json path)`` for a workspace."""
+
+    from .cutover import generation_layout as _generation_layout
+
+    return _generation_layout(workspace)

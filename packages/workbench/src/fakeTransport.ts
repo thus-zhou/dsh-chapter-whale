@@ -121,6 +121,7 @@ export class FakeTransport implements WorkbenchTransport {
   private heldResolvers: Array<() => void> = [];
   private counter = 0;
   private priceRev = 1;
+  private readonly modelPriceRevs = new Map<string, number>();
   private chapterVersion = 1;
 
   readonly stats = {
@@ -147,6 +148,11 @@ export class FakeTransport implements WorkbenchTransport {
         lastSeq: seed.snapshot.asOfSeq,
       });
       if (seed.session.bookId) this.sessionByBook.set(seed.session.bookId, clone(seed.session));
+    }
+    for (const provider of this.world.capabilities.pricing.providers) {
+      for (const model of provider.models) {
+        this.modelPriceRevs.set(`${provider.providerId}:${model.modelId}`, model.priceRev ?? (model.hasPriceHistory ? 1 : 0));
+      }
     }
   }
 
@@ -642,15 +648,29 @@ export class FakeTransport implements WorkbenchTransport {
         opId: input.opId,
       });
     }
+    const key = `${providerId}:${input.modelId}`;
+    const current = this.modelPriceRevs.get(key) ?? 0;
+    if (input.expectedRev !== current) {
+      throw new WorkbenchApiError({
+        code: 'revision_conflict',
+        message: '价目版本已变化，请刷新后再保存',
+        retryable: false,
+        details: { expectedRev: input.expectedRev, currentRev: current },
+        opId: input.opId,
+      });
+    }
     this.priceRev += 1;
+    const rev = current + 1;
+    this.modelPriceRevs.set(key, rev);
     this.stats.priceSaves += 1;
     model.hasPriceHistory = true;
+    model.priceRev = rev;
     const receipt = this.world.priceReceipt;
     return {
       priceId: `price-${providerId}-${input.modelId}-${this.priceRev}`,
       providerId,
       modelId: input.modelId,
-      rev: this.priceRev,
+      rev,
       saved: receipt.saved,
       backfilled: receipt.backfilled,
       missing: receipt.missing,

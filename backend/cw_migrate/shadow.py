@@ -1,17 +1,21 @@
 """Shadow migration into a new generation.
 
-Layout (until the P6 cut-over owns the live pointer)::
+Layout (the single layout shared with :mod:`cw_migrate.cutover`)::
 
-    <destination>/current.json
-    <destination>/generations/G1/workspace.sqlite3
-    <destination>/generations/G1/books/<bookId>/book.sqlite3
-    <destination>/generations/G1/objects/<sha256>
+    <destination>/.chapterwhale/current.json
+    <destination>/.chapterwhale/generations/G1/workspace.sqlite3
+    <destination>/.chapterwhale/generations/G1/books/<bookId>/book.sqlite3
+    <destination>/.chapterwhale/generations/G1/objects/<sha256>
 
 Every write is idempotent by source digest plus natural key.  A migration
 journal records each step and checkpoint, so an injected interruption at any
 checkpoint can be resumed without duplicating a chapter, resource, fact, job,
 cost, receipt or alias.  Imported scheduler jobs are always stored with
 ``runnable=0``; the migration never makes an old task executable.
+
+A run that imports no books (or that has a hard inventory problem) fails
+before writing anything: the live pointer is never advanced to a generation
+that does not contain the author's work.
 """
 
 from __future__ import annotations
@@ -44,6 +48,7 @@ from . import (
     utc_stamp,
 )
 from . import backup, inventory, legacy
+from .cutover import generation_layout, validate_generation_id
 
 WORKSPACE_SCHEMA = 1
 BOOK_SCHEMA = 1
@@ -221,7 +226,8 @@ def _interrupt(point: str) -> None:
 
 
 def generation_root(destination: Path, generation: str) -> Path:
-    return destination / "generations" / generation
+    generations, _marker = generation_layout(destination)
+    return generations / validate_generation_id(generation)
 
 
 def _journal(db: Database, migration_id: str, step: str, status: str, checkpoint: str = "", detail: Any = None) -> None:
@@ -242,13 +248,24 @@ def _step_done(db: Database, migration_id: str, step: str) -> bool:
     return bool(row and row[0] == "done")
 
 
-def _put_object(objects_root: Path, data: bytes) -> Tuple[str, str]:
+def _put_object(objects_root: Path, data: bytes, *, sensitive: bool = False) -> Tuple[str, str]:
     digest = sha256_bytes(data)
     rel = f"objects/{digest[:2]}/{digest}"
     target = objects_root.parent / rel
+    mode = 0o600 if sensitive else 0o644
     if target.is_file() and target.stat().st_size == len(data):
+        if sensitive:
+            try:
+                os.chmod(target, mode)
+            except OSError:
+                pass
         return digest, rel
-    atomic_write_bytes(target, data)
+    atomic_write_bytes(target, data, mode=mode)
+    if sensitive:
+        try:
+            os.chmod(target.parent, 0o700)
+        except OSError:
+            pass
     return digest, rel
 
 
@@ -608,7 +625,9 @@ def _import_accounts(wdb: Database, plan: inventory.Plan, gen_root: Path) -> Dic
                 continue
             source = Path(account["statePath"])
             raw = source.read_bytes()
-            digest, object_rel = _put_object(gen_root / "objects", raw)
+            # Credential ciphertext is owner-only in the shadow tree too; the
+            # legacy workspace stored it 0600 and the copy must not widen it.
+            digest, object_rel = _put_object(gen_root / "objects", raw, sensitive=True)
             wdb.execute(
                 "INSERT INTO accounts(account_id, state_path, cipher_sha256, length, object_path, source_digest) "
                 "VALUES (?,?,?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET state_path=excluded.state_path, "
@@ -691,7 +710,23 @@ def _import_receipts(wdb: Database, plan: inventory.Plan) -> Dict[str, Any]:
             )
             imported += 1
         manifest = legacy.try_read_json(plan.workspace / legacy.MANIFEST_RELATIVE) or {}
-        for key, record in (manifest.get("books") or {}).items():
+        books_doc = manifest.get("books") if isinstance(manifest, dict) else None
+        if books_doc is None:
+            books_doc = {}
+        if not isinstance(books_doc, dict):
+            # A corrupt or malicious manifest.json must not abort the whole
+            # generation after other steps were journalled done: record the
+            # shape problem and keep importing everything else.
+            wdb.execute(
+                "INSERT OR IGNORE INTO unresolved(code, path, detail) VALUES (?,?,?)",
+                (
+                    "manifest_books_not_object",
+                    str(plan.workspace / legacy.MANIFEST_RELATIVE),
+                    type(books_doc).__name__,
+                ),
+            )
+            books_doc = {}
+        for key, record in books_doc.items():
             body = canonical_json(record)
             digest = sha256_text(body)
             project = record.get("project") if isinstance(record, dict) else None
@@ -752,6 +787,8 @@ def write_current(
     books: Sequence[Dict[str, str]],
     fence: str,
 ) -> Dict[str, Any]:
+    validate_generation_id(generation)
+    _generations, marker = generation_layout(destination)
     payload = {
         "schema": 1,
         "generation": generation,
@@ -761,16 +798,16 @@ def write_current(
         "books": sorted(books, key=lambda row: row["bookId"]),
         "writtenAt": utc_stamp(),
     }
-    atomic_write_json(destination / "current.json", payload)
+    atomic_write_json(marker, payload)
     return payload
 
 
 def read_current(destination: Path) -> Optional[Dict[str, Any]]:
-    path = destination / "current.json"
-    if not path.is_file():
+    _generations, marker = generation_layout(destination)
+    if not marker.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -788,16 +825,37 @@ def _shadow_manifest(plan: inventory.Plan, generation: str, counts: Dict[str, An
     }
 
 
+def _merge_unresolved(*groups: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    merged: List[Dict[str, Any]] = []
+    seen = set()
+    for group in groups:
+        for row in group:
+            if not isinstance(row, dict):
+                continue
+            marker = (
+                str(row.get("code") or ""),
+                str(row.get("path") or ""),
+                str(row.get("detail") or ""),
+            )
+            if marker in seen:
+                continue
+            seen.add(marker)
+            merged.append({"code": marker[0], "path": marker[1], "detail": marker[2]})
+    return merged
+
+
 def _result_from_db(
     plan: inventory.Plan,
     gen_root: Path,
     migration_id: str,
     state: str,
     *,
+    generation: str,
     unresolved: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     counts: Dict[str, Any] = {}
     db = Database(gen_root / "workspace.sqlite3")
+    database_unresolved: List[Dict[str, Any]] = []
     try:
         for book in plan.books:
             book_db_path = gen_root / "books" / book.book_id / "book.sqlite3"
@@ -809,9 +867,16 @@ def _result_from_db(
                 counts[book.book_id] = _book_counts(bdb)
             finally:
                 bdb.close()
+        try:
+            database_unresolved = [
+                {"code": str(row[0]), "path": str(row[1]), "detail": str(row[2])}
+                for row in db.execute("SELECT code, path, detail FROM unresolved ORDER BY code, path, detail")
+            ]
+        except Exception:
+            database_unresolved = []
     finally:
         db.close()
-    manifest = _shadow_manifest(plan, "G1", counts)
+    manifest = _shadow_manifest(plan, generation, counts)
     digest = sha256_text(canonical_json(manifest))
     result = empty_result(
         fingerprint=str(plan.fingerprint), migration_id=migration_id, manifest_hash=digest
@@ -823,16 +888,16 @@ def _result_from_db(
         row.update({key: value for key, value in (counts.get(book.book_id) or {}).items() if isinstance(value, int)})
         rows.append(row)
     result["bookResults"] = rows
-    result["unresolved"] = list(plan.unresolved) + list(unresolved or [])
+    result["unresolved"] = _merge_unresolved(plan.unresolved, database_unresolved, unresolved or [])
     result["excludedByReason"] = inventory.excluded_counts(plan)
     result["shadow"] = {
-        "generation": "G1",
+        "generation": generation,
         "path": str(gen_root),
         "workspaceDatabase": str(gen_root / "workspace.sqlite3"),
         "objects": sum(1 for _ in (gen_root / "objects").rglob("*") if _.is_file())
         if (gen_root / "objects").is_dir()
         else 0,
-        "pointer": str(gen_root.parent.parent / "current.json"),
+        "pointer": str(generation_layout(gen_root.parent.parent.parent)[1]),
     }
     return result
 
@@ -842,10 +907,43 @@ def run_shadow(
     destination: os.PathLike[str] | str,
     *,
     generation: str = "G1",
+    allow_empty: bool = False,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     workspace_path = ensure_absolute(workspace, label="--workspace")
     destination_path = ensure_absolute(destination, label="--destination")
     plan = inventory.build_plan(workspace_path)
+    migration_id = stable_token(
+        "migrate", plan.workspace_id, plan.fingerprint.shape_id, plan.source_signature, length=24
+    )
+    fence = stable_token("fence", migration_id, generation, plan.source_signature)
+    blocking = [
+        problem
+        for problem in plan.hard_problems
+        if not (allow_empty and problem.get("code") == "no_books")
+    ]
+    if not plan.books and not allow_empty:
+        if not any(problem.get("code") == "no_books" for problem in blocking):
+            blocking.append(
+                {"code": "no_books", "path": str(plan.workspace), "detail": ""}
+            )
+    if allow_empty:
+        plan.unresolved = [
+            row for row in plan.unresolved if row.get("code") != "no_books"
+        ]
+    if blocking:
+        result = empty_result(
+            fingerprint=str(plan.fingerprint), migration_id=migration_id, manifest_hash=""
+        )
+        result["state"] = "failed"
+        result["bookResults"] = [plan.book_result(book) for book in plan.books]
+        result["unresolved"] = list(plan.unresolved) + blocking
+        result["excludedByReason"] = inventory.excluded_counts(plan)
+        result["shadow"] = {
+            "generation": generation,
+            "written": False,
+            "pointer": str(generation_layout(destination_path)[1]),
+        }
+        return normalize_result(result), {"hardProblems": blocking, "written": False}
     backup._assert_destination(workspace_path, destination_path, plan.books)
     gen_root = generation_root(destination_path, generation)
     if destination_path.exists() and not destination_path.is_dir():
@@ -853,6 +951,16 @@ def run_shadow(
     destination_path.mkdir(parents=True, exist_ok=True)
     gen_root.mkdir(parents=True, exist_ok=True)
     (gen_root / "objects").mkdir(parents=True, exist_ok=True)
+    (gen_root / "books").mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        gen_root / "generation.json",
+        {
+            "generationId": generation,
+            "createdUtc": utc_stamp(),
+            "state": "preparing",
+            "allowEmpty": allow_empty,
+        },
+    )
 
     migration_id = stable_token(
         "migrate", plan.workspace_id, plan.fingerprint.shape_id, plan.source_signature, length=24
@@ -962,6 +1070,15 @@ def run_shadow(
             wdb.execute(
                 "INSERT INTO migration_meta(key, value) VALUES ('state', 'complete') ON CONFLICT(key) DO UPDATE SET value=excluded.value"
             )
+        atomic_write_json(
+            gen_root / "generation.json",
+            {
+                "generationId": generation,
+                "createdUtc": utc_stamp(),
+                "state": "shadow-complete",
+                "allowEmpty": allow_empty,
+            },
+        )
     except MigrationInterrupted:
         try:
             with wdb.tx():
@@ -975,7 +1092,9 @@ def run_shadow(
     finally:
         wdb.close()
 
-    result = _result_from_db(plan, gen_root, migration_id, "shadow-complete")
+    result = _result_from_db(
+        plan, gen_root, migration_id, "shadow-complete", generation=generation
+    )
     shadow_manifest = _shadow_manifest(plan, generation, {
         row["bookId"]: {key: row[key] for key in ("chapters", "resources", "facts", "drafts", "annotations")}
         for row in result["bookResults"]

@@ -114,6 +114,9 @@ class Registry:
                 self._state[name].state = "skipped"
                 self._state[name].reason = f"platform {self.platform} unsupported"
                 result.skipped[name] = self._state[name].reason
+                for capability in plugin.spec.provides:
+                    if self._provided.get(capability) == name:
+                        self._provided.pop(capability, None)
                 continue
             missing_optional = [
                 dep for dep in plugin.spec.optional if dep not in self._plugins or self._state[dep].state != "started"
@@ -124,6 +127,9 @@ class Registry:
                 self._state[name].state = "failed"
                 self._state[name].reason = f"{type(exc).__name__}: {exc}"
                 result.failed[name] = self._state[name].reason
+                for capability in plugin.spec.provides:
+                    if self._provided.get(capability) == name:
+                        self._provided.pop(capability, None)
                 for started in reversed(self._started):
                     try:
                         self._plugins[started].stop(ctx)
@@ -145,8 +151,10 @@ class Registry:
         for name in reversed(self._started):
             try:
                 self._plugins[name].stop(ctx)
-            finally:
                 self._state[name].state = "stopped"
+            except Exception as exc:  # noqa: BLE001 - one failing plugin must not strand the rest
+                self._state[name].state = "stop_failed"
+                self._state[name].reason = f"{type(exc).__name__}: {exc}"
         self._started.clear()
 
     def state(self, plugin_id: str) -> PluginState:

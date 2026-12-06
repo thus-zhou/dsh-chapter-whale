@@ -91,7 +91,8 @@ export type OverlayState =
   | { kind: 'settings'; tab: SettingsTab }
   | { kind: 'revoke-confirm'; grantId: string; grantLabel: string }
   | { kind: 'canvas-open-confirm'; target: CanvasTarget }
-  | { kind: 'canvas-close-confirm' };
+  | { kind: 'canvas-close-confirm' }
+  | { kind: 'book-switch-confirm'; bookId: string };
 
 export interface Notice {
   id: string;
@@ -443,6 +444,18 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
         overlays: [],
         layout: { ...state.layout, slot: 'chat' },
         unreadBriefs: 0,
+        settings: {
+          ...state.settings,
+          grants: [],
+          grantsLoading: false,
+          grantsError: null,
+          revokingGrantId: null,
+          costs: null,
+          costsLoading: false,
+          costsError: null,
+          priceReceipt: null,
+          priceError: null,
+        },
       };
     }
 
@@ -459,21 +472,26 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
     case 'SNAPSHOT': {
       if (!isMetaCurrent(state, action.meta)) return state;
       const snapshot = action.snapshot;
-      if (snapshot.sessionId !== state.project.sessionId) return state;
+      if (snapshot.sessionId && snapshot.sessionId !== state.project.sessionId) return state;
       const approvals: Record<string, ApprovalDTO> = {};
-      for (const approval of snapshot.approvals) approvals[approval.approvalId] = approval;
+      for (const approval of snapshot.approvals ?? []) approvals[approval.approvalId] = approval;
       return {
         ...state,
-        project: { ...state.project, sessionRev: snapshot.sessionRev, status: 'ready', error: null },
+        project: {
+          ...state.project,
+          sessionRev: snapshot.sessionRev ?? state.project.sessionRev,
+          status: 'ready',
+          error: null,
+        },
         timeline: {
-          messages: snapshot.messages,
-          lastSeq: snapshot.asOfSeq,
+          messages: snapshot.messages ?? [],
+          lastSeq: snapshot.asOfSeq ?? state.timeline.lastSeq,
           loadState: 'ready',
           error: null,
         },
-        activeRun: { run: snapshot.run, steps: {}, usage: null },
+        activeRun: { run: snapshot.run ?? null, steps: {}, usage: null },
         approvals,
-        canvasResources: { ...state.canvasResources, ...snapshot.resources },
+        canvasResources: { ...state.canvasResources, ...(snapshot.resources ?? {}) },
       };
     }
 
@@ -1048,6 +1066,7 @@ export function errorText(error: WorkbenchApiError | ApiErrorEnvelope | string):
     stale_approval: '审批或策略版本已变化，请刷新后重试。',
     forbidden: '当前通道无权执行该操作。',
     resync_required: '会话事件游标已过期，正在按快照重建。',
+    contract_mismatch: '服务端返回的数据结构不符合 v1 契约，请更新宿主或服务端。',
     capability_unavailable: '宿主能力暂不可用，请检查模型或搜索连接。',
     needs_login: '账号登录已失效，请重新登录。',
     budget_exceeded: '预算已用尽，请调整预算或范围。',
@@ -1055,6 +1074,8 @@ export function errorText(error: WorkbenchApiError | ApiErrorEnvelope | string):
     revision_conflict: '版本已变化，请刷新后再操作。',
     needs_reconciliation: '外部效果待核验，请勿重复提交。',
   };
+  // 鉴权引导失败时保留传输层的明确原因，不要把 403 折叠成泛化文案。
+  if (code === 'forbidden' && message.includes('作者会话令牌')) return message;
   return map[code] ?? message;
 }
 

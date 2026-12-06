@@ -67,12 +67,25 @@ def run_restore(
     destination: os.PathLike[str] | str,
     *,
     passphrase_file: Optional[os.PathLike[str] | str] = None,
+    workspace: Optional[os.PathLike[str] | str] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     backup_path = ensure_absolute(backup_dir, label="--backup")
     destination_path = ensure_absolute(destination, label="--destination")
     manifest = backup.load_manifest(backup_path)
     backup.verify_manifest(backup_path, manifest)
     source_workspace = Path(str(manifest.get("workspace") or ""))
+    if workspace is not None:
+        # The drill only proves recovery for the workspace the backup was
+        # taken from; a mismatched --workspace must fail loudly.
+        expected = real(Path(os.path.expanduser(str(workspace))))
+        recorded = real(source_workspace) if str(source_workspace) else None
+        if recorded is None:
+            raise RestoreError("backup manifest does not record a workspace")
+        if expected != recorded:
+            raise RestoreError(
+                "restore --workspace does not match the backup",
+                details={"manifest": str(recorded), "requested": str(expected)},
+            )
     _check_destination(destination_path, source_workspace, backup_path)
 
     key = None

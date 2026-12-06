@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from cw_core.errors import CwError
+from cw_core.errors import Conflict, CwError
 
 
 class JobRunner:
@@ -13,6 +13,7 @@ class JobRunner:
 
     def tick(self, *, owner: str = "worker:local", limit: int = 1) -> List[Dict[str, Any]]:
         self.app.jobs.release_expired()
+        self._reconcile_author_grants()
         results: List[Dict[str, Any]] = []
         jobs = self.app.db.query("SELECT job_id FROM jobs WHERE enabled=1 ORDER BY created_utc")
         for row in jobs:
@@ -26,8 +27,59 @@ class JobRunner:
             results.append(self._run_slot(slot, owner))
         return results
 
+    def _complete(self, slot: Dict[str, Any], state: str) -> str:
+        try:
+            self.app.jobs.complete(slot["slotId"], state, fence=slot["fence"])
+        except Conflict:
+            return "stale_fence"
+        return state
+
+    def _reconcile_author_grants(self) -> None:
+        """Finish slots whose paused run was resumed and completed by the author."""
+        rows = self.app.db.query("SELECT * FROM job_slots WHERE state='needs_author_grant'")
+        for row in rows:
+            slot = self.app.jobs.slot(row["slot_id"])
+            run_state = self.app.jobs.run_state_for_slot(slot["slotId"])
+            if run_state == "completed":
+                self._complete(slot, "done")
+            elif run_state in ("failed", "cancelled"):
+                self._complete(slot, "failed")
+            elif run_state == "needs_reconciliation":
+                self._complete(slot, "needs_reconciliation")
+
+    def _materialize_grants(self, job: Dict[str, Any]) -> None:
+        """Apply a job's declared grants to the grant store (idempotently)."""
+        grants = job.get("grants") or []
+        if not grants:
+            return
+        # Match the scope shape the agent loop builds for a tool call; a grant
+        # carrying an extra key (workspacePath) fails closed instead of matching.
+        base_scope = {key: value for key, value in self.app._scope(job["bookId"]).items()
+                      if key != "workspacePath"}
+        for index, grant in enumerate(grants):
+            tool_pattern = grant.get("toolPattern") or grant.get("tool")
+            if not tool_pattern:
+                continue
+            grant_id = f"gr_{job['jobId']}_{index}"
+            if self.app.db.one("SELECT 1 FROM grants WHERE grant_id=?", (grant_id,)):
+                continue
+            scope = dict(base_scope)
+            extra = grant.get("scope")
+            if isinstance(extra, dict):
+                scope.update(extra)
+            scope["bookId"] = job["bookId"]
+            self.app.grants.add(
+                subject=job["principalId"], tool_pattern=tool_pattern,
+                risk_ceiling=int(grant.get("riskCeiling", grant.get("risk", 2))),
+                scope=scope, constraints=grant.get("constraints"),
+                uses_remaining=grant.get("usesRemaining", grant.get("uses")),
+                policy_rev=job["revision"], grant_id=grant_id,
+                family="job",
+            )
+
     def _run_slot(self, slot: Dict[str, Any], owner: str) -> Dict[str, Any]:
         job = self.app.jobs.job(slot["jobId"])
+        self._materialize_grants(job)
         session_id = self._session_for(job)
         try:
             response = self.app.submit_turn(
@@ -35,31 +87,52 @@ class JobRunner:
                 run_mode="background", subject=job["principalId"], client_message_id=f"job-{slot['slotId']}",
             )
         except CwError as exc:
-            self.app.jobs.complete(slot["slotId"], "failed", fence=slot["fence"])
-            return {"slotId": slot["slotId"], "state": "failed", "error": exc.to_dict()}
+            state = self._complete(slot, "failed")
+            return {"slotId": slot["slotId"], "state": state, "error": exc.to_dict()}
+        if response.get("deduped"):
+            run_state = self.app.jobs.run_state_for_slot(slot["slotId"])
+            if run_state == "completed":
+                final = self._complete(slot, "done")
+            elif run_state in ("failed", "cancelled"):
+                final = self._complete(slot, "failed")
+            elif run_state == "needs_reconciliation":
+                final = self._complete(slot, "needs_reconciliation")
+            elif run_state is None:
+                self.app.jobs.requeue(slot["slotId"], fence=slot["fence"])
+                final = "error"
+            else:
+                # The original run is still alive; leave the slot leased so a
+                # second worker cannot run the same turn.
+                self.app.jobs.extend_lease(slot["slotId"], slot["fence"], seconds=300)
+                final = "already_running"
+            return {"slotId": slot["slotId"], "runId": response.get("runId"), "state": final}
         state = response.get("state")
         if state == "completed":
-            self.app.jobs.complete(slot["slotId"], "done", fence=slot["fence"])
-            final = "done"
+            final = self._complete(slot, "done")
         elif state == "awaiting_approval":
-            self.app.jobs.complete(slot["slotId"], "failed", fence=slot["fence"])
-            final = "needs_author_grant"
+            final = self._complete(slot, "needs_author_grant")
         elif state == "needs_reconciliation":
-            self.app.jobs.complete(slot["slotId"], "needs_reconciliation", fence=slot["fence"])
-            final = "needs_reconciliation"
+            final = self._complete(slot, "needs_reconciliation")
+        elif state is None:
+            # A response without state is a protocol error, not a failed run:
+            # give the slot back instead of burning the occurrence.
+            self.app.jobs.requeue(slot["slotId"], fence=slot["fence"])
+            final = "error"
         else:
-            self.app.jobs.complete(slot["slotId"], "failed", fence=slot["fence"])
-            final = state or "failed"
+            final = self._complete(slot, "failed")
         return {"slotId": slot["slotId"], "runId": response.get("runId"), "state": final}
 
     def _session_for(self, job: Dict[str, Any]) -> str:
+        # One session per (book, job) so concurrent background turns never
+        # interleave in the same conversation.
+        label = f"job:{job['jobId']}"
         row = self.app.db.one(
-            "SELECT session_id FROM sessions WHERE book_id=? AND label='jobs' ORDER BY created_utc LIMIT 1",
-            (job["bookId"],),
+            "SELECT session_id FROM sessions WHERE book_id=? AND label=? ORDER BY created_utc LIMIT 1",
+            (job["bookId"], label),
         )
         if row:
             return row["session_id"]
-        return self.app.create_session(book_id=job["bookId"], label="jobs")["sessionId"]
+        return self.app.create_session(book_id=job["bookId"], label=label)["sessionId"]
 
     def _instruction(self, job: Dict[str, Any]) -> str:
         if job["kind"] == "daily_write":

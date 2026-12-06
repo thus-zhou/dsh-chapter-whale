@@ -13,6 +13,7 @@ export type { FakeWorld, FakeTurnScript, FakeTransportOptions } from './fakeTran
 export { WorkbenchStore, layoutModeFor } from './store';
 export type { WorkbenchStoreOptions } from './store';
 export { HttpTransport, WorkbenchApiError, extractSseFrames, decodeEventFrame } from './transport';
+export { parseLegacyLink, targetFromLegacy, legacyLinkNotice } from './legacyLinks';
 export { initialState, reducer } from './reducer';
 export type { WorkbenchState, Action, LocalDraft } from './reducer';
 export * from './types';

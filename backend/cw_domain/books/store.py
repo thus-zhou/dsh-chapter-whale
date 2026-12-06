@@ -6,10 +6,11 @@ import hashlib
 import json
 import os
 import sqlite3
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from cw_core.errors import Conflict, IdempotencyConflict, Invalid, NotFound, RevisionConflict
+from cw_core.errors import IdempotencyConflict, Invalid, NotFound, RevisionConflict
 from cw_core.ids import new_id
 from cw_core.timeutil import iso_utc
 
@@ -96,10 +97,24 @@ CREATE TABLE outbox (
 """,
 }
 
+PATH_SEPARATORS = ("/", "\\", "\x00")
+MAX_TITLE_CHARS = 120
+
 
 def _digest(payload: Any) -> str:
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
                                      separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def sanitize_title(title: Optional[str]) -> str:
+    """Make a chapter title safe for a file name; never returns an empty name."""
+    text = (title or "").strip()
+    for separator in PATH_SEPARATORS:
+        text = text.replace(separator, "／")
+    text = " ".join(text.split())
+    if not text:
+        raise Invalid("chapter title must not be empty")
+    return text[:MAX_TITLE_CHARS]
 
 
 class BookStore:
@@ -114,12 +129,14 @@ class BookStore:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA busy_timeout=5000")
         self._migrate()
         row = self.meta("book_id")
         if row is None:
             self.set_meta("book_id", book_id or new_id("bk"))
             self.set_meta("title", title or self.root.name)
         self.book_id = self.meta("book_id")
+        self.repair_visible()
 
     def _migrate(self) -> None:
         current = int(self.db.execute("PRAGMA user_version").fetchone()[0])
@@ -161,6 +178,7 @@ class BookStore:
     # -- chapters ---------------------------------------------------------
     def add_chapter(self, *, number: int, title: str, text: str = "", author: str = "author") -> Dict[str, Any]:
         chapter_id = new_id("ch")
+        title = sanitize_title(title)
         now = iso_utc(self.clock.now())
         with self.tx():
             self.db.execute("INSERT INTO chapters (chapter_id, number, title, current_version_id, revision,"
@@ -221,6 +239,29 @@ class BookStore:
         return self.read_version(chapter["currentVersionId"])
 
     # -- commit -----------------------------------------------------------
+    def _write_object(self, object_path: Path, text: str) -> None:
+        if object_path.exists():
+            return
+        fd, tmp_name = tempfile.mkstemp(prefix=f"{object_path.stem}.", suffix=".tmp", dir=str(self.objects))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.replace(tmp_name, object_path)
+            except FileNotFoundError:
+                # A concurrent writer of the same content may have renamed the
+                # object first; the content-addressed object already exists.
+                if not object_path.exists():
+                    raise
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+
     def commit(
         self,
         chapter_id: str,
@@ -235,71 +276,111 @@ class BookStore:
         status: str = "draft",
         update_visible: bool = True,
     ) -> Dict[str, Any]:
+        if title is not None:
+            title = sanitize_title(title)
         request = {"chapterId": chapter_id, "expectedVersionId": expected_version_id,
                    "draftEpoch": int(draft_epoch), "text": text,
                    "patch": patch.to_dict() if hasattr(patch, "to_dict") else patch,
                    "title": title, "opId": op_id}
         digest = _digest(request)
-        existing = self.db.execute("SELECT * FROM operations WHERE op_id=?", (op_id,)).fetchone()
-        if existing:
-            if existing["request_digest"] != digest:
-                raise IdempotencyConflict("opId reused with different content")
-            return json.loads(existing["result_json"])
-        chapter = self.chapter(chapter_id)
-        if chapter["currentVersionId"] != expected_version_id:
-            raise RevisionConflict(
-                "chapter changed since the draft was based on",
-                details={"currentVersionId": chapter["currentVersionId"],
-                         "expectedVersionId": expected_version_id},
-            )
-        base_text = ""
-        if chapter["currentVersionId"]:
-            base_text = self.read_version(chapter["currentVersionId"])
-        if patch is not None:
-            from . import patches
-
-            new_text = patches.apply_patch(base_text, patch)
-        elif text is not None:
-            new_text = text
-        else:
-            raise Invalid("commit requires text or patch")
-        if new_text == base_text and chapter["currentVersionId"]:
-            raise Invalid("no changes to commit", code="empty_commit")
-        sha = hashlib.sha256(new_text.encode("utf-8")).hexdigest()
-        object_path = self.objects / f"{sha}.md"
-        if not object_path.exists():
-            tmp = object_path.with_suffix(".tmp")
-            with open(tmp, "w", encoding="utf-8", newline="") as handle:
-                handle.write(new_text)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, object_path)
-        seq = int(self.db.execute("SELECT COALESCE(MAX(seq),0)+1 FROM versions WHERE chapter_id=?",
-                                  (chapter_id,)).fetchone()[0])
-        version_id = new_id("ver")
-        now = iso_utc(self.clock.now())
-        pending = []
+        chapter_title = ""
+        result: Dict[str, Any] = {}
+        new_text = ""
         with self.tx():
-            self.db.execute(
-                "INSERT INTO versions (version_id, chapter_id, seq, body_sha256, object_path, title,"
-                " created_utc, author, parent_version_id, status) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (version_id, chapter_id, seq, sha, str(object_path), title or chapter["title"], now,
-                 author, chapter["currentVersionId"], status),
+            # Everything from the op lookup through the chapter update happens
+            # under one BEGIN IMMEDIATE lock, so two writers that started from
+            # the same base cannot both commit.
+            existing = self.db.execute("SELECT * FROM operations WHERE op_id=?", (op_id,)).fetchone()
+            if existing:
+                if existing["request_digest"] != digest:
+                    raise IdempotencyConflict("opId reused with different content")
+                return json.loads(existing["result_json"])
+            chapter_row = self.db.execute("SELECT * FROM chapters WHERE chapter_id=?",
+                                          (chapter_id,)).fetchone()
+            if chapter_row is None:
+                raise NotFound(f"chapter {chapter_id} not found")
+            current_version_id = chapter_row["current_version_id"]
+            chapter_title = chapter_row["title"]
+            if current_version_id != expected_version_id:
+                raise RevisionConflict(
+                    "chapter changed since the draft was based on",
+                    details={"currentVersionId": current_version_id,
+                             "expectedVersionId": expected_version_id},
+                )
+            base_text = ""
+            if current_version_id:
+                base_text = self.read_version(current_version_id)
+            if patch is not None:
+                from . import patches
+
+                patch_data = patch.to_dict() if hasattr(patch, "to_dict") else dict(patch)
+                patch_base = patch_data.get("baseVersionId")
+                if patch_base != current_version_id:
+                    raise RevisionConflict(
+                        "patch was authored against a different version",
+                        details={"patchBaseVersionId": patch_base,
+                                 "currentVersionId": current_version_id},
+                    )
+                new_text = patches.apply_patch(base_text, patch)
+            elif text is not None:
+                new_text = text
+            else:
+                raise Invalid("commit requires text or patch")
+            if new_text == base_text and current_version_id:
+                raise Invalid("no changes to commit", code="empty_commit")
+            sha = hashlib.sha256(new_text.encode("utf-8")).hexdigest()
+            object_path = self.objects / f"{sha}.md"
+            self._write_object(object_path, new_text)
+            seq = int(self.db.execute("SELECT COALESCE(MAX(seq),0)+1 FROM versions WHERE chapter_id=?",
+                                      (chapter_id,)).fetchone()[0])
+            version_id = new_id("ver")
+            now = iso_utc(self.clock.now())
+            try:
+                self.db.execute(
+                    "INSERT INTO versions (version_id, chapter_id, seq, body_sha256, object_path, title,"
+                    " created_utc, author, parent_version_id, status) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (version_id, chapter_id, seq, sha, str(object_path), title or chapter_title, now,
+                     author, current_version_id, status),
+                )
+            except sqlite3.IntegrityError as exc:
+                if "UNIQUE" in str(exc):
+                    raise RevisionConflict("chapter revision changed while committing") from exc
+                raise
+            cursor = self.db.execute(
+                "UPDATE chapters SET current_version_id=?, revision=revision+1,"
+                " title=COALESCE(?, title) WHERE chapter_id=? AND current_version_id IS ?",
+                (version_id, title, chapter_id, current_version_id),
             )
-            self.db.execute("UPDATE chapters SET current_version_id=?, revision=revision+1,"
-                            " title=COALESCE(?, title) WHERE chapter_id=?",
-                            (version_id, title, chapter_id))
+            if cursor.rowcount != 1:
+                raise RevisionConflict("chapter changed while committing",
+                                       details={"chapterId": chapter_id})
             self.db.execute("INSERT INTO journal (op_id, state, detail_json, created_utc) VALUES (?,?,?,?)",
-                            (op_id, "committed", json.dumps({"versionId": version_id}, ensure_ascii=False), now))
+                            (op_id, "committed", json.dumps({"versionId": version_id,
+                                                              "draftEpoch": int(draft_epoch)},
+                                                             ensure_ascii=False), now))
             self.db.execute("INSERT INTO outbox (outbox_id, topic, payload_json, created_utc) VALUES (?,?,?,?)",
                             (new_id("obx"), "chapter.changed",
                              json.dumps({"bookId": self.book_id, "chapterId": chapter_id,
-                                         "versionId": version_id, "bodySha256": sha}, ensure_ascii=False), now))
+                                         "versionId": version_id, "bodySha256": sha,
+                                         "previousVersionId": current_version_id},
+                                        ensure_ascii=False), now))
+            # Facts extracted from the superseded version describe text that no
+            # longer exists; keep the rows for audit but stop recalling them.
             old_facts = self.db.execute(
                 "SELECT fact_id FROM facts WHERE source_version_id=? AND status='active'",
                 (expected_version_id,),
             ).fetchall()
             pending = [row["fact_id"] for row in old_facts]
+            if pending:
+                placeholders = ",".join("?" for _ in pending)
+                self.db.execute(f"UPDATE facts SET status='stale' WHERE fact_id IN ({placeholders})",
+                                pending)
+                self.db.execute(
+                    "INSERT INTO outbox (outbox_id, topic, payload_json, created_utc) VALUES (?,?,?,?)",
+                    (new_id("obx"), "facts.rebuild",
+                     json.dumps({"bookId": self.book_id, "chapterId": chapter_id,
+                                 "versionId": version_id, "factIds": pending}, ensure_ascii=False), now),
+                )
             result = {
                 "versionId": version_id,
                 "chapterId": chapter_id,
@@ -310,41 +391,123 @@ class BookStore:
             self.db.execute("INSERT INTO operations (op_id, request_digest, result_json, created_utc)"
                             " VALUES (?,?,?,?)", (op_id, digest, json.dumps(result, ensure_ascii=False), now))
         if update_visible:
-            self._write_visible(chapter_id, title or chapter["title"], new_text)
+            visible_ok = self._write_visible(chapter_id, title or chapter_title, new_text)
+            if not visible_ok:
+                result["visiblePending"] = True
+                with self.tx():
+                    self.db.execute("UPDATE operations SET result_json=? WHERE op_id=?",
+                                    (json.dumps(result, ensure_ascii=False), op_id))
         return result
 
-    def _write_visible(self, chapter_id: str, title: str, text: str) -> None:
-        chapter = self.chapter(chapter_id)
-        folder = self.root / "正文"
-        folder.mkdir(parents=True, exist_ok=True)
-        target = folder / f"{chapter['number']:04d} {title}.md"
-        for stale in folder.glob(f"{chapter['number']:04d} *.md"):
-            if stale != target:
-                stale.unlink()
-        tmp = target.with_name(target.name + ".tmp")
-        with open(tmp, "w", encoding="utf-8", newline="") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, target)
+    # -- visible export ---------------------------------------------------
+    def _pending_marker(self, chapter_id: str) -> Path:
+        return self.data_dir / "pending-visible" / f"{chapter_id}.json"
+
+    def _write_pending_marker(self, chapter_id: str, title: str, error: BaseException) -> None:
+        marker = self._pending_marker(chapter_id)
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(json.dumps({"chapterId": chapter_id, "title": title,
+                                          "error": str(error)[:500]}, ensure_ascii=False),
+                              encoding="utf-8")
+        except OSError:
+            pass
+
+    def _write_visible(self, chapter_id: str, title: str, text: str) -> bool:
+        try:
+            chapter = self.chapter(chapter_id)
+            try:
+                safe_title = sanitize_title(title or chapter["title"])
+            except Invalid:
+                safe_title = sanitize_title(f"第{chapter['number']}章")
+            folder = self.root / "正文"
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / f"{chapter['number']:04d} {safe_title}.md"
+            fd, tmp_name = tempfile.mkstemp(prefix=".visible-", suffix=".tmp", dir=str(folder))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                    handle.write(text)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_name, target)
+            finally:
+                if os.path.exists(tmp_name):
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+            # Only delete the exact file this store wrote last time; never use
+            # a broad glob that could eat an author-authored file.
+            previous = self.meta(f"visible.{chapter_id}")
+            if previous:
+                previous_path = folder / previous
+                if previous_path != target and previous_path.exists():
+                    try:
+                        previous_path.unlink()
+                    except OSError:
+                        pass
+            self.set_meta(f"visible.{chapter_id}", target.name)
+            marker = self._pending_marker(chapter_id)
+            if marker.exists():
+                marker.unlink()
+            return True
+        except (OSError, Invalid) as exc:
+            self._write_pending_marker(chapter_id, title, exc)
+            return False
+
+    def repair_visible(self) -> List[str]:
+        """Retry exports whose DB commit succeeded but file write failed."""
+        repaired: List[str] = []
+        folder = self.data_dir / "pending-visible"
+        if not folder.exists():
+            return repaired
+        for marker in sorted(folder.glob("*.json")):
+            try:
+                payload = json.loads(marker.read_text(encoding="utf-8"))
+                chapter_id = payload["chapterId"]
+                chapter = self.chapter(chapter_id)
+                if not chapter["currentVersionId"]:
+                    continue
+                text = self.read_version(chapter["currentVersionId"])
+                if self._write_visible(chapter_id, payload.get("title") or chapter["title"], text):
+                    repaired.append(chapter_id)
+            except (OSError, ValueError, KeyError, NotFound):
+                continue
+        return repaired
 
     # -- resources --------------------------------------------------------
-    def put_resource(self, kind: str, path: str, content: str) -> Dict[str, Any]:
+    def put_resource(self, kind: str, path: str, content: str,
+                     op_id: Optional[str] = None) -> Dict[str, Any]:
         sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
         now = iso_utc(self.clock.now())
+        request_digest = _digest({"kind": kind, "path": path, "sha256": sha})
         with self.tx():
-            row = self.db.execute("SELECT resource_id, revision FROM resources WHERE kind=? AND path=?",
+            if op_id:
+                existing = self.db.execute("SELECT * FROM operations WHERE op_id=?", (op_id,)).fetchone()
+                if existing:
+                    if existing["request_digest"] != request_digest:
+                        raise IdempotencyConflict("opId reused with different content")
+                    return json.loads(existing["result_json"])
+            row = self.db.execute("SELECT resource_id, revision, sha256 FROM resources WHERE kind=? AND path=?",
                                   (kind, path)).fetchone()
             if row:
-                resource_id, revision = row["resource_id"], int(row["revision"]) + 1
-                self.db.execute("UPDATE resources SET content=?, revision=?, sha256=?, updated_utc=?"
-                                " WHERE resource_id=?", (content, revision, sha, now, resource_id))
+                resource_id, revision = row["resource_id"], int(row["revision"])
+                if row["sha256"] != sha:
+                    revision += 1
+                    self.db.execute("UPDATE resources SET content=?, revision=?, sha256=?, updated_utc=?"
+                                    " WHERE resource_id=?", (content, revision, sha, now, resource_id))
             else:
                 resource_id, revision = new_id("res"), 1
                 self.db.execute("INSERT INTO resources (resource_id, kind, path, content, revision, sha256,"
                                 " updated_utc) VALUES (?,?,?,?,?,?,?)",
                                 (resource_id, kind, path, content, revision, sha, now))
-        return {"resourceId": resource_id, "revision": revision, "sha256": sha, "kind": kind, "path": path}
+            result = {"resourceId": resource_id, "revision": revision, "sha256": sha,
+                      "kind": kind, "path": path}
+            if op_id:
+                self.db.execute("INSERT INTO operations (op_id, request_digest, result_json, created_utc)"
+                                " VALUES (?,?,?,?)",
+                                (op_id, request_digest, json.dumps(result, ensure_ascii=False), now))
+        return result
 
     def resources(self, kind: Optional[str] = None) -> List[Dict[str, Any]]:
         if kind:
@@ -355,8 +518,35 @@ class BookStore:
                  "content": r["content"], "revision": int(r["revision"]), "sha256": r["sha256"]}
                 for r in rows]
 
+    # -- publication status (P3-3) ---------------------------------------
+    def mark_published(self, version_id: str) -> Dict[str, Any]:
+        with self.tx():
+            row = self.db.execute("SELECT chapter_id FROM versions WHERE version_id=?",
+                                  (version_id,)).fetchone()
+            if row is None:
+                raise NotFound(f"version {version_id} not found")
+            chapter_id = row["chapter_id"]
+            self.db.execute("UPDATE versions SET status='superseded' WHERE chapter_id=? AND"
+                            " version_id<>? AND status='published'", (chapter_id, version_id))
+            self.db.execute("UPDATE versions SET status='published' WHERE version_id=?", (version_id,))
+        return self.version(version_id)
+
+    # -- outbox -----------------------------------------------------------
     def outbox(self, undelivered_only: bool = False) -> List[Dict[str, Any]]:
         query = "SELECT * FROM outbox" + (" WHERE delivered_utc IS NULL" if undelivered_only else "") + " ORDER BY rowid"
         rows = self.db.execute(query).fetchall()
         return [{"outboxId": r["outbox_id"], "topic": r["topic"], "payload": json.loads(r["payload_json"]),
                  "createdUtc": r["created_utc"], "deliveredUtc": r["delivered_utc"]} for r in rows]
+
+    def mark_outbox_delivered(self, outbox_id: str) -> None:
+        with self.tx():
+            self.db.execute("UPDATE outbox SET delivered_utc=? WHERE outbox_id=? AND delivered_utc IS NULL",
+                            (iso_utc(self.clock.now()), outbox_id))
+
+    def dispatch_outbox(self, handler) -> List[str]:
+        delivered: List[str] = []
+        for item in self.outbox(undelivered_only=True):
+            handler(item)
+            self.mark_outbox_delivered(item["outboxId"])
+            delivered.append(item["outboxId"])
+        return delivered

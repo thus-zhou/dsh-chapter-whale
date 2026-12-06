@@ -76,8 +76,31 @@ export class AuthorApprovalChannel {
     return { approvalId, expiresAt: new Date(expiresAt).toISOString() };
   }
 
+  /**
+   * 取得挑战令牌但不消费：请求成功（2xx）后再 confirm。
+   * 网络失败或 5xx 不烧掉令牌，作者可以安全重试。
+   */
+  acquire(approvalId: string, expectedPolicyRev: number): string {
+    return this.validate(approvalId, expectedPolicyRev).token;
+  }
+
+  /** 在收到 2xx 回执后把挑战标记为已使用。 */
+  confirm(approvalId: string, token: string): void {
+    const challenge = this.pending.get(approvalId);
+    if (!challenge || challenge.token !== token) {
+      throw new AuthorChannelError('forbidden', '审批挑战不存在或已失效', { approvalId });
+    }
+    challenge.used = true;
+  }
+
   /** 只在可信 transport 内部调用；消费即失效，重复使用按 forbidden 处理。 */
   consume(approvalId: string, expectedPolicyRev: number): string {
+    const token = this.acquire(approvalId, expectedPolicyRev);
+    this.confirm(approvalId, token);
+    return token;
+  }
+
+  private validate(approvalId: string, expectedPolicyRev: number): PendingChallenge {
     const challenge = this.pending.get(approvalId);
     if (!challenge) {
       throw new AuthorChannelError('forbidden', '审批挑战不存在或已失效', { approvalId });
@@ -95,8 +118,7 @@ export class AuthorApprovalChannel {
         actual: challenge.policyRev,
       });
     }
-    challenge.used = true;
-    return challenge.token;
+    return challenge;
   }
 
   hasPending(approvalId: string): boolean {

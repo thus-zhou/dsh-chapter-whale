@@ -28,15 +28,15 @@ class RunStore:
         self.clock = clock
 
     def create_run(self, *, session_id: str, book_id: Optional[str], subject: str, purpose: str = "",
-                   budget: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                   budget: Optional[Dict[str, Any]] = None, run_mode: str = "interactive") -> Dict[str, Any]:
         run_id = new_id("run")
         now = iso_utc(self.clock.now())
         with self.db.tx():
             self.db.execute(
                 "INSERT INTO runs (run_id, session_id, book_id, subject, state, plan_rev, rev, created_utc,"
-                " updated_utc, budget_json, purpose) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                " updated_utc, budget_json, purpose, run_mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run_id, session_id, book_id, subject, "queued", 0, 0, now, now,
-                 json.dumps(budget or {}, ensure_ascii=False), purpose),
+                 json.dumps(budget or {}, ensure_ascii=False), purpose, run_mode),
             )
         return self.run(run_id)
 
@@ -56,6 +56,7 @@ class RunStore:
             "updatedUtc": row["updated_utc"],
             "budget": json.loads(row["budget_json"]),
             "purpose": row["purpose"],
+            "runMode": row["run_mode"],
             "fence": int(row["fence"]),
             "amendment": json.loads(row["amendment_json"]) if row["amendment_json"] else None,
         }
@@ -64,22 +65,23 @@ class RunStore:
                    amendment: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if state not in RUN_STATES:
             raise ValueError(f"invalid run state {state}")
-        row = self.db.one("SELECT rev, plan_rev FROM runs WHERE run_id=?", (run_id,))
-        if row is None:
-            raise NotFound(f"run {run_id} not found")
-        if expected_rev is not None and int(row["rev"]) != int(expected_rev):
-            raise Conflict("run revision changed", details={"currentRev": int(row["rev"])})
         with self.db.tx():
+            row = self.db.one("SELECT rev, plan_rev FROM runs WHERE run_id=?", (run_id,))
+            if row is None:
+                raise NotFound(f"run {run_id} not found")
+            if expected_rev is not None and int(row["rev"]) != int(expected_rev):
+                raise Conflict("run revision changed", details={"currentRev": int(row["rev"])})
             if amendment is not None:
                 self.db.execute(
                     "UPDATE runs SET state=?, rev=rev+1, plan_rev=plan_rev+1, amendment_json=?, updated_utc=?"
-                    " WHERE run_id=?",
-                    (state, json.dumps(amendment, ensure_ascii=False), iso_utc(self.clock.now()), run_id),
+                    " WHERE run_id=? AND rev=?",
+                    (state, json.dumps(amendment, ensure_ascii=False), iso_utc(self.clock.now()), run_id,
+                     int(row["rev"])),
                 )
             else:
                 self.db.execute(
-                    "UPDATE runs SET state=?, rev=rev+1, updated_utc=? WHERE run_id=?",
-                    (state, iso_utc(self.clock.now()), run_id),
+                    "UPDATE runs SET state=?, rev=rev+1, updated_utc=? WHERE run_id=? AND rev=?",
+                    (state, iso_utc(self.clock.now()), run_id, int(row["rev"])),
                 )
         return self.run(run_id)
 
@@ -156,22 +158,36 @@ class RunStore:
             if cursor.rowcount == 0:
                 raise Conflict("call is not in planned state")
 
-    def mark_result(self, call_id: str, result: Dict[str, Any]) -> None:
+    def _assert_call_fence(self, call_id: str, fence: Optional[int]) -> None:
+        if fence is None:
+            return
+        row = self.db.one(
+            "SELECT r.fence FROM runs r JOIN tool_calls c ON c.run_id=r.run_id WHERE c.call_id=?",
+            (call_id,),
+        )
+        if row is None or int(row["fence"]) != int(fence):
+            raise Conflict("run fence is stale", details={"callId": call_id,
+                                                          "currentFence": int(row["fence"]) if row else None})
+
+    def mark_result(self, call_id: str, result: Dict[str, Any], *, fence: Optional[int] = None) -> None:
         with self.db.tx():
+            self._assert_call_fence(call_id, fence)
             self.db.execute(
                 "UPDATE tool_calls SET status='succeeded', result_json=?, updated_utc=? WHERE call_id=?",
                 (json.dumps(result, ensure_ascii=False), iso_utc(self.clock.now()), call_id),
             )
 
-    def mark_error(self, call_id: str, error: Dict[str, Any]) -> None:
+    def mark_error(self, call_id: str, error: Dict[str, Any], *, fence: Optional[int] = None) -> None:
         with self.db.tx():
+            self._assert_call_fence(call_id, fence)
             self.db.execute(
                 "UPDATE tool_calls SET status='failed', error_json=?, updated_utc=? WHERE call_id=?",
                 (json.dumps(error, ensure_ascii=False), iso_utc(self.clock.now()), call_id),
             )
 
-    def mark_unknown(self, call_id: str, detail: Dict[str, Any]) -> None:
+    def mark_unknown(self, call_id: str, detail: Dict[str, Any], *, fence: Optional[int] = None) -> None:
         with self.db.tx():
+            self._assert_call_fence(call_id, fence)
             self.db.execute(
                 "UPDATE tool_calls SET status='unknown_external', error_json=?, updated_utc=? WHERE call_id=?",
                 (json.dumps(detail, ensure_ascii=False), iso_utc(self.clock.now()), call_id),
@@ -193,8 +209,8 @@ class RunStore:
         with self.db.tx():
             cursor = self.db.execute(
                 "UPDATE runs SET lease_owner=?, lease_until_utc=?, fence=fence+1, updated_utc=?"
-                " WHERE run_id=? AND (lease_owner IS NULL OR lease_owner=? OR lease_until_utc<?)",
-                (owner, until, iso_utc(now), run_id, owner, iso_utc(now)),
+                " WHERE run_id=? AND (lease_owner IS NULL OR lease_until_utc<?)",
+                (owner, until, iso_utc(now), run_id, iso_utc(now)),
             )
             if cursor.rowcount == 0:
                 raise Conflict("run lease is held by another worker", details={"runId": run_id})

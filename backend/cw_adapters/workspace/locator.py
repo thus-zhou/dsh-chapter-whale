@@ -5,6 +5,11 @@ runs a legacy initialiser and never infers a book identity from a path hash or
 from matching names/content.  A book is one registered project row or one
 directory under ``books/``; equal names, equal bytes and equal paths are kept
 as separate records when the registry says they are separate.
+
+Registry rows are data, not authorization: a row outside the workspace is
+reported as unresolved unless the author explicitly confirmed its containing
+root (see :meth:`WorkspaceLocator.external_roots`), so a workspace received
+from someone else cannot make the locator read or plan to copy host files.
 """
 
 from __future__ import annotations
@@ -24,6 +29,8 @@ from cw_core.errors import CwError
 from cw_core.paths import is_within, real
 
 WORKSPACE_ENV = "CHAPTERWHALE_WORKSPACE"
+EXTERNAL_ROOTS_ENV = "CHAPTERWHALE_EXTERNAL_ROOTS"
+EXTERNAL_CONFIRMATION_FILE = Path(".chapterwhale") / "external-roots.json"
 
 _ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
 
@@ -139,12 +146,15 @@ class WorkspaceLocator:
         environ: Optional[Mapping[str, str]] = None,
         platform: Optional[str] = None,
         home: Optional[os.PathLike[str] | str] = None,
+        external_roots: Optional[Sequence[os.PathLike[str] | str]] = None,
     ) -> None:
         self.root = _absolute(root, label="workspace root")
         self._environ = os.environ if environ is None else environ
         self._platform = platform
         self._home = home
         self._real_root = real(self.root)
+        self._external_roots = tuple(external_roots or ())
+        self._confirmations: Optional[List[Path]] = None
 
     # -- resolution -----------------------------------------------------
 
@@ -156,6 +166,7 @@ class WorkspaceLocator:
         environ: Optional[Mapping[str, str]] = None,
         platform: Optional[str] = None,
         home: Optional[os.PathLike[str] | str] = None,
+        external_roots: Optional[Sequence[os.PathLike[str] | str]] = None,
     ) -> "WorkspaceLocator":
         """Resolve ``explicit`` > ``CHAPTERWHALE_WORKSPACE`` > platform default."""
         env = os.environ if environ is None else environ
@@ -169,7 +180,7 @@ class WorkspaceLocator:
                 root = default_workspace_root(platform=platform, environ=env, home=home)
                 if not root.is_absolute():  # pragma: no cover - defensive
                     raise WorkspaceInvalid("platform default workspace is not absolute")
-        return cls(root, environ=env, platform=platform, home=home)
+        return cls(root, environ=env, platform=platform, home=home, external_roots=external_roots)
 
     @property
     def workspace_id(self) -> str:
@@ -181,6 +192,46 @@ class WorkspaceLocator:
 
     def is_within_workspace(self, path: os.PathLike[str] | str) -> bool:
         return is_within(path, self.root)
+
+    # -- external path confirmation -------------------------------------
+
+    def external_roots(self) -> List[Path]:
+        """Author-confirmed roots that may contain registry books outside the workspace.
+
+        Registry rows are data, not authorization: a workspace received from
+        someone else can point a row at ``/etc`` or any host directory.  A row
+        outside the workspace is honoured only when the author explicitly
+        confirmed the containing root through ``external_roots=``, the
+        ``CHAPTERWHALE_EXTERNAL_ROOTS`` environment variable (``os.pathsep``
+        separated), or ``<workspace>/.chapterwhale/external-roots.json``
+        (``{"externalRoots": [...]}``).
+        """
+
+        if self._confirmations is not None:
+            return list(self._confirmations)
+        candidates: List[str] = [str(item) for item in self._external_roots]
+        env = self._environ.get(EXTERNAL_ROOTS_ENV)
+        if env:
+            candidates.extend(part for part in str(env).split(os.pathsep) if part.strip())
+        state = _read_json(self.root / EXTERNAL_CONFIRMATION_FILE)
+        declared = state.get("externalRoots", state.get("roots"))
+        if isinstance(declared, str):
+            candidates.append(declared)
+        elif isinstance(declared, list):
+            candidates.extend(str(item) for item in declared if isinstance(item, str))
+        confirmed: List[Path] = []
+        for entry in candidates:
+            text = os.path.expanduser(str(entry).strip())
+            if not text or not os.path.isabs(text):
+                continue
+            resolved = real(text)
+            if resolved not in confirmed:
+                confirmed.append(resolved)
+        self._confirmations = confirmed
+        return list(confirmed)
+
+    def _external_confirmed(self, path: Path) -> bool:
+        return any(is_within(path, allowed) or path == allowed for allowed in self.external_roots())
 
     # -- book discovery -------------------------------------------------
 
@@ -294,6 +345,24 @@ class WorkspaceLocator:
                 path = self.root / path
                 notes.append("registry_path_relative")
             path = Path(os.path.normpath(os.path.abspath(path)))
+            inside = is_within(path, self.root) or path == self._real_root
+            confirmed = inside or self._external_confirmed(path)
+            if not confirmed:
+                if path.is_dir():
+                    # An existing path outside the workspace is only readable
+                    # with an explicit author confirmation; never trust a
+                    # registry row on its own.
+                    unresolved.append(
+                        {
+                            "code": "registry_path_outside_workspace",
+                            "path": str(path),
+                            "detail": row["id"],
+                        }
+                    )
+                    continue
+                # A missing path cannot leak anything: keep a placeholder so
+                # the author still sees that the registered folder vanished.
+                notes.append("external_path_unconfirmed")
             key = self._key(path)
             if key in by_key:
                 # Two registry rows resolving to one location: keep both
@@ -305,8 +374,8 @@ class WorkspaceLocator:
                 legacy_project_id=row["id"],
                 source="db",
                 aliases=(path,),
-                external=not is_within(path, self.root),
-                title=_title_for(path) if path.is_dir() else path.name,
+                external=not inside,
+                title=_title_for(path) if confirmed and path.is_dir() else path.name,
                 exists=path.is_dir(),
                 identity_basis="registry",
                 notes=tuple(notes),

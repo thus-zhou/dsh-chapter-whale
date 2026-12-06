@@ -86,3 +86,46 @@ class ToolRegistry:
         if candidate in self._tools:
             return candidate
         raise Invalid(f"unknown tool {name!r}")
+
+    def validate_args(self, tool_id: str, args: Dict[str, Any]) -> None:
+        """Validate model-supplied args against the tool's declared schema.
+
+        The loop used to pass any JSON object straight to a handler.  That let a
+        model add authorization fields (``rootIds``/``bookId``) or undeclared
+        switches (``authorApproved``) and made every handler's ``args[...]``
+        indexing a crash surface.  Validation is deliberately small (the
+        contracts only use the JSON-Schema subset below) but strict about
+        unknown keys unless a schema explicitly opts into them.
+        """
+        if not isinstance(args, dict):
+            raise Invalid("arguments must be a JSON object")
+        schema = self.get(tool_id).spec.input_schema or {"type": "object"}
+        if schema.get("type", "object") != "object":
+            raise Invalid("tool schema must describe an object")
+        properties = schema.get("properties") or {}
+        additional = schema.get("additionalProperties", False)
+        if additional is not True:
+            unknown = sorted(set(args) - set(properties))
+            if unknown:
+                raise Invalid(
+                    "unknown argument(s): " + ", ".join(unknown),
+                    details={"toolId": tool_id, "unknown": unknown},
+                )
+        for name in schema.get("required") or []:
+            if name not in args:
+                raise Invalid(f"missing required argument {name!r}")
+        types = {
+            "string": str,
+            "integer": int,
+            "number": (int, float),
+            "boolean": bool,
+            "array": list,
+            "object": dict,
+        }
+        for name, value in args.items():
+            expected = (properties.get(name) or {}).get("type")
+            if value is None and name not in (schema.get("required") or []):
+                continue
+            if expected in types and not isinstance(value, types[expected]):
+                raise Invalid(f"argument {name!r} must be {expected}")
+        return None

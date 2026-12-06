@@ -36,7 +36,9 @@ export type ErrorCode =
   | 'capability_unavailable'
   | 'rate_limited'
   | 'internal_error'
-  | 'plugin_rejected';
+  | 'plugin_rejected'
+  /** 客户端专用：服务端返回结构与 v1 契约不符，不得静默降级。 */
+  | 'contract_mismatch';
 
 /** 传输层错误的只读结构；WorkbenchApiError 在运行时实现它。 */
 export interface TransportError extends ApiErrorEnvelope {}
@@ -83,7 +85,7 @@ export interface CapabilitiesDTO {
     providers: Array<{
       providerId: string;
       label: string;
-      models: Array<{ modelId: string; label: string; hasPriceHistory: boolean }>;
+      models: Array<{ modelId: string; label: string; hasPriceHistory: boolean; priceRev?: number }>;
     }>;
   };
 }
@@ -140,6 +142,8 @@ export interface ApprovalDecisionInput {
   expectedPolicyRev: number;
   /** 宿主扩展：由受信作者通道在提交瞬间签发的挑战，UI 组件不接触。 */
   challenge?: string;
+  /** v1 服务端字段：受信传输把 challenge 映射到 nonce。 */
+  nonce?: string;
 }
 
 export interface ApprovalReceiptDTO {
@@ -407,7 +411,8 @@ export interface CostReportDTO {
 export interface PriceUpsertInput {
   opId: string;
   modelId: string;
-  expectedRev: number | null;
+  /** 必须是当前价目版本；首次报价为 0，由 capabilities 的 priceRev 提供。 */
+  expectedRev: number;
   effectiveFromUtc: string;
   currency: Currency;
   input: string;

@@ -8199,7 +8199,19 @@ function reducer(state, action) {
         canvasDrafts: {},
         overlays: [],
         layout: { ...state.layout, slot: "chat" },
-        unreadBriefs: 0
+        unreadBriefs: 0,
+        settings: {
+          ...state.settings,
+          grants: [],
+          grantsLoading: false,
+          grantsError: null,
+          revokingGrantId: null,
+          costs: null,
+          costsLoading: false,
+          costsError: null,
+          priceReceipt: null,
+          priceError: null
+        }
       };
     }
     case "SESSION_ACTIVATED":
@@ -8214,21 +8226,26 @@ function reducer(state, action) {
     case "SNAPSHOT": {
       if (!isMetaCurrent(state, action.meta)) return state;
       const snapshot = action.snapshot;
-      if (snapshot.sessionId !== state.project.sessionId) return state;
+      if (snapshot.sessionId && snapshot.sessionId !== state.project.sessionId) return state;
       const approvals = {};
-      for (const approval of snapshot.approvals) approvals[approval.approvalId] = approval;
+      for (const approval of snapshot.approvals ?? []) approvals[approval.approvalId] = approval;
       return {
         ...state,
-        project: { ...state.project, sessionRev: snapshot.sessionRev, status: "ready", error: null },
+        project: {
+          ...state.project,
+          sessionRev: snapshot.sessionRev ?? state.project.sessionRev,
+          status: "ready",
+          error: null
+        },
         timeline: {
-          messages: snapshot.messages,
-          lastSeq: snapshot.asOfSeq,
+          messages: snapshot.messages ?? [],
+          lastSeq: snapshot.asOfSeq ?? state.timeline.lastSeq,
           loadState: "ready",
           error: null
         },
-        activeRun: { run: snapshot.run, steps: {}, usage: null },
+        activeRun: { run: snapshot.run ?? null, steps: {}, usage: null },
         approvals,
-        canvasResources: { ...state.canvasResources, ...snapshot.resources }
+        canvasResources: { ...state.canvasResources, ...snapshot.resources ?? {} }
       };
     }
     case "TIMELINE_LOADING":
@@ -8723,6 +8740,7 @@ function errorText(error) {
     stale_approval: "审批或策略版本已变化，请刷新后重试。",
     forbidden: "当前通道无权执行该操作。",
     resync_required: "会话事件游标已过期，正在按快照重建。",
+    contract_mismatch: "服务端返回的数据结构不符合 v1 契约，请更新宿主或服务端。",
     capability_unavailable: "宿主能力暂不可用，请检查模型或搜索连接。",
     needs_login: "账号登录已失效，请重新登录。",
     budget_exceeded: "预算已用尽，请调整预算或范围。",
@@ -8730,6 +8748,7 @@ function errorText(error) {
     revision_conflict: "版本已变化，请刷新后再操作。",
     needs_reconciliation: "外部效果待核验，请勿重复提交。"
   };
+  if (code === "forbidden" && message.includes("作者会话令牌")) return message;
   return map[code] ?? message;
 }
 
@@ -9142,7 +9161,8 @@ function PriceRow({
   modelId,
   modelLabel,
   store,
-  saving
+  saving,
+  expectedRev
 }) {
   const [currency, setCurrency] = (0, import_react7.useState)("CNY");
   const [input, setInput] = (0, import_react7.useState)("");
@@ -9166,7 +9186,7 @@ function PriceRow({
     setLocalError(null);
     void store.savePrice(providerId, {
       modelId,
-      expectedRev: null,
+      expectedRev,
       effectiveFromUtc: `${effective}T00:00:00Z`,
       currency,
       input,
@@ -9235,7 +9255,15 @@ function ModelsPricing({
   store,
   state
 }) {
-  const providers = state.project.capabilities?.pricing.providers ?? [];
+  const providers = state.project.capabilities?.pricing?.providers ?? [];
+  const priceRevFor = (providerId, model) => {
+    const receipt = state.settings.priceReceipt;
+    if (receipt && receipt.providerId === providerId && receipt.modelId === model.modelId) {
+      return receipt.rev;
+    }
+    if (typeof model.priceRev === "number") return model.priceRev;
+    return model.hasPriceHistory ? 1 : 0;
+  };
   const missing = providers.flatMap(
     (provider) => provider.models.filter((model) => !model.hasPriceHistory).map((model) => ({ provider, model }))
   );
@@ -9255,7 +9283,8 @@ function ModelsPricing({
           modelId: model.modelId,
           modelLabel: model.label,
           store,
-          saving: savingPrice
+          saving: savingPrice,
+          expectedRev: priceRevFor(provider.providerId, model)
         },
         `${provider.providerId}:${model.modelId}`
       )) })
@@ -9293,7 +9322,11 @@ function Permissions({
   store,
   state
 }) {
-  const { grants, grantsLoading, grantsError } = state.settings;
+  const { grantsLoading, grantsError } = state.settings;
+  const bookId = state.project.currentBookId;
+  const grants = state.settings.grants.filter(
+    (grant) => !bookId || !grant.scope.bookId || grant.scope.bookId === bookId
+  );
   return /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("div", { className: "wb-permissions", children: [
     /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("h3", { children: "已记住的授权" }),
     /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("p", { className: "wb-muted wb-small", children: "撤销会立即阻止尚未提交的调用；在途写入转为核验。模型不能自行扩大或授予范围。" }),
@@ -9453,6 +9486,22 @@ function OverlayHost({
                   "data-action": "discard-and-open",
                   onClick: () => store.confirmCanvasOpen(overlay.target),
                   children: "放弃并打开"
+                }
+              )
+            ] })
+          ] }) : overlay.kind === "book-switch-confirm" ? /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "wb-dialog wb-dialog-small", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("h2", { id: "wb-overlay-title", children: "切换作品会丢弃未保存的画布修改" }),
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("p", { children: "当前章节草稿还没有保存。留在本作品继续编辑，或放弃修改并切换到另一本书。" }),
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "wb-card-actions", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("button", { type: "button", className: "wb-btn", "data-action": "cancel-book-switch", "data-autofocus": true, onClick: () => store.closeOverlay(), children: "继续编辑" }),
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "wb-btn wb-btn-danger",
+                  "data-action": "confirm-book-switch",
+                  onClick: () => void store.confirmBookSwitch(overlay.bookId),
+                  children: "放弃并切换"
                 }
               )
             ] })
@@ -9800,6 +9849,131 @@ function toWorkbenchError(error, fallbackOpId = null) {
     0
   );
 }
+function isRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function contractMismatch(message, details = {}) {
+  return new WorkbenchApiError(
+    { code: "contract_mismatch", message, retryable: false, details, opId: null },
+    0
+  );
+}
+function asString(value, fallback = "") {
+  return typeof value === "string" ? value : fallback;
+}
+function asNumber(value, fallback = 0) {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+function sessionRevOf(value) {
+  return asNumber(value.sessionRev, asNumber(value.revision, 0));
+}
+function normalizeSnapshot(payload) {
+  if (!isRecord(payload)) {
+    throw contractMismatch("会话快照不是对象", { received: typeof payload });
+  }
+  const session = isRecord(payload.session) ? payload.session : payload;
+  const rawMessages = payload.messages;
+  if (!Array.isArray(rawMessages)) {
+    throw contractMismatch("会话快照缺少消息数组", { keys: Object.keys(payload) });
+  }
+  const messages = rawMessages.map((item, index) => {
+    if (!isRecord(item)) {
+      throw contractMismatch("快照消息不是对象", { index });
+    }
+    const role = item.role;
+    const status = item.status;
+    return {
+      messageId: asString(item.messageId, `snapshot-message-${index}`),
+      clientMessageId: typeof item.clientMessageId === "string" ? item.clientMessageId : null,
+      role: role === "user" || role === "assistant" || role === "system" || role === "tool" ? role : "assistant",
+      text: asString(item.text),
+      seq: asNumber(item.seq, index + 1),
+      createdAt: asString(item.createdAt, asString(item.createdUtc)),
+      status: status === "pending" || status === "accepted" || status === "streaming" || status === "failed" ? status : "completed",
+      opId: typeof item.opId === "string" ? item.opId : null,
+      cards: Array.isArray(item.cards) ? item.cards : []
+    };
+  });
+  const approvals = Array.isArray(payload.approvals) ? payload.approvals : [];
+  const resources = isRecord(payload.resources) ? payload.resources : {};
+  return {
+    sessionId: asString(session.sessionId),
+    scope: session.scope === "workspace" ? "workspace" : "book",
+    bookId: typeof session.bookId === "string" ? session.bookId : null,
+    sessionRev: sessionRevOf(session),
+    asOfSeq: asNumber(payload.asOfSeq),
+    messages,
+    run: isRecord(payload.run) ? payload.run : null,
+    approvals,
+    resources
+  };
+}
+function normalizeCostReport(payload, groupBy) {
+  if (!isRecord(payload)) {
+    throw contractMismatch("成本报表不是对象", { received: typeof payload });
+  }
+  if (Array.isArray(payload.totals) && Array.isArray(payload.groups)) {
+    return {
+      asOf: asString(payload.asOf, (/* @__PURE__ */ new Date()).toISOString()),
+      groupBy: payload.groupBy ?? groupBy,
+      totals: payload.totals,
+      groups: payload.groups,
+      nextCursor: typeof payload.nextCursor === "string" ? payload.nextCursor : null
+    };
+  }
+  if (!Array.isArray(payload.groups)) {
+    throw contractMismatch("成本报表缺少 groups", { keys: Object.keys(payload) });
+  }
+  const totals = /* @__PURE__ */ new Map();
+  const groups = [];
+  const unknownCount = asNumber(payload.unknownCount);
+  let unknownAssigned = false;
+  for (const rawGroup of payload.groups) {
+    if (!isRecord(rawGroup) || !isRecord(rawGroup.byCurrency)) continue;
+    const key = asString(rawGroup.group, "unattributed");
+    for (const [currency, rawBucket] of Object.entries(rawGroup.byCurrency)) {
+      if (!isRecord(rawBucket)) continue;
+      const billed = Number(rawBucket.billed ?? 0);
+      const rated = Number(rawBucket.rated ?? 0);
+      const estimated = Number(rawBucket.estimated ?? 0);
+      const bucket = totals.get(currency) ?? { billed: 0, rated: 0, estimated: 0 };
+      bucket.billed += Number.isFinite(billed) ? billed : 0;
+      bucket.rated += Number.isFinite(rated) ? rated : 0;
+      bucket.estimated += Number.isFinite(estimated) ? estimated : 0;
+      totals.set(currency, bucket);
+      groups.push({
+        key,
+        label: key,
+        currency,
+        billed: String(billed),
+        rated: String(rated),
+        estimated: String(estimated),
+        unknownCount: unknownAssigned ? 0 : unknownCount
+      });
+      unknownAssigned = true;
+    }
+  }
+  let firstCurrency = true;
+  return {
+    asOf: asString(payload.asOf, (/* @__PURE__ */ new Date()).toISOString()),
+    groupBy: payload.groupBy ?? groupBy,
+    totals: [...totals.entries()].map(([currency, bucket]) => {
+      const entry = {
+        key: currency,
+        label: currency,
+        currency,
+        billed: String(bucket.billed),
+        rated: String(bucket.rated),
+        estimated: String(bucket.estimated),
+        unknownCount: firstCurrency ? unknownCount : 0
+      };
+      firstCurrency = false;
+      return entry;
+    }),
+    groups,
+    nextCursor: typeof payload.nextCursor === "string" ? payload.nextCursor : null
+  };
+}
 function extractSseFrames(buffer) {
   const normalized = buffer.replace(/\r\n/g, "\n");
   const blocks = normalized.split("\n\n");
@@ -9851,16 +10025,74 @@ function decodeEventFrame(frame, sessionId) {
 var HttpTransport = class {
   constructor(options) {
     this.kind = "http";
+    this.authToken = null;
+    this.authTokenPromise = null;
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.tokenProvider = options.tokenProvider ?? null;
     this.fetchImpl = options.fetchImpl ?? fetch.bind(globalThis);
+    this.reconnectBaseMs = Math.max(1, options.reconnectBaseMs ?? 1e3);
+    this.reconnectMaxMs = Math.max(this.reconnectBaseMs, options.reconnectMaxMs ?? 3e4);
   }
-  async headers(extra = {}) {
-    const headers = { Accept: "application/json", ...extra };
+  /**
+   * tokenProvider 未配置时，从宿主的 loopback 会话入口取作者令牌并缓存。
+   * 取不到时返回明确 403，而不是让每个路由各自 403 后静默失败。
+   */
+  async resolveToken() {
     if (this.tokenProvider) {
       const token = await this.tokenProvider();
-      if (token) headers.Authorization = `Bearer ${token}`;
+      return token || null;
     }
+    if (this.authToken) return this.authToken;
+    if (!this.authTokenPromise) {
+      this.authTokenPromise = (async () => {
+        const response = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/session`, {
+          method: "GET",
+          headers: { Accept: "application/json" }
+        });
+        let body = null;
+        try {
+          body = await response.json();
+        } catch {
+          body = null;
+        }
+        if (!response.ok) {
+          throw new WorkbenchApiError(
+            {
+              code: "forbidden",
+              message: `无法取得作者会话令牌（HTTP ${response.status}）`,
+              retryable: false,
+              details: { status: response.status, path: "/api/v1/auth/session" },
+              opId: null
+            },
+            response.status
+          );
+        }
+        const token = isRecord(body) && typeof body.token === "string" ? body.token : "";
+        if (!token) {
+          throw new WorkbenchApiError(
+            {
+              code: "forbidden",
+              message: "作者会话入口没有返回 token",
+              retryable: false,
+              details: { path: "/api/v1/auth/session" },
+              opId: null
+            },
+            response.status
+          );
+        }
+        this.authToken = token;
+        return token;
+      })().finally(() => {
+        this.authTokenPromise = null;
+      });
+    }
+    return this.authTokenPromise;
+  }
+  async headers(extra = {}) {
+    const headers = { Accept: "application/json", "X-Novel-Helper": "1", ...extra };
+    const hasAuthorHeader = Object.keys(extra).some((key) => key.toLowerCase() === "x-author-channel");
+    const token = hasAuthorHeader && !this.tokenProvider ? null : await this.resolveToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
     return headers;
   }
   async request(path, init, opId = null) {
@@ -9881,14 +10113,42 @@ var HttpTransport = class {
     if (response.status === 204) return void 0;
     return await response.json();
   }
-  createSession(input) {
-    return this.request("/api/v1/sessions", {
+  async createSession(input) {
+    const raw = await this.request("/api/v1/sessions", {
       method: "POST",
       body: JSON.stringify(input)
     });
+    if (!isRecord(raw) || typeof raw.sessionId !== "string") {
+      throw contractMismatch("创建会话返回结构不符合契约", { received: raw });
+    }
+    return {
+      sessionId: raw.sessionId,
+      scope: raw.scope === "workspace" ? "workspace" : "book",
+      bookId: typeof raw.bookId === "string" ? raw.bookId : null,
+      label: asString(raw.label),
+      sessionRev: sessionRevOf(raw)
+    };
   }
-  listBooks() {
-    return this.request("/api/v1/books", { method: "GET" });
+  async listBooks() {
+    const raw = await this.request("/api/v1/books", { method: "GET" });
+    const items = Array.isArray(raw) ? raw : isRecord(raw) && Array.isArray(raw.books) ? raw.books : null;
+    if (items === null) {
+      throw contractMismatch("GET /books 必须返回数组或 {books: []}", {
+        received: isRecord(raw) ? Object.keys(raw) : typeof raw
+      });
+    }
+    return items.map((item, index) => {
+      if (!isRecord(item) || typeof item.bookId !== "string" || typeof item.title !== "string") {
+        throw contractMismatch("书籍条目缺少 bookId/title", { index, received: item });
+      }
+      return {
+        bookId: item.bookId,
+        title: item.title,
+        updatedAt: asString(item.updatedAt),
+        chapterCount: asNumber(item.chapterCount),
+        legacyAlias: typeof item.legacyAlias === "string" ? item.legacyAlias : null
+      };
+    });
   }
   submitTurn(sessionId, input) {
     return this.request(`/api/v1/sessions/${encodeURIComponent(sessionId)}/turns`, {
@@ -9902,94 +10162,211 @@ var HttpTransport = class {
       body: JSON.stringify(input)
     });
   }
-  decideApproval(approvalId, input) {
+  async decideApproval(approvalId, input, extraHeaders = {}) {
+    const nonce = input.nonce ?? input.challenge;
+    const body = {
+      ...input,
+      decision: input.decision === "deny" ? "deny" : "allow",
+      ...nonce ? { nonce } : {}
+    };
+    const headers = { ...extraHeaders };
+    if (!Object.keys(headers).some((key) => key.toLowerCase() === "x-author-channel")) {
+      const token = await this.resolveToken();
+      if (token) headers["X-Author-Channel"] = token;
+    }
     return this.request(`/api/v1/approvals/${encodeURIComponent(approvalId)}/decision`, {
       method: "POST",
-      body: JSON.stringify(input)
+      headers,
+      body: JSON.stringify(body)
+    }).then((raw) => {
+      const record = isRecord(raw) ? raw : {};
+      const denied = record.decision === "deny";
+      return {
+        approvalId: asString(record.approvalId, approvalId),
+        decision: denied ? "deny" : input.decision,
+        scopeChoice: record.scopeChoice === "book" || record.scopeChoice === "tool" || record.scopeChoice === "job" ? record.scopeChoice : input.scopeChoice,
+        policyRev: asNumber(record.policyRev, input.expectedPolicyRev + 1),
+        receiptId: asString(record.receiptId, `receipt-${approvalId}`),
+        decidedAt: asString(record.decidedAt, (/* @__PURE__ */ new Date()).toISOString())
+      };
     });
   }
-  getSnapshot(sessionId) {
-    return this.request(`/api/v1/sessions/${encodeURIComponent(sessionId)}/snapshot`, {
+  async getSnapshot(sessionId) {
+    const raw = await this.request(`/api/v1/sessions/${encodeURIComponent(sessionId)}/snapshot`, {
       method: "GET"
     });
+    return normalizeSnapshot(raw);
   }
   subscribeEvents(sessionId, cursor, onEvent, onError) {
     const controller = new AbortController();
     let closed = false;
+    let lastSeq = Math.max(0, Math.trunc(cursor));
+    let retries = 0;
+    let timer = null;
+    const readOnce = async () => {
+      const headers = await this.headers({
+        Accept: "text/event-stream",
+        "Last-Event-ID": String(lastSeq)
+      });
+      const response = await this.fetchImpl(
+        `${this.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/events?after=${lastSeq}`,
+        { method: "GET", headers, signal: controller.signal }
+      );
+      if (!response.ok || !response.body) {
+        let body = null;
+        try {
+          body = await response.json();
+        } catch {
+          body = null;
+        }
+        throw new WorkbenchApiError(parseErrorEnvelope(body, response.status), response.status);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      for (; ; ) {
+        const { value, done } = await reader.read();
+        if (done) return;
+        buffer += decoder.decode(value, { stream: true });
+        const { frames, rest } = extractSseFrames(buffer);
+        buffer = rest;
+        for (const frame of frames) {
+          const event = decodeEventFrame(frame, sessionId);
+          if (!event) continue;
+          if (event.kind === "persisted" && event.seq > lastSeq) lastSeq = event.seq;
+          retries = 0;
+          onEvent(event);
+        }
+      }
+    };
     const run = async () => {
-      try {
-        const headers = await this.headers({
-          Accept: "text/event-stream",
-          "Last-Event-ID": String(cursor)
+      while (!closed) {
+        try {
+          await readOnce();
+          retries = 0;
+        } catch (error) {
+          if (closed || controller.signal.aborted) return;
+          const api = toWorkbenchError(error);
+          onError?.(api);
+          if (!api.retryable) return;
+        }
+        if (closed) return;
+        const delay = Math.min(this.reconnectMaxMs, this.reconnectBaseMs * 2 ** retries);
+        retries += 1;
+        await new Promise((resolve) => {
+          timer = setTimeout(resolve, delay);
         });
-        const response = await this.fetchImpl(`${this.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/events`, {
-          method: "GET",
-          headers,
-          signal: controller.signal
-        });
-        if (!response.ok || !response.body) {
-          let body = null;
-          try {
-            body = await response.json();
-          } catch {
-            body = null;
-          }
-          throw new WorkbenchApiError(parseErrorEnvelope(body, response.status), response.status);
-        }
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder("utf-8");
-        let buffer = "";
-        for (; ; ) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const { frames, rest } = extractSseFrames(buffer);
-          buffer = rest;
-          for (const frame of frames) {
-            const event = decodeEventFrame(frame, sessionId);
-            if (event) onEvent(event);
-          }
-        }
-      } catch (error) {
-        if (!closed && !controller.signal.aborted) {
-          onError?.(toWorkbenchError(error));
-        }
+        timer = null;
+        if (closed) return;
       }
     };
     void run();
     return () => {
       closed = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
       controller.abort();
     };
   }
-  getCapabilities() {
-    return this.request("/api/v1/capabilities", { method: "GET" });
+  async getCapabilities() {
+    const raw = await this.request("/api/v1/capabilities", { method: "GET" });
+    if (!isRecord(raw)) {
+      throw contractMismatch("能力描述不是对象", { received: typeof raw });
+    }
+    const available = isRecord(raw.available) ? raw.available : {};
+    const pricing = isRecord(raw.pricing) ? raw.pricing : {};
+    const providers = Array.isArray(pricing.providers) ? pricing.providers : [];
+    return {
+      contractMajor: asNumber(raw.contractMajor, 1),
+      buildId: asString(raw.buildId, "unavailable"),
+      generation: asString(raw.generation, "unavailable"),
+      hostVersion: asString(raw.hostVersion, "unavailable"),
+      available: {
+        models: Boolean(available.models && available.models !== "unavailable"),
+        search: Boolean(available.search && available.search !== "unavailable"),
+        authorChannel: Boolean(available.authorChannel),
+        protectedInput: Boolean(available.protectedInput),
+        filePicker: Boolean(available.filePicker),
+        notifications: Boolean(available.notifications)
+      },
+      degraded: Array.isArray(raw.degraded) ? raw.degraded : [],
+      pricing: {
+        providers: providers.filter(isRecord).map((provider) => ({
+          providerId: asString(provider.providerId),
+          label: asString(provider.label, asString(provider.providerId)),
+          models: (Array.isArray(provider.models) ? provider.models : []).filter(isRecord).map((model) => ({
+            modelId: asString(model.modelId),
+            label: asString(model.label, asString(model.modelId)),
+            hasPriceHistory: Boolean(model.hasPriceHistory),
+            ...typeof model.priceRev === "number" ? { priceRev: model.priceRev } : {}
+          }))
+        }))
+      }
+    };
   }
   getCosts(query) {
     const params = new URLSearchParams();
     if (query.bookId) params.set("bookId", query.bookId);
     if (query.chapterId) params.set("chapterId", query.chapterId);
-    if (query.from) params.set("from", query.from);
-    if (query.to) params.set("to", query.to);
+    if (query.from) params.set("fromUtc", query.from);
+    if (query.to) params.set("toUtc", query.to);
     if (query.tz) params.set("tz", query.tz);
     params.set("groupBy", query.groupBy);
-    return this.request(`/api/v1/costs?${params.toString()}`, { method: "GET" });
+    return this.request(`/api/v1/costs?${params.toString()}`, { method: "GET" }).then(
+      (raw) => normalizeCostReport(raw, query.groupBy)
+    );
   }
-  upsertPrice(providerId, input) {
-    return this.request(`/api/v1/providers/${encodeURIComponent(providerId)}/prices`, {
+  async upsertPrice(providerId, input) {
+    const raw = await this.request(`/api/v1/providers/${encodeURIComponent(providerId)}/prices`, {
       method: "PUT",
       body: JSON.stringify(input)
     }, input.opId);
+    const record = isRecord(raw) ? raw : {};
+    const rev = asNumber(record.rev, input.expectedRev + 1);
+    return {
+      priceId: asString(record.priceId),
+      providerId: asString(record.providerId, providerId),
+      modelId: asString(record.modelId, input.modelId),
+      rev,
+      saved: asNumber(record.saved, 1),
+      backfilled: asNumber(record.backfilled, 0),
+      missing: asNumber(record.missing, 0),
+      failures: Array.isArray(record.failures) ? record.failures : [],
+      message: asString(record.message, `已保存 1 条；补算 0 条；仍缺 0 条`)
+    };
   }
-  listGrants(bookId) {
+  async listGrants(bookId) {
     const query = bookId ? `?bookId=${encodeURIComponent(bookId)}` : "";
-    return this.request(`/api/v1/grants${query}`, { method: "GET" });
+    const raw = await this.request(`/api/v1/grants${query}`, { method: "GET" });
+    const items = Array.isArray(raw) ? raw : isRecord(raw) && Array.isArray(raw.grants) ? raw.grants : null;
+    if (items === null) {
+      throw contractMismatch("GET /grants 必须返回数组或 {grants: []}", {
+        received: isRecord(raw) ? Object.keys(raw) : typeof raw
+      });
+    }
+    return items;
   }
-  revokeGrant(grantId, input) {
-    return this.request(`/api/v1/grants/${encodeURIComponent(grantId)}/revoke`, {
+  async revokeGrant(grantId, input) {
+    const raw = await this.request(`/api/v1/grants/${encodeURIComponent(grantId)}/revoke`, {
       method: "POST",
       body: JSON.stringify(input)
     }, input.opId);
+    const record = isRecord(raw) ? raw : {};
+    return {
+      grantId: asString(record.grantId, grantId),
+      subject: asString(record.subject),
+      effect: record.effect === "deny" ? "deny" : "allow",
+      toolPattern: asString(record.toolPattern),
+      riskCeiling: "R0",
+      scope: isRecord(record.scope) ? record.scope : { workspaceId: "" },
+      constraints: {},
+      expiresAt: typeof record.expiresAt === "string" ? record.expiresAt : null,
+      usesRemaining: null,
+      policyRev: asNumber(record.policyRev, input.expectedPolicyRev + 1),
+      revokedAt: record.revoked === false ? null : (/* @__PURE__ */ new Date()).toISOString()
+    };
   }
   commitChapter(input) {
     return this.request(
@@ -10020,7 +10397,6 @@ var WorkbenchStore = class {
     this.sessionIds = /* @__PURE__ */ new Map();
     this.activation = 0;
     this.pendingByBook = /* @__PURE__ */ new Map();
-    this.streamRetries = 0;
     this.destroyed = false;
     this.getState = () => this.state;
     this.subscribe = (listener) => {
@@ -10065,6 +10441,16 @@ var WorkbenchStore = class {
   }
   async selectBook(bookId) {
     if (bookId === this.state.project.currentBookId && this.state.project.sessionId) return;
+    if (this.state.canvas.open && this.state.canvas.dirty) {
+      this.dispatch({ type: "OVERLAY_OPEN", overlay: { kind: "book-switch-confirm", bookId } });
+      return;
+    }
+    await this.activateBook(bookId);
+  }
+  /** 作者在“切书会丢弃未保存画布修改”确认框里确认后继续。 */
+  async confirmBookSwitch(bookId) {
+    const top = this.state.overlays[this.state.overlays.length - 1];
+    if (top?.kind === "book-switch-confirm") this.dispatch({ type: "OVERLAY_CLOSE_TOP" });
     await this.activateBook(bookId);
   }
   stopEvents() {
@@ -10127,6 +10513,8 @@ var WorkbenchStore = class {
       if (!meta) return;
       this.dispatch({ type: "SNAPSHOT", snapshot, meta });
       this.subscribeStream(meta, snapshot.asOfSeq);
+      void this.loadGrants();
+      void this.loadCosts();
     } catch (error) {
       if (generation !== this.activation || this.destroyed) return;
       const api = toWorkbenchError(error);
@@ -10145,7 +10533,6 @@ var WorkbenchStore = class {
       cursor,
       (event) => {
         if (event.kind === "persisted") lastSeq = Math.max(lastSeq, event.seq);
-        this.streamRetries = 0;
         let bookId = meta.bookId;
         if (event.kind === "persisted" && event.bookId !== null) bookId = event.bookId;
         this.dispatch({
@@ -10162,14 +10549,6 @@ var WorkbenchStore = class {
           return;
         }
         this.dispatch({ type: "NOTICE", text: errorText(error), tone: "error" });
-        if (error.retryable && this.streamRetries < 3) {
-          this.streamRetries += 1;
-          setTimeout(() => {
-            if (!this.destroyed && this.state.project.sessionId === meta.sessionId) {
-              this.subscribeStream(meta, lastSeq);
-            }
-          }, 1200 * this.streamRetries);
-        }
       }
     );
   }
@@ -10197,7 +10576,8 @@ var WorkbenchStore = class {
     const clientMessageId = newId("msg");
     this.pendingByBook.set(currentBookId, clientMessageId);
     const selectionTarget = this.state.canvas.open ? this.state.canvas.target : null;
-    const selection = draft.selectedText && selectionTarget && selectionTarget.bookId === currentBookId ? {
+    const fromDraft = textOverride === void 0;
+    const selection = fromDraft && draft.selectedText && selectionTarget && selectionTarget.bookId === currentBookId ? {
       text: draft.selectedText,
       resourceId: selectionTarget.resourceId,
       versionId: selectionTarget.versionId
@@ -10214,11 +10594,11 @@ var WorkbenchStore = class {
       cards: []
     };
     this.dispatch({ type: "OPTIMISTIC", message: optimistic, meta });
-    this.dispatch({ type: "DRAFT_CLEAR", bookId: currentBookId });
+    if (fromDraft) this.dispatch({ type: "DRAFT_CLEAR", bookId: currentBookId });
     const input = {
       clientMessageId,
       text,
-      attachmentRefs: draft.attachments.map((attachment) => attachment.ref),
+      attachmentRefs: fromDraft ? draft.attachments.map((attachment) => attachment.ref) : [],
       expectedSessionRev: this.state.project.sessionRev,
       ...selection ? { selection } : {}
     };
@@ -10416,7 +10796,7 @@ var WorkbenchStore = class {
   }
   setSettingsTab(tab) {
     this.dispatch({ type: "SETTINGS_TAB", tab });
-    if (tab === "permissions" && this.state.settings.grants.length === 0) void this.loadGrants();
+    if (tab === "permissions") void this.loadGrants();
   }
   requestRevoke(grant) {
     this.dispatch({
@@ -10434,7 +10814,15 @@ var WorkbenchStore = class {
         opId: newId("op"),
         expectedPolicyRev: grant.policyRev
       });
-      this.dispatch({ type: "GRANT_REVOKED", grant: updated });
+      const merged = {
+        ...grant,
+        ...updated,
+        grantId,
+        toolPattern: updated.toolPattern || grant.toolPattern,
+        scope: updated.scope && Object.keys(updated.scope).length > 0 ? updated.scope : grant.scope,
+        revokedAt: updated.revokedAt ?? (/* @__PURE__ */ new Date()).toISOString()
+      };
+      this.dispatch({ type: "GRANT_REVOKED", grant: merged });
     } catch (error) {
       const api = toWorkbenchError(error);
       this.dispatch({ type: "GRANT_REVOKING", grantId: null });
@@ -10442,9 +10830,14 @@ var WorkbenchStore = class {
     }
   }
   async loadGrants() {
+    const bookId = this.state.project.currentBookId ?? void 0;
+    const generation = this.state.project.generation;
     this.dispatch({ type: "GRANTS_LOADING" });
     try {
-      const grants = await this.transport.listGrants(this.state.project.currentBookId ?? void 0);
+      const grants = await this.transport.listGrants(bookId);
+      if (this.state.project.generation !== generation || (this.state.project.currentBookId ?? void 0) !== bookId) {
+        return;
+      }
       this.dispatch({ type: "GRANTS_LOADED", grants });
     } catch (error) {
       this.dispatch({ type: "GRANTS_ERROR", error: errorText(toWorkbenchError(error)) });
@@ -10452,13 +10845,18 @@ var WorkbenchStore = class {
   }
   async loadCosts(query) {
     const next = query ?? this.state.settings.costQuery;
+    const bookId = this.state.project.currentBookId;
+    const generation = this.state.project.generation;
     if (query) this.dispatch({ type: "COST_QUERY", query });
     this.dispatch({ type: "COSTS_LOADING" });
     try {
       const report = await this.transport.getCosts({
         ...next,
-        ...this.state.project.currentBookId ? { bookId: this.state.project.currentBookId } : {}
+        ...bookId ? { bookId } : {}
       });
+      if (this.state.project.generation !== generation || this.state.project.currentBookId !== bookId) {
+        return;
+      }
       this.dispatch({ type: "COSTS_LOADED", report });
     } catch (error) {
       this.dispatch({ type: "COSTS_ERROR", error: errorText(toWorkbenchError(error)) });
@@ -10512,6 +10910,7 @@ var FakeTransport = class {
     this.heldResolvers = [];
     this.counter = 0;
     this.priceRev = 1;
+    this.modelPriceRevs = /* @__PURE__ */ new Map();
     this.chapterVersion = 1;
     this.stats = {
       turns: 0,
@@ -10535,6 +10934,11 @@ var FakeTransport = class {
         lastSeq: seed.snapshot.asOfSeq
       });
       if (seed.session.bookId) this.sessionByBook.set(seed.session.bookId, clone(seed.session));
+    }
+    for (const provider of this.world.capabilities.pricing.providers) {
+      for (const model of provider.models) {
+        this.modelPriceRevs.set(`${provider.providerId}:${model.modelId}`, model.priceRev ?? (model.hasPriceHistory ? 1 : 0));
+      }
     }
   }
   async createSession(input) {
@@ -10990,15 +11394,29 @@ var FakeTransport = class {
         opId: input.opId
       });
     }
+    const key = `${providerId}:${input.modelId}`;
+    const current = this.modelPriceRevs.get(key) ?? 0;
+    if (input.expectedRev !== current) {
+      throw new WorkbenchApiError({
+        code: "revision_conflict",
+        message: "价目版本已变化，请刷新后再保存",
+        retryable: false,
+        details: { expectedRev: input.expectedRev, currentRev: current },
+        opId: input.opId
+      });
+    }
     this.priceRev += 1;
+    const rev = current + 1;
+    this.modelPriceRevs.set(key, rev);
     this.stats.priceSaves += 1;
     model.hasPriceHistory = true;
+    model.priceRev = rev;
     const receipt = this.world.priceReceipt;
     return {
       priceId: `price-${providerId}-${input.modelId}-${this.priceRev}`,
       providerId,
       modelId: input.modelId,
-      rev: this.priceRev,
+      rev,
       saved: receipt.saved,
       backfilled: receipt.backfilled,
       missing: receipt.missing,
@@ -11058,6 +11476,80 @@ var FakeTransport = class {
   }
 };
 
+// src/legacyLinks.ts
+var KIND_BY_SEGMENT = {
+  chapter: "chapter",
+  chapters: "chapter",
+  outline: "outline_world",
+  world: "outline_world",
+  costs: "cost",
+  cost: "cost",
+  insights: "insights",
+  run: "run_receipt",
+  runs: "run_receipt"
+};
+function parseLegacyLink(input, base = "https://legacy.invalid") {
+  let baseUrl;
+  try {
+    baseUrl = new URL(base);
+  } catch {
+    return null;
+  }
+  const raw = input.trim();
+  if (raw === "") return null;
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw);
+  if (hasScheme && !/^(https?|file):/i.test(raw)) return null;
+  if (/^\/\//.test(raw)) return null;
+  let url;
+  try {
+    url = new URL(raw, baseUrl);
+  } catch {
+    return null;
+  }
+  if (url.username || url.password) return null;
+  if (url.protocol === "file:") {
+    if (baseUrl.protocol !== "file:") return null;
+  } else if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return null;
+  } else if (url.origin !== baseUrl.origin) {
+    return null;
+  }
+  const params = url.searchParams;
+  const bookId = params.get("book") ?? params.get("bookId") ?? null;
+  const hashPath = url.hash.replace(/^#\/?/, "");
+  const segments = hashPath.split("/").filter(Boolean);
+  let kind = null;
+  let resourceId = null;
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index];
+    if (!segment) continue;
+    const mapped = KIND_BY_SEGMENT[segment];
+    if (mapped) {
+      kind = mapped;
+      resourceId = segments[index + 1] ?? null;
+      break;
+    }
+  }
+  if (!resourceId) resourceId = params.get("chapter") ?? params.get("chapterId") ?? null;
+  if (!kind && params.has("costs")) kind = "cost";
+  if (!bookId && !kind && !resourceId) return null;
+  return { bookId, resourceId, kind, raw: url };
+}
+function targetFromLegacy(link, bookId) {
+  if (!link.kind || !link.resourceId) return null;
+  return {
+    kind: link.kind,
+    bookId,
+    resourceId: link.resourceId,
+    versionId: null,
+    sourceMessageId: null
+  };
+}
+function legacyLinkNotice(link) {
+  if (!link.kind) return "旧链接已解析到当前作品，请从会话继续。";
+  return "旧链接已映射到工作台画布；权限与模型设置需在设置入口重新确认。";
+}
+
 // src/index.tsx
 var import_jsx_runtime19 = __toESM(require_jsx_runtime(), 1);
 var WORKBENCH_VERSION = "0.1.0";
@@ -11105,6 +11597,9 @@ export {
   extractSseFrames,
   initialState,
   layoutModeFor,
+  legacyLinkNotice,
   mountWorkbench,
-  reducer
+  parseLegacyLink,
+  reducer,
+  targetFromLegacy
 };

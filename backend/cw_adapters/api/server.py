@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import secrets
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -45,7 +47,7 @@ class ControlBody(BaseModel):
 class PriceBody(BaseModel):
     opId: str = ""
     modelId: str
-    expectedRev: int
+    expectedRev: Optional[int] = None
     currency: str = "CNY"
     effectiveFromUtc: Optional[str] = None
     input: str
@@ -63,6 +65,16 @@ class CommitBody(BaseModel):
     patch: Optional[Dict[str, Any]] = None
 
 
+class AuthorPublishBody(BaseModel):
+    versionId: str
+    accountId: str
+    remoteBookId: str
+    remoteChapterSlot: str
+    mode: str = "now"
+    scheduledUtc: Optional[str] = None
+    policyRev: int = 0
+
+
 def _error(exc: CwError) -> JSONResponse:
     return JSONResponse(status_code=exc.status, content=exc.to_dict())
 
@@ -73,6 +85,36 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
     token = author_token or secrets.token_urlsafe(24)
     app.state.application = application
     app.state.author_token = token
+    allowed_hosts = {
+        item.strip().lower()
+        for item in os.environ.get("CW_ALLOWED_HOSTS", "127.0.0.1,localhost,::1,testserver").split(",")
+        if item.strip()
+    }
+
+    def _authorized(request: Request) -> bool:
+        channel = request.headers.get(AUTHOR_HEADER)
+        if channel and secrets.compare_digest(channel, token):
+            return True
+        auth = request.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            return secrets.compare_digest(auth[7:].strip(), token)
+        return False
+
+    @app.middleware("http")
+    async def _guard(request: Request, call_next):
+        host = urlsplit(f"//{request.headers.get('host', '')}").hostname or ""
+        if host and host.lower() not in allowed_hosts:
+            return JSONResponse(status_code=403, content={"code": "forbidden",
+                                                          "message": "host is not allowed", "retryable": False,
+                                                          "details": {}, "opId": None})
+        path = request.url.path.rstrip("/") or "/"
+        public = (path.endswith("/capabilities") or path.endswith("/health")
+                  or path.endswith("/auth/session"))
+        if path.startswith(PREFIX or "/") and not public and not _authorized(request):
+            return JSONResponse(status_code=403, content={"code": "forbidden",
+                                                          "message": "author channel required", "retryable": False,
+                                                          "details": {}, "opId": None})
+        return await call_next(request)
 
     @app.exception_handler(CwError)
     async def _cw_error(request: Request, exc: CwError):
@@ -85,6 +127,13 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
     @app.get(PREFIX + "/capabilities")
     def capabilities():
         return application.capabilities()
+
+    @app.get(PREFIX + "/auth/session")
+    def auth_session():
+        # Loopback-only bootstrap for the hosted workbench.  A cross-origin page
+        # cannot read this response without CORS, and the Host guard above blocks
+        # DNS rebinding; every other route still requires the token.
+        return {"token": token, "header": AUTHOR_HEADER}
 
     @app.get(PREFIX + "/books")
     def books():
@@ -113,7 +162,8 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
     @app.post(PREFIX + "/sessions/{session_id}/turns", status_code=202)
     def submit_turn(session_id: str, body: TurnBody):
         return application.submit_turn(session_id, body.text, client_message_id=body.clientMessageId,
-                                       attachments=body.attachmentRefs)
+                                       attachments=body.attachmentRefs,
+                                       expected_session_rev=body.expectedSessionRev)
 
     @app.get(PREFIX + "/sessions/{session_id}/events")
     async def events(session_id: str, after: int = Query(0, ge=0),
@@ -139,32 +189,44 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
         return StreamingResponse(stream(), media_type="text/event-stream")
 
     @app.post(PREFIX + "/runs/{run_id}/controls")
-    def controls(run_id: str, body: ControlBody, channel: Optional[str] = Header(None, alias="X-Author-Channel")):
-        _require_author(channel)
+    def controls(run_id: str, body: ControlBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
         from cw_core.agent.controls import RunControls
 
         return RunControls(application.store).apply(run_id, action=body.action, op_id=body.opId,
                                                     expected_rev=body.expectedRev, amendment=body.amendment)
 
+    @app.post(PREFIX + "/runs/{run_id}/recover")
+    def recover(run_id: str, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.recover_run(run_id)
+
     @app.post(PREFIX + "/approvals/{approval_id}/decision")
-    def decide(approval_id: str, body: DecisionBody,
-               channel: Optional[str] = Header(None, alias="X-Author-Channel")):
-        _require_author(channel)
+    def decide(approval_id: str, body: DecisionBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
         return application.decide_approval(approval_id, decision=body.decision, nonce=body.nonce,
                                            scope_choice=body.scopeChoice,
-                                           expected_policy_rev=body.expectedPolicyRev)
+                                           expected_policy_rev=body.expectedPolicyRev,
+                                           author_channel=True)
 
     @app.get(PREFIX + "/costs")
     def costs(bookId: Optional[str] = None, chapterId: Optional[str] = None,
               fromUtc: Optional[str] = None, toUtc: Optional[str] = None,
+              from_: Optional[str] = Query(None, alias="from"),
+              to: Optional[str] = Query(None, alias="to"),
+              tz: Optional[str] = None,
               groupBy: str = "day"):
         return application.costs(book_id=bookId, chapter_id=chapterId,
-                                 from_utc=fromUtc, to_utc=toUtc, group_by=groupBy)
+                                 from_utc=fromUtc or from_, to_utc=toUtc or to,
+                                 group_by=groupBy)
 
     @app.put(PREFIX + "/providers/{provider_id}/prices")
     def price(provider_id: str, body: PriceBody):
         return application.prices.upsert(
-            provider_id, body.modelId, expected_rev=body.expectedRev,
+            provider_id, body.modelId, expected_rev=int(body.expectedRev or 0),
             rate={"currency": body.currency, "input": body.input, "output": body.output,
                   "cacheRead": body.cacheRead, "cacheWrite": body.cacheWrite,
                   "reasoning": body.reasoning, "effectiveFromUtc": body.effectiveFromUtc},
@@ -183,9 +245,24 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
         return store.commit(chapter_id, expected_version_id=body.expectedVersionId, draft_epoch=body.draftEpoch,
                             text=body.text, patch=patch, op_id=body.opId)
 
+    @app.post(PREFIX + "/books/{book_id}/publications/author-approve")
+    def author_approve_publish(book_id: str, body: AuthorPublishBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        store = application.open_book(book_id)
+        version = store.version(body.versionId)
+        return application.publication.create_intent(
+            book_id=book_id, account_id=body.accountId, remote_book_id=body.remoteBookId,
+            remote_chapter_slot=str(body.remoteChapterSlot), version_id=body.versionId,
+            body_sha256=version["bodySha256"], policy_rev=body.policyRev,
+            mode=body.mode, scheduled_utc=body.scheduledUtc, op_id=f"author-{body.versionId}",
+            author_approved=True,
+        )
+
     @app.post(PREFIX + "/books/{book_id}/jobs")
     def create_job(book_id: str, body: Dict[str, Any]):
         spec = dict(body)
+        spec.pop("principalId", None)
         spec["bookId"] = book_id
         return application.jobs.create(spec)
 
@@ -205,8 +282,9 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
         return {"grants": application.grants.for_subject(subject)}
 
     @app.post(PREFIX + "/grants/{grant_id}/revoke")
-    def revoke(grant_id: str, channel: Optional[str] = Header(None, alias="X-Author-Channel")):
-        _require_author(channel)
+    def revoke(grant_id: str, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
         application.grants.revoke(grant_id)
         return {"grantId": grant_id, "revoked": True}
 

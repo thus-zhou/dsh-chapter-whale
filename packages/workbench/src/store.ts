@@ -83,7 +83,6 @@ export class WorkbenchStore {
   private readonly sessionIds = new Map<string, string>();
   private activation = 0;
   private readonly pendingByBook = new Map<string, string>();
-  private streamRetries = 0;
   private destroyed = false;
 
   constructor(transport: WorkbenchTransport, options: WorkbenchStoreOptions = {}) {
@@ -139,6 +138,17 @@ export class WorkbenchStore {
 
   async selectBook(bookId: string): Promise<void> {
     if (bookId === this.state.project.currentBookId && this.state.project.sessionId) return;
+    if (this.state.canvas.open && this.state.canvas.dirty) {
+      this.dispatch({ type: 'OVERLAY_OPEN', overlay: { kind: 'book-switch-confirm', bookId } });
+      return;
+    }
+    await this.activateBook(bookId);
+  }
+
+  /** 作者在“切书会丢弃未保存画布修改”确认框里确认后继续。 */
+  async confirmBookSwitch(bookId: string): Promise<void> {
+    const top = this.state.overlays[this.state.overlays.length - 1];
+    if (top?.kind === 'book-switch-confirm') this.dispatch({ type: 'OVERLAY_CLOSE_TOP' });
     await this.activateBook(bookId);
   }
 
@@ -208,6 +218,9 @@ export class WorkbenchStore {
       if (!meta) return;
       this.dispatch({ type: 'SNAPSHOT', snapshot, meta });
       this.subscribeStream(meta, snapshot.asOfSeq);
+      // 切书后授权与成本必须按新 bookId 重新取，不能沿用上一本的缓存。
+      void this.loadGrants();
+      void this.loadCosts();
     } catch (error) {
       if (generation !== this.activation || this.destroyed) return;
       const api = toWorkbenchError(error);
@@ -228,7 +241,6 @@ export class WorkbenchStore {
       cursor,
       (event) => {
         if (event.kind === 'persisted') lastSeq = Math.max(lastSeq, event.seq);
-        this.streamRetries = 0;
         let bookId = meta.bookId;
         if (event.kind === 'persisted' && event.bookId !== null) bookId = event.bookId;
         this.dispatch({
@@ -244,15 +256,8 @@ export class WorkbenchStore {
           void this.resync(meta);
           return;
         }
+        // 重连由 HttpTransport 按 Last-Event-ID 指数退避处理；这里只报错。
         this.dispatch({ type: 'NOTICE', text: errorText(error), tone: 'error' });
-        if (error.retryable && this.streamRetries < 3) {
-          this.streamRetries += 1;
-          setTimeout(() => {
-            if (!this.destroyed && this.state.project.sessionId === meta.sessionId) {
-              this.subscribeStream(meta, lastSeq);
-            }
-          }, 1200 * this.streamRetries);
-        }
       },
     );
   }
@@ -284,8 +289,9 @@ export class WorkbenchStore {
     this.pendingByBook.set(currentBookId, clientMessageId);
 
     const selectionTarget = this.state.canvas.open ? this.state.canvas.target : null;
+    const fromDraft = textOverride === undefined;
     const selection =
-      draft.selectedText && selectionTarget && selectionTarget.bookId === currentBookId
+      fromDraft && draft.selectedText && selectionTarget && selectionTarget.bookId === currentBookId
         ? {
             text: draft.selectedText,
             resourceId: selectionTarget.resourceId,
@@ -306,12 +312,13 @@ export class WorkbenchStore {
     };
 
     this.dispatch({ type: 'OPTIMISTIC', message: optimistic, meta });
-    this.dispatch({ type: 'DRAFT_CLEAR', bookId: currentBookId });
+    // 显式传入文本（如“采纳建议”）不是编辑框里的草稿，不得清空作者未发送内容。
+    if (fromDraft) this.dispatch({ type: 'DRAFT_CLEAR', bookId: currentBookId });
 
     const input: SubmitTurnInput = {
       clientMessageId,
       text,
-      attachmentRefs: draft.attachments.map((attachment) => attachment.ref),
+      attachmentRefs: fromDraft ? draft.attachments.map((attachment) => attachment.ref) : [],
       expectedSessionRev: this.state.project.sessionRev,
       ...(selection ? { selection } : {}),
     };
@@ -539,7 +546,7 @@ export class WorkbenchStore {
 
   setSettingsTab(tab: SettingsTab): void {
     this.dispatch({ type: 'SETTINGS_TAB', tab });
-    if (tab === 'permissions' && this.state.settings.grants.length === 0) void this.loadGrants();
+    if (tab === 'permissions') void this.loadGrants();
   }
 
   requestRevoke(grant: GrantDTO): void {
@@ -559,7 +566,15 @@ export class WorkbenchStore {
         opId: newId('op'),
         expectedPolicyRev: grant.policyRev,
       });
-      this.dispatch({ type: 'GRANT_REVOKED', grant: updated });
+      const merged: GrantDTO = {
+        ...grant,
+        ...updated,
+        grantId,
+        toolPattern: updated.toolPattern || grant.toolPattern,
+        scope: updated.scope && Object.keys(updated.scope).length > 0 ? updated.scope : grant.scope,
+        revokedAt: updated.revokedAt ?? new Date().toISOString(),
+      };
+      this.dispatch({ type: 'GRANT_REVOKED', grant: merged });
     } catch (error) {
       const api = toWorkbenchError(error);
       this.dispatch({ type: 'GRANT_REVOKING', grantId: null });
@@ -568,9 +583,14 @@ export class WorkbenchStore {
   }
 
   async loadGrants(): Promise<void> {
+    const bookId = this.state.project.currentBookId ?? undefined;
+    const generation = this.state.project.generation;
     this.dispatch({ type: 'GRANTS_LOADING' });
     try {
-      const grants = await this.transport.listGrants(this.state.project.currentBookId ?? undefined);
+      const grants = await this.transport.listGrants(bookId);
+      if (this.state.project.generation !== generation || (this.state.project.currentBookId ?? undefined) !== bookId) {
+        return;
+      }
       this.dispatch({ type: 'GRANTS_LOADED', grants });
     } catch (error) {
       this.dispatch({ type: 'GRANTS_ERROR', error: errorText(toWorkbenchError(error)) });
@@ -579,13 +599,18 @@ export class WorkbenchStore {
 
   async loadCosts(query?: CostQuery): Promise<void> {
     const next = query ?? this.state.settings.costQuery;
+    const bookId = this.state.project.currentBookId;
+    const generation = this.state.project.generation;
     if (query) this.dispatch({ type: 'COST_QUERY', query });
     this.dispatch({ type: 'COSTS_LOADING' });
     try {
       const report = await this.transport.getCosts({
         ...next,
-        ...(this.state.project.currentBookId ? { bookId: this.state.project.currentBookId } : {}),
+        ...(bookId ? { bookId } : {}),
       });
+      if (this.state.project.generation !== generation || this.state.project.currentBookId !== bookId) {
+        return;
+      }
       this.dispatch({ type: 'COSTS_LOADED', report });
     } catch (error) {
       this.dispatch({ type: 'COSTS_ERROR', error: errorText(toWorkbenchError(error)) });

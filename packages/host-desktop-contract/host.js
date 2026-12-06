@@ -2,11 +2,12 @@
  * 离线桌面宿主替身：只加载 packages/workbench/dist 的同一份构建产物。
  * 通过 window.__workbenchHost 暴露测试钩子；不实现任何真实桌面能力。
  */
-import { mountWorkbench, FakeTransport } from '../workbench/dist/workbench.js';
+import { mountWorkbench, FakeTransport, HttpTransport } from '../workbench/dist/workbench.js';
 import { createWorld } from './fixture.js';
 
 const params = new URLSearchParams(window.location.search);
 const initialWidth = Number(params.get('width') ?? 1280);
+const apiBase = params.get('api');
 const panel = document.getElementById('panel');
 if (!panel) throw new Error('缺少面板容器');
 
@@ -14,13 +15,19 @@ panel.style.width = `${initialWidth}px`;
 const widthInput = document.getElementById('harness-width');
 if (widthInput instanceof HTMLInputElement) widthInput.value = String(initialWidth);
 
-const transport = new FakeTransport(createWorld(), {
-  authorToken: crypto.randomUUID(),
-  latencyMs: 60,
-});
+const transport = apiBase
+  ? new HttpTransport({
+      baseUrl: apiBase,
+      reconnectBaseMs: 100,
+      reconnectMaxMs: 800,
+    })
+  : new FakeTransport(createWorld(), {
+      authorToken: crypto.randomUUID(),
+      latencyMs: 60,
+    });
 let handle = mountWorkbench(panel, transport, {
-  initialBookId: 'book-a',
-  authorChannelName: 'author-channel-fake',
+  initialBookId: params.get('book') ?? 'book-a',
+  authorChannelName: apiBase ? 'author-channel-http' : 'author-channel-fake',
 });
 let mountCalls = 1;
 let ready = false;
@@ -110,6 +117,9 @@ window.__workbenchHost = {
   selectBook(bookId) {
     return handle.store.selectBook(bookId);
   },
+  confirmBookSwitch(bookId) {
+    return handle.store.confirmBookSwitch(bookId);
+  },
   submit(text) {
     return handle.store.submitTurn(text);
   },
@@ -126,20 +136,23 @@ window.__workbenchHost = {
     handle.store.setSlot(slot);
   },
   holdResponses(value) {
-    transport.setHold(value);
-    if (!value) transport.release();
+    if ('setHold' in transport) transport.setHold(value);
+    if (!value && 'release' in transport) transport.release();
   },
   releaseResponses() {
-    transport.release();
+    if ('release' in transport) transport.release();
   },
   attemptModelApprovalDecision(approvalId = 'appr-1', decision = 'approve_once') {
+    if (!('attemptModelDecision' in transport)) {
+      return Promise.resolve({ ok: false, code: 'capability_unavailable', message: '当前传输没有模型通道' });
+    }
     return transport
       .attemptModelDecision(approvalId, decision)
       .then(() => ({ ok: true, code: null, message: null }))
       .catch((error) => ({ ok: false, code: error.code ?? 'unknown', message: error.message }));
   },
   getTransportStats() {
-    return { ...transport.stats };
+    return 'stats' in transport ? { ...transport.stats } : {};
   },
   dom() {
     const root = panel.querySelector('.wb-root');

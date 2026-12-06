@@ -9,7 +9,7 @@ from tests.migration.support import database_counts, fixture, find_entry
 
 from cw_migrate import backup
 from cw_migrate.backup import BackupError, DestinationInvalid
-from cw_migrate.restore import run_restore
+from cw_migrate.restore import RestoreError, run_restore
 
 
 class RestoreDrillTests(unittest.TestCase):
@@ -103,6 +103,22 @@ class RestoreDrillTests(unittest.TestCase):
                     backup_dir, Path(tmp) / "restore-with-passphrase", passphrase_file=passphrase
                 )
                 self.assertEqual("restore-verified", restored["state"])
+
+    def test_restore_workspace_must_match_the_backup_manifest(self):
+        with fixture("0.7.0") as built:
+            with tempfile.TemporaryDirectory() as tmp:
+                backup_dir = Path(tmp) / "backup"
+                backup.run_backup(built.workspace, backup_dir)
+                verified, _map = run_restore(
+                    backup_dir, Path(tmp) / "restore-ok", workspace=built.workspace
+                )
+                self.assertEqual("restore-verified", verified["state"])
+                with self.assertRaises(RestoreError):
+                    run_restore(
+                        backup_dir,
+                        Path(tmp) / "restore-wrong",
+                        workspace=Path(tmp) / "another-workspace",
+                    )
 
     def test_restored_credential_is_owner_only(self):
         with fixture("0.8.0") as built:

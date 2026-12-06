@@ -72,6 +72,11 @@ def resolve_effort(
                 chosen = candidate["effort"]
                 source = label
                 break
+        if chosen == "auto" and default_effort and default_effort != "auto":
+            # The workspace-wide default is an author setting: it outranks the
+            # per-scene inference but never a book/global scene override.
+            chosen = default_effort
+            source = "global default"
         if chosen == "auto":
             chosen = SCENE_DEFAULTS.get(scene, "medium")
             source = f"auto inference for {scene}"

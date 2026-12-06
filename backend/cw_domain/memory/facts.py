@@ -11,6 +11,10 @@ from cw_core.ids import new_id
 from cw_core.timeutil import iso_utc
 
 AUTHORITY_ORDER = {"author_locked": 5, "author": 4, "published": 3, "confirmed": 2, "extracted": 1}
+# Authorities a model-facing tool may mint without an author-channel operation.
+# author_locked always requires the author channel; the tools layer is expected
+# to narrow this further to extracted/confirmed.
+AGENT_AUTHORITIES = ("extracted", "confirmed", "published", "author")
 
 
 class FactStore:
@@ -32,14 +36,30 @@ class FactStore:
         valid_to_chapter: Optional[int] = None,
         authority: str = "extracted",
         status: str = "active",
+        from_author_channel: bool = False,
     ) -> Dict[str, Any]:
         if not subject or not predicate:
             raise Invalid("fact subject and predicate are required")
         if authority not in AUTHORITY_ORDER:
             raise Invalid(f"unknown authority {authority}")
-        fact_id = new_id("fact")
-        now = iso_utc(self.clock.now())
+        if authority not in AGENT_AUTHORITIES and not from_author_channel:
+            raise Invalid("author/author_locked facts require an author-channel operation")
+        source_chapter: Optional[int] = None
         with self.store.tx():
+            if source_version_id:
+                row = self.db.execute(
+                    "SELECT c.number FROM versions v JOIN chapters c ON c.chapter_id=v.chapter_id"
+                    " WHERE v.version_id=?", (source_version_id,),
+                ).fetchone()
+                if row is None:
+                    raise NotFound(f"source version {source_version_id} not found")
+                source_chapter = int(row["number"])
+                if valid_from_chapter is None:
+                    valid_from_chapter = source_chapter
+                elif int(valid_from_chapter) < source_chapter:
+                    raise Invalid("validFromChapter cannot predate the source chapter")
+            fact_id = new_id("fact")
+            now = iso_utc(self.clock.now())
             self.db.execute(
                 "INSERT INTO facts (fact_id, subject, predicate, value, source_version_id, quote, story_time,"
                 " valid_from_chapter, valid_to_chapter, authority, status, created_utc)"
@@ -73,8 +93,16 @@ class FactStore:
         }
 
     def confirm(self, fact_id: str) -> Dict[str, Any]:
+        """Confirm a fact without ever lowering its authority rank."""
         with self.store.tx():
-            self.db.execute("UPDATE facts SET status='active', authority='confirmed' WHERE fact_id=?", (fact_id,))
+            row = self.db.execute("SELECT authority FROM facts WHERE fact_id=?", (fact_id,)).fetchone()
+            if row is None:
+                raise NotFound(f"fact {fact_id} not found")
+            current = row["authority"]
+            rank = AUTHORITY_ORDER.get(current, 0)
+            new_authority = current if rank >= AUTHORITY_ORDER["confirmed"] else "confirmed"
+            self.db.execute("UPDATE facts SET status='active', authority=? WHERE fact_id=?",
+                            (new_authority, fact_id))
         return self.get(fact_id)
 
     def lock(self, fact_id: str) -> Dict[str, Any]:
@@ -84,6 +112,9 @@ class FactStore:
         return self.get(fact_id)
 
     def invalidate(self, fact_id: str, reason: str = "") -> Dict[str, Any]:
+        fact = self.get(fact_id)
+        if fact["authority"] == "author_locked":
+            raise Invalid("author_locked facts cannot be invalidated without an explicit unlock")
         with self.store.tx():
             self.db.execute("UPDATE facts SET status='inactive' WHERE fact_id=?", (fact_id,))
         fact = self.get(fact_id)
@@ -93,9 +124,13 @@ class FactStore:
     def for_chapter(self, chapter_number: int, *, query: Optional[str] = None,
                     limit: int = 40) -> Dict[str, Any]:
         rows = self.db.execute(
-            "SELECT * FROM facts WHERE status='active'"
-            " AND (valid_from_chapter IS NULL OR valid_from_chapter<=?)"
-            " AND (valid_to_chapter IS NULL OR valid_to_chapter>=?)",
+            "SELECT f.* FROM facts f"
+            " LEFT JOIN versions v ON v.version_id=f.source_version_id"
+            " LEFT JOIN chapters c ON c.chapter_id=v.chapter_id"
+            " WHERE f.status='active'"
+            " AND (COALESCE(f.valid_from_chapter, c.number) IS NULL"
+            "      OR COALESCE(f.valid_from_chapter, c.number)<=?)"
+            " AND (f.valid_to_chapter IS NULL OR f.valid_to_chapter>=?)",
             (int(chapter_number), int(chapter_number)),
         ).fetchall()
         facts = [self._row(row) for row in rows]
@@ -107,9 +142,11 @@ class FactStore:
                 score = sum(1 for term in terms if term in blob)
                 if score:
                     scored.append((score, fact))
+            # Relevance first, authority only as a tie-break.
             scored.sort(key=lambda item: (-item[0], -item[1]["authorityRank"]))
             facts = [fact for _, fact in scored]
-        facts.sort(key=lambda fact: -fact["authorityRank"])
+        else:
+            facts.sort(key=lambda fact: -fact["authorityRank"])
         omitted = []
         if limit and len(facts) > limit:
             omitted = [fact["factId"] for fact in facts[limit:]]

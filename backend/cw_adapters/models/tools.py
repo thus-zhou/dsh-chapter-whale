@@ -37,7 +37,8 @@ def _costs(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     ledger = ctx.require("usage_ledger")
     return ledger.costs(book_id=args.get("bookId"), chapter_id=args.get("chapterId"),
                         from_utc=args.get("fromUtc"), to_utc=args.get("toUtc"),
-                        group_by=args.get("groupBy") or "day", limit=int(args.get("limit") or 500))
+                        group_by=args.get("groupBy") or "day", limit=int(args.get("limit") or 500),
+                        cursor=args.get("cursor"))
 
 
 def _config(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
@@ -72,7 +73,9 @@ def register_model_tools(registry: ToolRegistry) -> None:
         description="查看费用汇总",
         input_schema={"type": "object", "properties": {"bookId": {"type": "string"},
                                                        "chapterId": {"type": "string"},
-                                                       "groupBy": {"type": "string"}}}), _costs))
+                                                       "groupBy": {"type": "string"},
+                                                       "limit": {"type": "integer"},
+                                                       "cursor": {"type": "string"}}}), _costs))
     registry.register(Tool(ToolSpec(
         id="config.propose", version="1.0.0", risk=1, effect="change_config",
         idempotency="operation_key", timeout_ms=15000, description="提出模型配置修改（返回 diff）",

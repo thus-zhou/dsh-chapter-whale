@@ -17,6 +17,7 @@ function PriceRow({
   modelLabel,
   store,
   saving,
+  expectedRev,
 }: {
   providerId: string;
   providerLabel: string;
@@ -24,6 +25,7 @@ function PriceRow({
   modelLabel: string;
   store: WorkbenchStore;
   saving: boolean;
+  expectedRev: number;
 }): React.ReactElement {
   const [currency, setCurrency] = useState<Currency>('CNY');
   const [input, setInput] = useState('');
@@ -48,7 +50,7 @@ function PriceRow({
     setLocalError(null);
     void store.savePrice(providerId, {
       modelId,
-      expectedRev: null,
+      expectedRev,
       effectiveFromUtc: `${effective}T00:00:00Z`,
       currency,
       input,
@@ -122,7 +124,15 @@ export function ModelsPricing({
   store: WorkbenchStore;
   state: WorkbenchState;
 }): React.ReactElement {
-  const providers = state.project.capabilities?.pricing.providers ?? [];
+  const providers = state.project.capabilities?.pricing?.providers ?? [];
+  const priceRevFor = (providerId: string, model: { modelId: string; hasPriceHistory: boolean; priceRev?: number }): number => {
+    const receipt = state.settings.priceReceipt;
+    if (receipt && receipt.providerId === providerId && receipt.modelId === model.modelId) {
+      return receipt.rev;
+    }
+    if (typeof model.priceRev === 'number') return model.priceRev;
+    return model.hasPriceHistory ? 1 : 0;
+  };
   const missing = providers.flatMap((provider) =>
     provider.models
       .filter((model) => !model.hasPriceHistory)
@@ -157,6 +167,7 @@ export function ModelsPricing({
                 modelLabel={model.label}
                 store={store}
                 saving={savingPrice}
+                expectedRev={priceRevFor(provider.providerId, model)}
               />
             ))}
           </div>
