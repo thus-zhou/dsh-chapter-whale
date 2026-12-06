@@ -117,9 +117,10 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
     @guard
     def create_chapter(identity: str, data: dict | None = None):
         result = chapter_editor.new_chapter(_book(identity), data or {})
+        cid = result.get("chapter_id") or result.get("chapter")
         _emit_workbench_event(identity, "chapter_created",
-                              f"新建第{result.get('chapter')}章",
-                              {"chapter": result.get("chapter"), "version_id": result.get("version_id")})
+                              f"新建第{cid}章",
+                              {"chapter": cid, "chapter_id": cid, "version_id": result.get("version_id")})
         return result
 
     @app.put("/api/projects/{identity}/chapters/{chapter}")
@@ -129,7 +130,7 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
         _emit_workbench_event(identity, "chapter_saved",
                               f"保存第{chapter}章正式版本",
                               {"chapter": int(chapter), "version_id": result.get("version_id"),
-                               "sha256": result.get("content_sha256")})
+                               "sha256": result.get("content_sha256") or result.get("sha256")})
         return result
 
     @app.delete("/api/projects/{identity}/chapters/{chapter}")
@@ -255,7 +256,8 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
         result = chapter_editor.restore_trash(_book(identity), entry,
                                               op_id=str((data or {}).get("op_id") or ""))
         _emit_workbench_event(identity, "chapter_restored",
-                              f"恢复回收站章节 {entry}", {"entry": entry})
+                              f"恢复回收站章节 {entry}",
+                              {"entry": entry, "chapter": result.get("chapter_id")})
         return result
 
     @app.get("/api/projects/{identity}/chapters/{chapter}/previews")

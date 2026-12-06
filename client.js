@@ -4467,19 +4467,21 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                                         ? 'warn'
                                         : 'mute',
                                   },
-                                  row.reviewed
-                                    ? row.review_status === 'human_approved'
-                                      ? '人工复核通过'
-                                      : row.review_status === 'pass'
-                                        ? 'D 通过'
-                                        : row.review_status === 'waived_by_E'
-                                          ? 'E 授权'
-                                          : row.review_status === 'waived_by_author_rule'
-                                            ? '按规则免审'
-                                            : row.review_status || '已审查'
-                                    : row.human_review_required
-                                      ? '待人工复核'
-                                      : '未审查',
+                                    row.reviewed
+                                      ? row.review_status === 'human_approved'
+                                        ? '人工复核通过'
+                                        : row.review_status === 'author_confirmed'
+                                          ? '作者已定稿'
+                                          : row.review_status === 'pass'
+                                            ? 'D 通过'
+                                            : row.review_status === 'waived_by_E'
+                                              ? 'E 授权'
+                                              : row.review_status === 'waived_by_author_rule'
+                                                ? '按规则免审'
+                                                : row.review_status || '已审查'
+                                      : row.human_review_required
+                                        ? '待人工复核'
+                                        : '未审查',
                                 ),
                               ),
                               e(
@@ -6385,19 +6387,27 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                   content: wbNormalizeLf(data.content),
                   blocked: false,
                 };
+            const preserveSameChapterText = Boolean(
+              settings.sameChapter
+              && !settings.reset
+              && doc.content === textRef.current
+              && doc.title === titleRef.current,
+            );
             if (settings.reset) {
               undoRef.current = new WorkbenchCore.UndoStack(20);
               adapterRef.current = new WorkbenchCore.EditorAdapter({ text: doc.content, title: doc.title });
               setUndoState({ undo: false, redo: false });
-            } else if (adapterRef.current) {
+            } else if (!preserveSameChapterText && adapterRef.current) {
               adapterRef.current.setValue(doc.content, true);
             }
-            titleRef.current = doc.title;
-            textRef.current = doc.content;
+            if (!preserveSameChapterText) {
+              titleRef.current = doc.title;
+              textRef.current = doc.content;
+              setTitle(doc.title);
+              setText(doc.content);
+            }
             lastTitleRef.current = doc.title;
             lastTextRef.current = doc.content;
-            setTitle(doc.title);
-            setText(doc.content);
             setDirtyFlag(false);
             setDraftState(doc.hasDraft ? 'saved' : 'idle');
             if (settings.reset) {
@@ -6906,6 +6916,17 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 const latest = pending.length ? pending[pending.length - 1] : payload;
                 const kind = String(latest.kind || latest.type || '');
                 if (kind !== 'resync_required' && kind.indexOf('chapter') < 0 && kind.indexOf('draft') < 0) return;
+                const detail = (latest && latest.payload) || {};
+                const activeChapter = chapterRef.current ? String(chapterRef.current.id) : '';
+                if (kind === 'draft_saved' && activeChapter && String(detail.chapter) === activeChapter
+                    && detail.draft_id && detail.draft_id === identityRef.current.draft_id
+                    && Number(detail.draft_revision || 0) <= Number(identityRef.current.draft_revision || 0)) {
+                  return;
+                }
+                if (kind === 'chapter_saved' && activeChapter && String(detail.chapter) === activeChapter
+                    && detail.version_id && detail.version_id === baseRef.current.version_id) {
+                  return;
+                }
                 if (roomTimerRef.current) clearTimeout(roomTimerRef.current);
                 roomTimerRef.current = setTimeout(() => {
                   roomTimerRef.current = null;
@@ -9760,7 +9781,25 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               e(
                 'div',
                 { className: 'nh-chips' },
-                e(Badge, { tone: latest.reviewed ? 'ok' : 'mute' }, latest.reviewed ? `已审：${latest.review_status || '通过'}` : '尚未审查'),
+                e(
+                  Badge,
+                  { tone: latest.reviewed ? 'ok' : 'mute' },
+                  latest.reviewed
+                    ? `已审：${
+                        latest.review_status === 'human_approved'
+                          ? '人工复核通过'
+                          : latest.review_status === 'author_confirmed'
+                            ? '作者已定稿'
+                            : latest.review_status === 'pass'
+                              ? 'D 通过'
+                              : latest.review_status === 'waived_by_E'
+                                ? 'E 授权'
+                                : latest.review_status === 'waived_by_author_rule'
+                                  ? '按规则免审'
+                                  : latest.review_status || '通过'
+                      }`
+                    : '尚未审查',
+                ),
                 report
                   ? e(Badge, { tone: report.quality_pass ? 'ok' : 'err' }, `质量 ${knownText(report.total)} · ${report.review_decision || '未知'}`)
                   : e(Badge, { tone: 'mute' }, '暂无质量报告'),
@@ -13735,7 +13774,19 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                       { className: 'nh-row', style: { gap: 10, marginBottom: 10 } },
                       e(Badge, { tone: 'mute' }, `${num(data.words)} 字`),
                       data.reviewed
-                        ? e(Badge, { tone: 'ok' }, data.review_status === 'human_approved' ? '人工复核通过' : '已审查')
+                        ? e(
+                            Badge,
+                            { tone: 'ok' },
+                            data.review_status === 'human_approved'
+                              ? '人工复核通过'
+                              : data.review_status === 'author_confirmed'
+                                ? '作者已定稿'
+                                : data.review_status === 'waived_by_author_rule'
+                                  ? '按规则免审'
+                                  : data.review_status === 'waived_by_E'
+                                    ? 'E 授权'
+                                    : '已审查',
+                          )
                         : data.human_review_required
                           ? e(Badge, { tone: 'warn' }, '待人工复核')
                           : e(Badge, { tone: 'warn' }, '未审查'),

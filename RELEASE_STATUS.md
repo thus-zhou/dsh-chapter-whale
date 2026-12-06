@@ -2,10 +2,10 @@
 
 ## 0.8.0 候选版本
 
-[PR #4](https://github.com/thus-zhou/dsh-chapter-whale/pull/4) 的候选版本为 `0.8.0`（本版本严格作为 `0.8.0` 发布），功能和修复见 [更新日志](CHANGELOG.md)。源码清单包含 `1189` 个受管后端文件（完整清单共 `3442` 项），`buildId` 为 `b2d0e880048667abc902d24a2a3a80a3d590a105575b41c2be6bceadbfa15c0c`。
+[PR #4](https://github.com/thus-zhou/dsh-chapter-whale/pull/4) 的候选版本为 `0.8.0`（本版本严格作为 `0.8.0` 发布），功能和修复见 [更新日志](CHANGELOG.md)。源码清单包含 `1189` 个受管后端文件（完整清单共 `3442` 项），`buildId` 为 `283365ac73efbb2c08eebdf5871be17dc5f4cdaf71dce92289934e2909fe1fa4`。
 
 - **干净源码门禁（`node scripts/check-release.mjs --local`）**：`1189` 个文件与清单一致，跳过 `2253` 个缺席 `runtime` 项，`buildId` 复算一致。
-- **Node / 面板与宿主桥契约（`npm test`）**：共 `224` 项，`223 pass / 0 fail / 1 skipped`（Windows 11，POSIX-only 用例跳过）。
+- **Node / 面板与宿主桥契约（`npm test`）**：共 `225` 项，`224 pass / 0 fail / 1 skipped`（Windows 11，POSIX-only 用例跳过）。
 - **发行与文档回归（`node --test scripts/test-release-fix.mjs`）**：共 `8` 项，`7 pass / 0 fail / 1 skipped`。
 - **后端集成层（`python -B -X utf8 -m unittest discover -s backend/integration -t backend`）**：共 `1721` 项，全部通过（`0 fail / 0 error / 24 skipped`）。
 - **后端管理层（`python -B -X utf8 -m unittest discover -s backend/manager -t backend`）**：共 `290` 项，全部通过（`0 fail / 0 error / 1 skipped`）。

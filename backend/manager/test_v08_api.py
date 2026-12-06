@@ -274,10 +274,16 @@ class V08ApiTests(unittest.TestCase):
             )
             self.assertEqual(saved.status_code, 200, saved.text)
             loop.run_until_complete(asyncio.sleep(0))
-            kinds = []
+            events = []
             while not queue.empty():
-                kinds.append(queue.get_nowait().get("kind"))
+                events.append(queue.get_nowait())
+            kinds = [item.get("kind") for item in events]
             self.assertEqual(kinds, ["chapter_created", "draft_saved", "chapter_saved"])
+            self.assertEqual(events[0]["summary"], "新建第1章")
+            self.assertEqual(events[0]["payload"]["chapter"], 1)
+            self.assertEqual(events[0]["payload"]["chapter_id"], 1)
+            self.assertTrue(events[2]["payload"]["version_id"])
+            self.assertTrue(events[2]["payload"]["sha256"])
         finally:
             agent_room.broadcaster.unsubscribe(token)
 

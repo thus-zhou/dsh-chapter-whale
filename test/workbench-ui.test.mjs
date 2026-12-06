@@ -690,3 +690,18 @@ test('761–767px stays on the desktop dock and desktop workbench layout (D-16)'
   assert.match(overlap, /main:not\(\.pair-shell\)\s*\{[\s\S]*?padding-bottom:\s*42px/);
   assert.match(css, /@media \(max-width: 760px\)/, 'workbench mobile breakpoint must end at 760px');
 });
+
+test('前后端 SSE 自回声抑制、切书元数据隔离与 author_confirmed 中文标签一致', () => {
+  const client = read('client.js');
+  const appJs = read('backend/manager/static/app.js');
+
+  assert.match(js, /if \(kind === "draft_saved"[\s\S]*?detail\.draft_id === state\.draft\.id/);
+  assert.match(js, /if \(kind === "chapter_saved"[\s\S]*?detail\.version_id === state\.baseVersionId/);
+  assert.match(js, /const projectId = state\.projectId;[\s\S]*?if \(projectId !== state\.projectId\) return;/);
+
+  assert.match(client, /preserveSameChapterText/);
+  assert.match(client, /if \(kind === 'draft_saved'[\s\S]*?detail\.draft_id === identityRef\.current\.draft_id/);
+  assert.match(client, /if \(kind === 'chapter_saved'[\s\S]*?detail\.version_id === baseRef\.current\.version_id/);
+  assert.match(client, /author_confirmed[\s\S]*?作者已定稿/);
+  assert.match(appJs, /"author_confirmed"\?"作者已定稿"/);
+});

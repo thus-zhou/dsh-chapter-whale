@@ -1156,7 +1156,18 @@
     if (!events || !events.length) return;
     const relevant = events.some((item) => {
       const kind = String(item.kind || item.type || "");
-      return kind === "resync_required" || kind.indexOf("chapter") >= 0 || kind.indexOf("draft") >= 0;
+      if (kind !== "resync_required" && kind.indexOf("chapter") < 0 && kind.indexOf("draft") < 0) return false;
+      const detail = (item && item.payload) || {};
+      if (kind === "draft_saved" && state.currentId && Number(detail.chapter) === Number(state.currentId)
+          && detail.draft_id && detail.draft_id === state.draft.id
+          && Number(detail.draft_revision || 0) <= Number(state.draft.revision || 0)) {
+        return false;
+      }
+      if (kind === "chapter_saved" && state.currentId && Number(detail.chapter) === Number(state.currentId)
+          && detail.version_id && detail.version_id === state.baseVersionId) {
+        return false;
+      }
+      return true;
     });
     if (!relevant) return;
     clearTimeout(state.roomRefreshTimer);
@@ -2319,9 +2330,11 @@
   }
 
   async function refreshChapterMeta(id) {
-    if (!id || !state.projectId) return;
+    const projectId = state.projectId;
+    if (!id || !projectId) return;
     try {
-      const data = await api("/api/projects/" + enc(state.projectId) + "/chapters/" + enc(id), "GET", undefined, 15000);
+      const data = await api("/api/projects/" + enc(projectId) + "/chapters/" + enc(id), "GET", undefined, 15000);
+      if (projectId !== state.projectId) return;
       state.chapterStates.set(Number(id), data);
       updateChapterBadge(id);
       if (Number(id) === state.currentId && state.chapter) {

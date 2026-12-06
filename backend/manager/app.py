@@ -2377,9 +2377,21 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
     def restore_chapter(identity: str, chapter: int, data: RestoreInput):
         if chapter <= 0: raise ValueError("章节号无效")
         from integration import version_history
-        return version_history.restore(Path(project(identity)["path"]), chapter, data.version_id,
-                                       op_id=data.op_id, restore_title=data.restore_title,
-                                       config=load_ai())
+        result = version_history.restore(Path(project(identity)["path"]), chapter, data.version_id,
+                                         op_id=data.op_id, restore_title=data.restore_title,
+                                         config=load_ai())
+        try:
+            from integration import agent_room
+            agent_room.broadcaster.publish({
+                "project_id": identity,
+                "channel": "workbench",
+                "kind": "chapter_restored",
+                "summary": f"恢复第{chapter}章历史版本",
+                "payload": {"chapter": int(chapter), "version_id": data.version_id},
+            })
+        except Exception:
+            pass
+        return result
 
     @app.post("/api/projects/{identity}/chapters/{chapter}/review")
     def review_existing(identity: str, chapter: int):
