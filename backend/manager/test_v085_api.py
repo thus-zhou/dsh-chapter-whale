@@ -652,6 +652,73 @@ class V085ApiTests(unittest.TestCase):
         ids = self._stream_ids(10**30, 0)
         self.assertEqual(ids, [])
 
+    def test_chief_room_state_preserves_session_when_project_supplied(self):
+        db_path = self.root / "agent_room.sqlite3"
+        agent_room.append_event(
+            db_path, session_id="s1", project_id=self.identity,
+            channel="chief_chat", sender_role="author", kind="message", summary="会话一")
+        agent_room.append_event(
+            db_path, session_id="s2", project_id=self.identity,
+            channel="chief_chat", sender_role="author", kind="message", summary="会话二")
+
+        scoped = self.client.get("/api/chief/room/state",
+                                 params={"project_id": self.identity, "session_id": "s1"})
+        self.assertEqual(scoped.status_code, 200, scoped.text)
+        summaries = [item["summary"] for item in scoped.json()["events"]]
+        self.assertEqual(summaries, ["会话一"])
+
+        project_all = self.client.get("/api/chief/room/state",
+                                      params={"project_id": self.identity})
+        self.assertEqual(project_all.status_code, 200, project_all.text)
+        self.assertEqual([item["summary"] for item in project_all.json()["events"]],
+                         ["会话一", "会话二"])
+
+    def test_amend_release_and_cancel_coordinate_task_queue(self):
+        from integration import concurrent_engine
+
+        directive = self.client.post(
+            f"/api/projects/{self.identity}/chief/directives",
+            json={"title": "主线调整", "instruction": "写第二章"},
+            headers=self.headers,
+        ).json()
+        task = concurrent_engine.submit(
+            self.project, {"action": "noop", "directive_id": directive["id"]},
+            task_id="t_amend_sync", priority="P1",
+        )
+        self.assertEqual(task["state"], "pending")
+
+        amended = self.client.post(
+            f"/api/projects/{self.identity}/directives/{directive['id']}/amend",
+            json={"instruction": "先停一下", "task_ids": [], "fallback": "wait"},
+            headers=self.headers,
+        )
+        self.assertEqual(amended.status_code, 200, amended.text)
+        amendment_id = amended.json()["amendment"]["amendment_id"]
+        self.assertEqual(concurrent_engine.get(self.project, "t_amend_sync")["state"], "held")
+
+        released = self.client.post(
+            f"/api/projects/{self.identity}/directives/{directive['id']}/amendments/{amendment_id}/release",
+            headers=self.headers,
+        )
+        self.assertEqual(released.status_code, 200, released.text)
+        self.assertEqual(released.json()["released_queue_tasks"], ["t_amend_sync"])
+        self.assertEqual(concurrent_engine.get(self.project, "t_amend_sync")["state"], "pending")
+
+        amended_again = self.client.post(
+            f"/api/projects/{self.identity}/directives/{directive['id']}/amend",
+            json={"instruction": "再次暂停", "task_ids": [], "fallback": "wait"},
+            headers=self.headers,
+        )
+        self.assertEqual(amended_again.status_code, 200, amended_again.text)
+        self.assertEqual(concurrent_engine.get(self.project, "t_amend_sync")["state"], "held")
+
+        cancelled = self.client.post(
+            f"/api/projects/{self.identity}/directives/{directive['id']}/cancel",
+            headers=self.headers,
+        )
+        self.assertEqual(cancelled.status_code, 200, cancelled.text)
+        self.assertEqual(concurrent_engine.get(self.project, "t_amend_sync")["state"], "pending")
+
 
 if __name__ == "__main__":
     unittest.main()

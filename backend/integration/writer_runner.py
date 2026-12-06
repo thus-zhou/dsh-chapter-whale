@@ -38,7 +38,7 @@ from . import concurrent_engine, publication_state
 
 
 def _prepare_world_context(project_root: Path, chapter_id: int) -> Dict[str, Any]:
-    """在生成前构建并持久化 v0.9 世界状态上下文（C3-01）。
+    """在生成前构建并持久化世界状态上下文（C3-01）。
 
     ``build_context(persist=True)`` 会把 manifest 写进 ``context_manifests``；
     返回的文本注入 B/C 的 prompt。数据库不可用时返回显式诊断而不是静默空串，

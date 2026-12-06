@@ -27,6 +27,22 @@ def sanitized_result(result):
         return {'status':'failed','error':'结果脱敏失败；原始结果未落盘或输出'}
 
 
+def _notify_manager(payload: dict) -> bool:
+    """Best-effort loopback wake signal to the running manager process."""
+    token = os.environ.get("CHAPTER_WHALE_INTERNAL_TOKEN", "")
+    raw_port = os.environ.get("CHAPTER_WHALE_MANAGER_PORT", "")
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError):
+        return False
+    if not token or port <= 0:
+        return False
+    try:
+        return bool(concurrent_engine.LoopbackNotifier(port, token, timeout=1.0).notify(payload))
+    except Exception:
+        return False
+
+
 def result_file(result):
     destination=os.getenv('NOVEL_HELPER_MANAGER_RESULT')
     if destination:bridge.write_json_atomic(Path(destination),sanitized_result(result))
@@ -193,6 +209,7 @@ def process_one_task(project: Path, owner: str, *, max_slots: int = 4,
         if isinstance(post_save, dict) and post_save.get("status") == "receipt_update_failed":
             raise RuntimeError("正文已保存，保存后的处理结果仍待写回回执")
         concurrent_engine.complete(project, task_id, owner=owner, pause_path=pause_path)
+        _notify_manager({"kind": "task_queue", "task_id": task_id, "status": "completed", "project": str(project)})
         return {"status": "completed", "claimed": True, "task_id": task_id, "result": outcome}
     except Exception as exc:
         err = str(exc) or type(exc).__name__
@@ -200,9 +217,11 @@ def process_one_task(project: Path, owner: str, *, max_slots: int = 4,
             if (isinstance(exc, concurrent_engine.SchedulerError)
                     and exc.code in {"task_paused", "hold_pending"}
                     and concurrent_engine.defer_before_commit(project, task_id, owner, exc.code)):
+                _notify_manager({"kind": "task_queue", "task_id": task_id, "status": "deferred", "reason": exc.code})
                 return {"status": "deferred", "claimed": True, "task_id": task_id, "reason": exc.code}
             concurrent_engine.fail(project, task_id, owner=owner, error=err,
                                    max_attempts=attempts, retryable=retryable)
+            _notify_manager({"kind": "task_queue", "task_id": task_id, "status": "failed", "error": err})
         except Exception:
             pass
         return {"status": "failed", "claimed": True, "task_id": task_id, "error": err}
@@ -329,6 +348,8 @@ def main():
                 result = scheduler.run_once(args.job_id)
         result=sanitized_result(result)
         result_file(result)
+        _notify_manager({"kind": "operation_finished", "command": args.command,
+                         "status": result.get("status"), "project": args.project})
         print(json.dumps(result, ensure_ascii=False, default=str), flush=True)
         return 0 if result.get("status") in {"success", "progress", "configured", "generated", "reviewed", "authorized", "queued", "logged_in", "already_run", "already_ran", "ok", "learned", "planned", "polished", "preview", "memory_synced"} else 2
     except Exception as exc:

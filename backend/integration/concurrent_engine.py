@@ -1,4 +1,4 @@
-"""两层并发引擎（v0.9 三期）。
+"""两层并发引擎（0.8.0）。
 
 P0 快道永远先于 P1 自动日更与 P2 批量；P2 最多占用 ``max_slots - 1`` 个槽，
 给作者手动操作保留至少一个空位。暂停分三级：全局 / 项目 / 任务，子任务
@@ -480,7 +480,7 @@ def project_paused(project, *, pause_path=None) -> bool:
     """True when this project's task queue is paused (project or global scope).
 
     审计 C-09：v0.8 的 ops/scheduler 在派发前也要看这里，否则「全站急停」
-    只拦住一个没有消费者的 v0.9 队列。
+    只拦住一个没有消费者的任务队列。
     审计 C3-23：暂停表损坏/被锁时按“已暂停”处理（fail-closed），不能因为
     SQLite 错误让作者以为自动化仍在受控状态。
     审计 P1-A28：同时检查全站急停文件 ``global_paused()``。

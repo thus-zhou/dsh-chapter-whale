@@ -846,13 +846,24 @@ def list_previews(project, chapter: int) -> Dict[str, Any]:
     if not wb.db_path(project).exists():
         return {"chapter_id": int(chapter), "previews": [], "count": 0}
     with wb.connect(project) as db:
+        has_preview = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='preview_index'"
+        ).fetchone()
+        if not has_preview:
+            return {"chapter_id": int(chapter), "previews": [], "count": 0}
+        has_hunks = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='annotation_hunks'"
+        ).fetchone() is not None
         rows = [dict(r) for r in db.execute(
             "SELECT * FROM preview_index WHERE chapter_id=? ORDER BY created_at", (int(chapter),))]
         for row in rows:
             row["artifacts"] = json.loads(row.pop("artifacts_json") or "{}")
-            row["hunks"] = [_row_hunk(h) for h in db.execute(
-                "SELECT * FROM annotation_hunks WHERE preview_id=? ORDER BY char_start, id",
-                (row["preview_id"],))]
+            row["hunks"] = (
+                [_row_hunk(h) for h in db.execute(
+                    "SELECT * FROM annotation_hunks WHERE preview_id=? ORDER BY char_start, id",
+                    (row["preview_id"],))]
+                if has_hunks else []
+            )
     return {"chapter_id": int(chapter), "previews": rows, "count": len(rows)}
 
 

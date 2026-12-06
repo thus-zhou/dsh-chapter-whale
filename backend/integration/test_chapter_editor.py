@@ -447,6 +447,69 @@ class LocalToolsTest(unittest.TestCase):
             self.assertTrue(preview["needs_badge"])
             self.assertTrue(preview["triggers"])
 
+    def test_review_state_tracks_body_digest_and_human_approved(self):
+        from fanqie_auto_publish import publication_safety
+        from integration import annotations, publication_state, quality_score
+
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            seed(project, 1, "第一章初稿。\n")
+            state = ce.chapter_state(project, 1)
+            digest = publication_safety.body_digest("第一章初稿。\n")
+            scores = {name: 88 for name, *_ in quality_score.DIMENSIONS}
+            publication_state._update(project, 1, lambda entry: entry.update({
+                "sha256": state["sha256"],
+                "review": {
+                    "success": True,
+                    "review_decision": "pass",
+                    "needs_revision": False,
+                    "body_sha256": digest,
+                    "version_id": state["version_id"],
+                    "quality": {"scores": scores, "body_sha256": digest},
+                },
+            }))
+            fresh = ce.chapter_state(project, 1)["review_state"]
+            self.assertTrue(fresh["reviewed"])
+            self.assertTrue(fresh["publish_eligible"])
+            self.assertFalse(fresh["stale"])
+
+            save(project, 1, "第一章改稿。\n", op_id="op-e04-edit",
+                 expected_version_id=state["version_id"],
+                 expected_content_sha256=state["sha256"])
+            edited = ce.chapter_state(project, 1)
+            self.assertFalse(edited["review_state"]["reviewed"])
+            self.assertFalse(edited["review_state"]["publish_eligible"])
+            self.assertTrue(edited["review_state"]["stale"])
+
+            new_digest = publication_safety.body_digest("第一章改稿。\n")
+            publication_state._update(project, 1, lambda entry: entry.update({
+                "sha256": edited["sha256"],
+                "review": {
+                    "review_decision": "human_approved",
+                    "human_review_approved": True,
+                    "body_sha256": new_digest,
+                },
+            }))
+            approved = ce.chapter_state(project, 1)["review_state"]
+            self.assertTrue(approved["reviewed"])
+            self.assertTrue(approved["publish_eligible"])
+            self.assertFalse(approved["stale"])
+
+            save(project, 1, "第一章再改。\n", op_id="op-e04-edit2",
+                 expected_version_id=edited["version_id"],
+                 expected_content_sha256=edited["sha256"])
+            stale_approved = ce.chapter_state(project, 1)["review_state"]
+            self.assertFalse(stale_approved["reviewed"])
+            self.assertFalse(stale_approved["publish_eligible"])
+            self.assertTrue(stale_approved["stale"])
+
+            # E-02: empty 0-byte workbench.sqlite3 must return empty previews cleanly
+            db_file = wb.db_path(project)
+            db_file.parent.mkdir(parents=True, exist_ok=True)
+            db_file.write_bytes(b"")
+            previews = annotations.list_previews(project, 1)
+            self.assertEqual(previews, {"chapter_id": 1, "previews": [], "count": 0})
+
 
 if __name__ == "__main__":
     unittest.main()

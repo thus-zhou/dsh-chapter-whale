@@ -725,7 +725,7 @@ def submit_chapter(project, *, platform: str, account: str, platform_book_id: st
                 "writes": 0, "version_id": content.get("version_id"),
                 "reason": f"正文未绑定当前版本的审查回执（{reviewed.get('reason')}）："
                           "先审查当前稿再提交"}
-    # E-01G：v0.9 质量层是第二事实源。只拦“与当前版本一致”的 block 结论；
+    # E-01G：质量层是第二事实源。只拦“与当前版本一致”的 block 结论；
     # 未审查/旧版本结论不阻断 legacy 路径，但会随响应返回给调用方。
     quality = publication_state.quality_advisory(
         project, chapter, content_sha256=content["content_sha256"],
@@ -738,7 +738,7 @@ def submit_chapter(project, *, platform: str, account: str, platform_book_id: st
         return {"platform": platform, "chapter": int(chapter), "status": "refused",
                 "writes": 0, "version_id": content.get("version_id"),
                 "quality": quality,
-                "reason": "v0.9 质量审查结论为 block：先修订并重新审查当前稿再提交"}
+                "reason": "质量审查结论为 block：先修订并重新审查当前稿再提交"}
     world_check = publication_state.world_facts_binding(
         project, chapter, content_sha256=content["content_sha256"])
     if not world_check.get("ok"):

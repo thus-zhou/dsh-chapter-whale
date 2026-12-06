@@ -203,7 +203,8 @@ class V09ApiTests(unittest.TestCase):
         self.assertEqual(response.json()["pending"], 205)
 
     def test_internal_events_notify_route(self):
-        # 审计 C-47：LoopbackNotifier 的 /internal/events/notify 曾不存在。
+        # 审计 C-47 / E-08：app.state.internal_token 默认启用，env 变量可覆盖。
+        self.assertTrue(bool(getattr(self.client.app.state, "internal_token", "")))
         with patch.dict("os.environ", {"CHAPTER_WHALE_INTERNAL_TOKEN": "internal-token"}):
             denied = self.client.post("/internal/events/notify", json={"kind": "wake"})
             self.assertEqual(denied.status_code, 403, denied.text)
@@ -211,6 +212,15 @@ class V09ApiTests(unittest.TestCase):
                                         headers={"X-Internal-Token": "internal-token"})
             self.assertEqual(accepted.status_code, 200, accepted.text)
             self.assertTrue(accepted.json()["ok"])
+
+        from manager import worker
+        called = []
+        with patch.dict("os.environ", {"CHAPTER_WHALE_INTERNAL_TOKEN": "tok-1",
+                                       "CHAPTER_WHALE_MANAGER_PORT": "18765"}), \
+                patch.object(concurrent_engine, "LoopbackNotifier") as notifier_cls:
+            notifier_cls.return_value.notify.side_effect = lambda p: called.append(p) or True
+            self.assertTrue(worker._notify_manager({"kind": "task_queue"}))
+        self.assertEqual(called, [{"kind": "task_queue"}])
 
 
 class LifespanTests(unittest.TestCase):

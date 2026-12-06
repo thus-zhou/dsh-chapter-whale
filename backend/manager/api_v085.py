@@ -1,4 +1,4 @@
-"""v0.8.2 / v0.8.5 API：批注、三方合并、主编室与三级路由。"""
+"""0.8.0 API：批注、三方合并、主编室与三级路由。"""
 from __future__ import annotations
 
 import asyncio
@@ -17,8 +17,9 @@ from typing import Any, Callable, Dict
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from integration import (agent_hub, agent_room, annotations, chapter_editor, costs,
-                         maintenance, model_gateway, workbench_db)
+from integration import (agent_hub, agent_room, annotations, chapter_editor,
+                         concurrent_engine, costs, maintenance, model_gateway,
+                         workbench_db)
 
 
 
@@ -354,13 +355,14 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
 
     @app.get("/api/chief/room/state")
     @guard_read
-    def chief_room_state(session_id: str = "author", project_id: str | None = None,
+    def chief_room_state(session_id: str | None = None, project_id: str | None = None,
                          topic_id: str | None = None):
         # Without a project this returns only unbound (pre-book) session rows;
         # it must never aggregate every book that shares session_id="author"
-        # (B-05/C-10).
+        # (B-05/C-10).  When both project_id and session_id are supplied, pass
+        # both through so multi-session clients stay isolated (E-09).
         return agent_room.snapshot(room_db, project_id=project_id,
-                                   session_id=None if project_id else session_id,
+                                   session_id=session_id if project_id else (session_id or "author"),
                                    topic_id=topic_id)
 
     @app.post("/api/chief/messages")
@@ -546,14 +548,32 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
     def amend_directive(identity: str, directive: str, data: dict | None = None):
         body = data or {}
         _directive(identity, directive)
+        fallback = str(body.get("fallback") or "wait")
         amendment = agent_hub.start_amendment(
             room_db, directive_id=directive,
             amendment_text=str(body.get("instruction") or body.get("text") or ""),
             task_ids=_seq(body.get("task_ids"), "task_ids"),
-            fallback=str(body.get("fallback") or "wait"))
-        return {"directive_id": directive,
-                "directive_revision": amendment["directive_revision"],
-                "amendment": amendment}
+            fallback=fallback)
+        book = _book(identity)
+        if body.get("queue_task_ids") is not None:
+            queue_task_ids = _seq(body.get("queue_task_ids"), "queue_task_ids")
+        elif workbench_db.db_path(book).is_file():
+            hold_all = body.get("hold_project_queue") is True
+            queue_task_ids = [
+                str(task["task_id"])
+                for task in concurrent_engine.list_tasks(book)
+                if task.get("state") in {"pending", "running", "held"}
+                and (hold_all or str((task.get("payload") or {}).get("directive_id") or "") == str(directive))
+            ]
+        else:
+            queue_task_ids = []
+        result = {"directive_id": directive,
+                  "directive_revision": amendment["directive_revision"],
+                  "amendment": amendment}
+        if queue_task_ids:
+            result["queue_hold"] = concurrent_engine.hold_for_amendment(
+                book, amendment["amendment_id"], queue_task_ids, fallback=fallback)
+        return result
 
     @app.post("/api/projects/{identity}/directives/{directive}/amendments/{amendment}/evaluate")
     @guard
@@ -574,11 +594,15 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
                      if current.get(key) is not None}
             evaluator = agent_hub.role_e_evaluator(
                 gateway, op_id=f"amend-{amendment}", directive_id=directive, directive_guard=guard)
-        return agent_hub.evaluate_amendment(room_db, amendment_id=amendment,
-                                            directive_id=directive,
-                                            evaluator=evaluator,
-                                            context=body.get("context") if isinstance(
-                                                body.get("context"), dict) else None)
+        outcome = agent_hub.evaluate_amendment(room_db, amendment_id=amendment,
+                                               directive_id=directive,
+                                               evaluator=evaluator,
+                                               context=body.get("context") if isinstance(
+                                                   body.get("context"), dict) else None)
+        book = _book(identity)
+        if isinstance(outcome, dict) and outcome.get("status") != "fallback" and workbench_db.db_path(book).is_file():
+            concurrent_engine.release_amendment(book, amendment)
+        return outcome
 
     @app.post("/api/projects/{identity}/directives/{directive}/amendments/{amendment}/release")
     @guard
@@ -589,14 +613,24 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]], data_dir:
             raise agent_room.RoomError("amendment_directive_mismatch", status=404)
         released = agent_hub.release_holds_for_current(
             room_db, directive_id=directive, amendment_id=amendment)
+        queue_release = concurrent_engine.release_amendment(_book(identity), amendment)
         return {"status": "released", "directive_id": directive,
-                "amendment_id": amendment, "released_tasks": released}
+                "amendment_id": amendment, "released_tasks": released,
+                "released_queue_tasks": queue_release["released_task_ids"]}
 
     @app.post("/api/projects/{identity}/directives/{directive}/cancel")
     @guard
     def cancel_directive(identity: str, directive: str):
         _directive(identity, directive)
-        return agent_hub.cancel_directive(room_db, directive_id=directive)
+        outcome = agent_hub.cancel_directive(room_db, directive_id=directive)
+        book = _book(identity)
+        if workbench_db.db_path(book).is_file():
+            with agent_room.connect(room_db) as db:
+                amendment_ids = [str(row[0]) for row in db.execute(
+                    "SELECT id FROM agent_amendments WHERE directive_id=?", (directive,))]
+            for amd_id in amendment_ids:
+                concurrent_engine.release_amendment(book, amd_id)
+        return outcome
 
     @app.post("/api/projects/{identity}/directives/{directive}/resume")
     @guard

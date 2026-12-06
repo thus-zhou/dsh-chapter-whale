@@ -3997,11 +3997,12 @@
   async function loadInsights() {
     if (!state.projectId) return;
     const chapter = state.currentId || 1;
+    const qualityOffset = Math.max(0, Math.floor((Number(chapter) - 1) / 200) * 200);
     setText(els.insightStatus, "正在读取世界状态、队列、质量与诊断…");
     const [world, tasks, quality, diagnostics] = await Promise.all([
       api("/api/projects/" + enc(state.projectId) + "/world-state?chapter=" + enc(chapter), "GET", undefined, 15000),
       api("/api/projects/" + enc(state.projectId) + "/tasks", "GET", undefined, 15000),
-      api("/api/projects/" + enc(state.projectId) + "/quality/dashboard", "GET", undefined, 15000),
+      api("/api/projects/" + enc(state.projectId) + "/quality/dashboard?limit=200&offset=" + enc(qualityOffset), "GET", undefined, 15000),
       api("/api/projects/" + enc(state.projectId) + "/diagnostics", "GET", undefined, 15000),
     ]);
     clear(els.insightCards);
@@ -4032,6 +4033,9 @@
         "· " + task.priority + " " + task.state + " " + (task.chapter_id ? "第" + task.chapter_id + "章" : "")));
     });
     const averages = (quality && quality.averages) || {};
+    const reviewedCount = quality && quality.reviewed != null ? quality.reviewed : 0;
+    const totalCount = quality && quality.total != null ? quality.total : 0;
+    insightLine(els.insightQuality, "全书覆盖", reviewedCount + " / " + totalCount + " 章");
     insightLine(els.insightQuality, "六维均分",
       Object.keys(averages).map((key) => key + " " + averages[key]).join(" · ") || "暂无");
     const currentQuality = (quality && quality.chapters || []).find((row) => Number(row.chapter_id) === Number(chapter));

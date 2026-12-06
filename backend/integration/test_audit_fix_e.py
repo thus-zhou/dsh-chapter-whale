@@ -533,6 +533,20 @@ class QualitySourceTest(unittest.TestCase):
         self.assertIn("review_missing", result["reason"])
         self.assertEqual(adapter.calls, [])
 
+    def test_quality_block_reason_has_no_v09_label(self):
+        state = ce.chapter_state(self.project, 1)
+        quality.review(self.project, 1, judgments=[
+            {"scores": _scores(10), "reviewer": "B"}
+        ], expected_content_sha256=state["sha256"], force=True)
+        adapter = Adapter()
+        pub.register_adapter("fanqie", adapter)
+        result = pub.submit_chapter(self.project, platform="fanqie", account="acc",
+                                    platform_book_id="b-1", chapter=1,
+                                    title="开端", body=TEXT1)
+        self.assertEqual(result["status"], "refused")
+        self.assertIn("质量审查结论为 block", result["reason"])
+        self.assertNotIn("v0.9", result["reason"])
+
 
 class WorldContextTest(unittest.TestCase):
     def setUp(self):

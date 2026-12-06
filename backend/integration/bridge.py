@@ -1150,7 +1150,7 @@ def run_publish(
                 plan_path = reports / (report_path.stem + ".plan.json")
                 atomic_json(plan_path, plan)
             report['plan_chapters']=[{k:c[k] for k in ('chapter_id','file_sha256')} for c in plan['chapters']]
-            # E-01G：v0.9 质量结论随发布计划/报告留痕；旧发布路径按 advisory
+            # E-01G：质量结论随发布计划/报告留痕；旧发布路径按 advisory
             # 处理（不改变既有 legacy 审查门禁），第三层 submit 才是硬门禁。
             report["quality_advisory"] = plan.get("quality_advisory")
             atomic_json(report_path,report)

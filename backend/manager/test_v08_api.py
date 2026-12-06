@@ -246,6 +246,41 @@ class V08ApiTests(unittest.TestCase):
         self.assertFalse(revision_row["accept_blocked"])
         self.assertIsNone(revision_row["merge_state"])
 
+    def test_workbench_mutations_broadcast_sse_events(self):
+        import asyncio
+        from integration import agent_room
+
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
+        token, queue = agent_room.broadcaster.subscribe(project_id=self.identity, loop=loop)
+        try:
+            self.create(1, "第一章", "初始正文\n")
+            draft = self.client.put(
+                f"/api/projects/{self.identity}/chapters/1/draft",
+                json={"title": "第一章", "content": "草稿更新\n",
+                      "expected_draft_id": None, "expected_draft_epoch": 0,
+                      "expected_draft_revision": 0},
+                headers=self.headers,
+            )
+            self.assertEqual(draft.status_code, 200, draft.text)
+            state = self.state(1)
+            saved = self.client.put(
+                f"/api/projects/{self.identity}/chapters/1",
+                json={"title": "第一章", "content": "正式更新\n",
+                      "expected_version_id": state["version_id"],
+                      "expected_content_sha256": state["sha256"],
+                      "op_id": "sse-save-1"},
+                headers=self.headers,
+            )
+            self.assertEqual(saved.status_code, 200, saved.text)
+            loop.run_until_complete(asyncio.sleep(0))
+            kinds = []
+            while not queue.empty():
+                kinds.append(queue.get_nowait().get("kind"))
+            self.assertEqual(kinds, ["chapter_created", "draft_saved", "chapter_saved"])
+        finally:
+            agent_room.broadcaster.unsubscribe(token)
+
 
 if __name__ == "__main__":
     unittest.main()

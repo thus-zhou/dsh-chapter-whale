@@ -1,4 +1,4 @@
-"""v0.9 API：并发队列、世界状态、质量体检与诊断维护。"""
+"""0.8.0 API：并发队列、世界状态、质量体检与诊断维护。"""
 from __future__ import annotations
 
 import functools

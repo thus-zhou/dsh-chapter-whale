@@ -65,7 +65,8 @@ def write_manifest(runtime_version=None):
                 files[path.relative_to(ROOT).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     check_line_endings(files)
     package_version = json.loads((ROOT / 'package.json').read_text(encoding='utf-8'))['version']
-    previous.update(version=runtime_version or package_version, packageVersion=package_version,
+    previous.update(version=runtime_version or previous.get('version') or package_version,
+                    packageVersion=package_version,
                     buildId=hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(), files=files)
     (ROOT / 'runtime-manifest.json').write_text(json.dumps(previous, indent=2) + '\n',
                                                  encoding='utf-8', newline='\n')

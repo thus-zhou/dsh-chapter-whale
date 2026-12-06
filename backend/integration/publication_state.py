@@ -342,9 +342,9 @@ def record_published(project, chapter: int, *, content_sha256: str,
 
 def quality_advisory(project, chapter: int, *, content_sha256: str = "",
                      version_id: str = "") -> Dict[str, Any]:
-    """只读 v0.9 ``quality_reviews``：返回绑定当前版本的最新质量结论（E-01G）。
+    """只读 ``quality_reviews``：返回绑定当前版本的最新质量结论（E-01G）。
 
-    v0.9 质量层只写 ``quality_reviews``，旧回执只写 ``writer_receipts.review``；
+    0.8.0 质量层只写 ``quality_reviews``，旧回执只写 ``writer_receipts.review``；
     这里把前者按“当前版本/当前正文”对齐后交给发布门禁。数据库不可读时返回
     ``available=False`` 供提交入口暂停写入。``gate`` 仍反映绑定到当前版本的结论。
     """
@@ -458,7 +458,7 @@ def review_binding(project, chapter: int, *, content_sha256: str, text: str) -> 
     """校验回执是否绑定“这份正文 + 这个版本”，供 publish/submit 门禁使用。
 
     ``ok=False`` 的 reason 是稳定短码，可直接进 API 说明；不返回正文。
-    若 legacy 回执完全没有 review，则允许同版本、同正文的 v0.9 B 轨质量
+    若 legacy 回执完全没有 review，则允许同版本、同正文的 B 轨质量
     ``pass`` 作为等效事实源（E-01G）；A 轨本地启发式（A-local）绝不放行。
     回执文件损坏或非对象 JSON 时一律 fail-closed 阻断（E-01F）。
     """

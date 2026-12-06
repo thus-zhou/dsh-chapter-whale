@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -213,8 +214,10 @@ _PROJECT_MUTEX_KINDS = {"generate", "daily", "publish", "stage", "polish", "revi
 
 
 class Operations:
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, *, internal_token: str = "", port: int = 0):
         self.store = store
+        self.internal_token = str(internal_token or "")
+        self.port = int(port or 0)
         self.lock = threading.RLock()
         self.processes: dict[str, subprocess.Popen] = {}
         self.cancelled: set[str] = set()
@@ -286,7 +289,7 @@ class Operations:
                 if existing:
                     return reused(existing)
             # 审计 C-09：「全站急停」必须拦住真正的自动化入口，而不只是
-            # 没有消费者的 v0.9 /tasks/claim。
+            # 没有消费者的 /tasks/claim。
             if concurrent_engine.global_paused(DATA / "global_pause.json"):
                 raise HTTPException(503, "全站急停中，已阻止新的操作；恢复后可重试")
             pause_project = str((metadata or {}).get("project_path") or "")
@@ -491,6 +494,11 @@ class Operations:
             env["NOVEL_HELPER_MANAGER_DATA"] = str(DATA)
             env["NOVEL_HELPER_COST_DB"] = str(DATA / "costs.sqlite3")
             env["NOVEL_HELPER_OPERATION_ID"] = identity
+            internal_tok = os.environ.get("CHAPTER_WHALE_INTERNAL_TOKEN") or self.internal_token
+            if internal_tok:
+                env["CHAPTER_WHALE_INTERNAL_TOKEN"] = internal_tok
+            if self.port > 0:
+                env["CHAPTER_WHALE_MANAGER_PORT"] = str(self.port)
             suffix=f"-resume-{payload['resume_count']}" if payload.get('resume_count') else ''
             env["NOVEL_HELPER_MANAGER_RESULT"] = str(DATA / "operations" / f"{identity}{suffix}.json")
             result_path = Path(env["NOVEL_HELPER_MANAGER_RESULT"])
@@ -1208,7 +1216,8 @@ def diagnostics():
 
 def create_app(db_path: Path | None = None, start_dispatcher: bool = True, network_hosts=(), port=8765, device_pairing_required=True):
     store = Store(db_path or DB_PATH)
-    ops = Operations(store)
+    internal_token = os.environ.get("CHAPTER_WHALE_INTERNAL_TOKEN") or secrets.token_hex(24)
+    ops = Operations(store, internal_token=internal_token, port=int(port or 0))
 
     def project(identity):
         for item in store.projects():
@@ -1365,6 +1374,7 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
     api_v09.install(app, project=project, data_dir=DATA, projects=store.projects)
     access = device_access.DeviceAccess(network_hosts, port, pairing_required=device_pairing_required)
     app.state.device_access = access
+    app.state.internal_token = internal_token
     # 审计 C-47：并发引擎的唤醒路径 /internal/events/notify 曾完全不存在。
     fanout = concurrent_engine.EventFanout()
     app.state.event_fanout = fanout
@@ -1373,7 +1383,7 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
     async def internal_events_notify(request: Request):
         # P3-C05: 内部唤醒端点强制仅限本机回环访问。
         access.require_local(request)
-        expected = os.environ.get("CHAPTER_WHALE_INTERNAL_TOKEN", "")
+        expected = os.environ.get("CHAPTER_WHALE_INTERNAL_TOKEN") or getattr(app.state, "internal_token", "")
         actual = request.headers.get("x-internal-token", "")
         if not expected or not hmac.compare_digest(str(actual), str(expected)):
             return JSONResponse(status_code=403,
@@ -1976,10 +1986,23 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
     def publish_submit(identity: str, data: PublishSubmitInput):
         path = Path(project(identity)["path"])
         try:
-            return publishing.submit_chapter(
+            result = publishing.submit_chapter(
                 path, platform=data.platform, account=data.account,
                 platform_book_id=data.platform_book_id, chapter=data.chapter,
                 title=data.title, body=data.body)
+            if isinstance(result, dict) and result.get("status") == "accepted":
+                try:
+                    from integration import agent_room
+                    agent_room.broadcaster.publish({
+                        "project_id": identity,
+                        "channel": "workbench",
+                        "kind": "chapter_published",
+                        "summary": f"第{data.chapter}章已提交发布",
+                        "payload": {"chapter": data.chapter, "status": "accepted"},
+                    })
+                except Exception:
+                    pass
+            return result
         except publishing.PublishError as error:
             return JSONResponse({"code": "invalid_submit", "message": str(error)},
                                 status_code=400)

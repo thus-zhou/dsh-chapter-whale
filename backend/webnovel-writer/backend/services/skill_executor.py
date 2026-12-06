@@ -5976,7 +5976,7 @@ class SkillExecutor:
 
         prompt_layers.append(hard_constraints_prompt)
         system_prompt = "\n\n".join(part for part in prompt_layers if part) + "\n" + self.creative_guidance + "\n" + self._shared_memory("B",chapter,chapter_outline)
-        # C3-01：世界状态在真实生成 prompt 中生效，而不是只存在于 v0.9 仪表盘。
+        # C3-01：世界状态在真实生成 prompt 中生效，而不是只存在于仪表盘。
         world_state_block = self._world_state_prompt_block()
         if world_state_block:
             system_prompt += "\n\n" + world_state_block

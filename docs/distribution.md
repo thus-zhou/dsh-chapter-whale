@@ -40,7 +40,7 @@
 - 拒绝清单里的测试残留与私稿痕迹：`__pycache__`、`.pyc/.pyo`、`test_*.py`、`.webnovel/`、`正文/`、`integration_data/`、`*.dpapi`、`*.publish.json`、`scheduler.json*`。
 - 要求关键文件在清单内：`backend/manager/app.py`、`backend/integration/writer_runner.py`、`backend/fanqie_auto_publish/publication_safety.py`、`runtime/python/python.exe`。
 - 轻量包校验 `runtime-download.json` 的 `buildId`、大小、sha256 与固定下载地址；非 `--local` 时 `package.json` 不得为 `private`。
-- `market/` 条目只能在对应 GitHub/npm 资产真实存在后指向新版本。发布前允许 market 版本低于 `package.json`（当前保留已发布的 `0.7.4`，`0.7.5` 待 Release/npm 后再同步），但高于 `package.json` 的版本直接失败，避免把用户引向 404。
+- `market/` 条目只能在对应 GitHub/npm 资产真实存在后指向新版本。发布前允许 market 版本低于 `package.json`（当前保留已发布的 `0.7.5`，`0.8.0` 待 Release/npm 后再同步），但高于 `package.json` 的版本直接失败，避免把用户引向 404。
 
 本地复跑顺序：先在干净树执行 `node scripts/check-release.mjs --local`，再跑 backend 测试。backend 测试会写入 `backend/integration_data`，测试之后、再次执行发行门禁之前必须清理该目录；否则 `check-release` 会按「后端包混入本地状态」拒绝通过（P2-25）。
 
@@ -90,7 +90,7 @@ python scripts/pack-bundle.py --keep-stage   # 保留解包目录用于核对
 `test_*.py`。组装前核对每个源文件摘要，并在隔离暂存目录执行发行检查。
 
 完整包名使用 `runtime-manifest.json` 的 `version`（当前 `0.7.0`），不是插件
-`package.json` 的 `0.7.5`；否则 `v0.7.5/dsh-chapter-whale-runtime-win32-x64-0.7.5.tgz`
+`package.json` 的 `0.8.0`；否则 `v0.8.0/dsh-chapter-whale-runtime-win32-x64-0.8.0.tgz`
 并不存在。`pack-bundle.py` 只产出完整包、`bundle.json` 与 `SHA256SUMS.txt`，不改写
 `runtime-download.json`——该文件继续描述已发布的 v0.7.0 runtime 资产及其
 `runtimeAssetBuildId`，避免轻量包被引向 404 或摘要不符的归档（P2-22）。

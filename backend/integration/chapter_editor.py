@@ -270,24 +270,28 @@ def _review_state(project, chapter: int, *, path: Optional[Path] = None) -> Dict
     disk_sha = versions.file_sha256(path)
     meta = versions.current_version(project, chapter)
     confirmed = review.get("review_decision") == "author_confirmed" and review.get("author_confirmed") is True
+    try:
+        current_digest = safety.body_digest(_decode(path.read_bytes())) if path and path.is_file() else ""
+    except (OSError, ValueError):
+        current_digest = ""
     eligible = False
-    if confirmed:
+    if review and current_digest:
         try:
-            from fanqie_auto_publish import publication_safety
-            eligible = publication_safety.review_eligible(
-                review, safety.body_digest(_decode(path.read_bytes())) if path else "", project, chapter)
+            eligible = bool(safety.review_eligible(review, current_digest, project, chapter))
         except (OSError, ValueError):
             eligible = False
+    decision = review.get("review_decision")
+    eligible_decisions = {"pass", "human_approved", "author_confirmed", "waived_by_author_rule", "waived_by_E"}
     return {
-        "reviewed": bool(review.get("success") and review.get("review_decision") == "pass"),
-        "human_review_required": review.get("review_decision") == "needs_human_review",
+        "reviewed": bool(eligible),
+        "human_review_required": decision == "needs_human_review",
         "author_confirmed": confirmed,
         "confirmed_version_id": review.get("confirmed_version_id"),
         "confirmed_title": review.get("confirmed_title"),
-        "review_status": review.get("review_decision"),
+        "review_status": decision,
         "auto_review_count": review.get("auto_review_count", 0),
-        "publish_eligible": eligible,
-        "stale": bool(confirmed and not eligible),
+        "publish_eligible": bool(eligible),
+        "stale": bool(decision in eligible_decisions and not eligible),
         "current_version_id": (meta or {}).get("version_id"),
         "disk_sha256": disk_sha,
     }

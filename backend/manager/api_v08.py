@@ -1,4 +1,4 @@
-"""v0.8–v0.9.5 workbench API surface.
+"""0.8.0 workbench API surface.
 
 Registered from :mod:`manager.app` through :func:`install`.  Every mutating
 route here must also appear in ``index.js`` ``WRITE_ROUTES``; read-only helpers
@@ -21,11 +21,24 @@ from typing import Any, Callable, Dict, Optional
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from integration import chapter_editor, outline_editor
+from integration import agent_room, chapter_editor, outline_editor
 from integration import chapter_versions as versions
 from integration import maintenance, revision_plan, workbench_db
 from integration import transaction_journal
 from .api_v085 import verify_author_channel
+
+
+def _emit_workbench_event(project_id: str, kind: str, summary: str, payload: Dict[str, Any]) -> None:
+    try:
+        agent_room.broadcaster.publish({
+            "project_id": project_id,
+            "channel": "workbench",
+            "kind": kind,
+            "summary": summary,
+            "payload": payload,
+        })
+    except Exception:
+        pass
 
 
 def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
@@ -103,33 +116,54 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
     @app.post("/api/projects/{identity}/chapters")
     @guard
     def create_chapter(identity: str, data: dict | None = None):
-        return chapter_editor.new_chapter(_book(identity), data or {})
+        result = chapter_editor.new_chapter(_book(identity), data or {})
+        _emit_workbench_event(identity, "chapter_created",
+                              f"新建第{result.get('chapter')}章",
+                              {"chapter": result.get("chapter"), "version_id": result.get("version_id")})
+        return result
 
     @app.put("/api/projects/{identity}/chapters/{chapter}")
     @guard
     def save_chapter(identity: str, chapter: int, data: dict | None = None):
-        return chapter_editor.save_version(_book(identity), chapter, data or {})
+        result = chapter_editor.save_version(_book(identity), chapter, data or {})
+        _emit_workbench_event(identity, "chapter_saved",
+                              f"保存第{chapter}章正式版本",
+                              {"chapter": int(chapter), "version_id": result.get("version_id"),
+                               "sha256": result.get("content_sha256")})
+        return result
 
     @app.delete("/api/projects/{identity}/chapters/{chapter}")
     @guard
     def delete_chapter(identity: str, chapter: int, data: dict | None = None):
         body = data or {}
-        return chapter_editor.delete_chapter(
+        result = chapter_editor.delete_chapter(
             _book(identity), chapter,
             expected_version_id=str(body.get("expected_version_id") or ""),
             expected_content_sha256=str(body.get("expected_content_sha256") or ""),
             op_id=str(body.get("op_id") or ""))
+        _emit_workbench_event(identity, "chapter_deleted",
+                              f"删除第{chapter}章", {"chapter": int(chapter)})
+        return result
 
     @app.put("/api/projects/{identity}/chapters/{chapter}/draft")
     @guard
     def save_chapter_draft(identity: str, chapter: int, data: dict | None = None):
-        return chapter_editor.save_draft(_book(identity), chapter, data or {})
+        result = chapter_editor.save_draft(_book(identity), chapter, data or {})
+        draft = result.get("draft") if isinstance(result, dict) else {}
+        _emit_workbench_event(identity, "draft_saved",
+                              f"保存第{chapter}章草稿",
+                              {"chapter": int(chapter), "draft_id": (draft or {}).get("draft_id"),
+                               "draft_revision": (draft or {}).get("draft_revision")})
+        return result
 
     @app.delete("/api/projects/{identity}/chapters/{chapter}/draft")
     @guard
     def discard_chapter_draft(identity: str, chapter: int, data: dict | None = None):
-        return chapter_editor.discard_draft(_book(identity), chapter,
-                                            draft_id=(data or {}).get("draft_id"))
+        result = chapter_editor.discard_draft(_book(identity), chapter,
+                                              draft_id=(data or {}).get("draft_id"))
+        _emit_workbench_event(identity, "draft_discarded",
+                              f"丢弃第{chapter}章草稿", {"chapter": int(chapter)})
+        return result
 
     @app.post("/api/projects/{identity}/chapters/{chapter}/quick-check")
     @guard
@@ -142,7 +176,10 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
     def author_confirm(identity: str, chapter: int, data: dict | None = None):
         if (data or {}).get("clear_quality_veto", False) is not False:
             raise chapter_editor.ChapterError("quality_veto_requires_author_channel", status=403)
-        return chapter_editor.author_confirm(_book(identity), chapter, data or {})
+        result = chapter_editor.author_confirm(_book(identity), chapter, data or {})
+        _emit_workbench_event(identity, "chapter_confirmed",
+                              f"作者确认第{chapter}章", {"chapter": int(chapter)})
+        return result
 
     @app.post("/api/projects/{identity}/chapters/{chapter}/author-confirm/clear-quality-veto")
     @guard
@@ -151,13 +188,19 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
         host = request.client.host if request.client else ""
         if not verify_author_channel(request.headers, host):
             raise chapter_editor.ChapterError("quality_veto_requires_author_channel", status=403)
-        return chapter_editor.author_confirm(_book(identity), chapter, {**(data or {}), "clear_quality_veto": True})
+        result = chapter_editor.author_confirm(_book(identity), chapter, {**(data or {}), "clear_quality_veto": True})
+        _emit_workbench_event(identity, "chapter_confirmed",
+                              f"作者确认第{chapter}章并解除质量拦截", {"chapter": int(chapter)})
+        return result
 
     @app.delete("/api/projects/{identity}/chapters/{chapter}/author-confirm")
     @guard
     def author_confirm_revoke(identity: str, chapter: int, data: dict | None = None):
-        return chapter_editor.revoke_author_confirm(_book(identity), chapter,
-                                                   op_id=str((data or {}).get("op_id") or ""))
+        result = chapter_editor.revoke_author_confirm(_book(identity), chapter,
+                                                      op_id=str((data or {}).get("op_id") or ""))
+        _emit_workbench_event(identity, "chapter_confirm_revoked",
+                              f"撤销第{chapter}章作者确认", {"chapter": int(chapter)})
+        return result
 
     @app.post("/api/projects/{identity}/chapters/{chapter}/sync-memory")
     @guard
@@ -170,18 +213,23 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
     @guard
     def split_chapter(identity: str, chapter: int, data: dict | None = None):
         body = data or {}
-        return chapter_editor.split_chapter(
+        result = chapter_editor.split_chapter(
             _book(identity), chapter, offset=int(body.get("offset") or 0),
             title=str(body.get("title") or ""),
             expected_content_sha256=str(body.get("expected_content_sha256") or ""),
             op_id=str(body.get("op_id") or ""))
+        _emit_workbench_event(identity, "chapter_split",
+                              f"拆分第{chapter}章", {"chapter": int(chapter)})
+        return result
 
     @app.post("/api/projects/{identity}/chapters/merge-tail")
     @guard
     def merge_tail(identity: str, data: dict | None = None):
         body = data or {}
-        return chapter_editor.merge_tail(_book(identity), op_id=str(body.get("op_id") or ""),
-                                         expected=body.get("expected"))
+        result = chapter_editor.merge_tail(_book(identity), op_id=str(body.get("op_id") or ""),
+                                           expected=body.get("expected"))
+        _emit_workbench_event(identity, "chapter_merged", "合并末尾章节", {})
+        return result
 
     @app.post("/api/projects/{identity}/import-chapters")
     @guard
@@ -204,8 +252,11 @@ def install(app: FastAPI, *, project: Callable[[str], Dict[str, Any]],
     @app.post("/api/projects/{identity}/trash/{entry}/restore")
     @guard
     def trash_restore(identity: str, entry: str, data: dict | None = None):
-        return chapter_editor.restore_trash(_book(identity), entry,
-                                            op_id=str((data or {}).get("op_id") or ""))
+        result = chapter_editor.restore_trash(_book(identity), entry,
+                                              op_id=str((data or {}).get("op_id") or ""))
+        _emit_workbench_event(identity, "chapter_restored",
+                              f"恢复回收站章节 {entry}", {"entry": entry})
+        return result
 
     @app.get("/api/projects/{identity}/chapters/{chapter}/previews")
     @guard_read
