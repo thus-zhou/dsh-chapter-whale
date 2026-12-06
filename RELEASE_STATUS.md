@@ -1,5 +1,12 @@
 # 码章鲸验证与发布记录
 
+## 对话式 Agent v1 候选分支（未发布）
+
+本分支在 0.8.0 基础上引入 `backend/cw_core|cw_domain|cw_adapters|cw_migrate|cw_app`、`contracts/v1` 与 `packages/workbench/dist`，并把它们纳入受管清单：`buildId = 4d1f4dd2072df70171c2bbdec9afbfb9489b2ee0283971a004c40b960bcc6ae4`，`node scripts/check-release.mjs --local` 校验 1302 个文件（跳过 2253 个缺席 runtime 项）。
+
+候选分支**未**创建 GitHub Release、未发布 npm，也未重建 Windows 轻量包运行时；安装包仍复用已发布的 v0.7.0 运行时。切换开关为 `CW_AGENT_V1=1`（后端挂载）与插件配置 `agentV1=true`（语义工具），关闭即回退旧入口。
+
+
 ## 0.8.0 已发布版本
 
 [PR #4](https://github.com/thus-zhou/dsh-chapter-whale/pull/4) 已合并至 `main`（`ceba5d8`），严格作为 `0.8.0` 正式发布，功能和修复见 [更新日志](CHANGELOG.md)。源码清单包含 `1189` 个受管后端文件（完整清单共 `3442` 项），`buildId` 为 `283365ac73efbb2c08eebdf5871be17dc5f4cdaf71dce92289934e2909fe1fa4`。

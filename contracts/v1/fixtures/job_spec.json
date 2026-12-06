@@ -1,0 +1,18 @@
+{
+  "jobId": "jb_01",
+  "bookId": "bk_01",
+  "principalId": "job:jb_01",
+  "kind": "daily_write",
+  "schedule": {
+    "mode": "daily",
+    "localTime": "20:00"
+  },
+  "tz": "Asia/Shanghai",
+  "misfirePolicy": "coalesce",
+  "grants": [
+    "gr_01"
+  ],
+  "budgetGroup": "default",
+  "enabled": true,
+  "revision": 1
+}

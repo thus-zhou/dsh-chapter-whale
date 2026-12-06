@@ -1,0 +1,133 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+
+try:
+    from fastapi.testclient import TestClient
+except ImportError:  # pragma: no cover
+    TestClient = None
+
+from cw_adapters.models.fake import FakeModel  # noqa: E402
+from cw_app.bootstrap import Application  # noqa: E402
+from cw_core.ports.clock import FixedClock  # noqa: E402
+
+
+@unittest.skipIf(TestClient is None, "fastapi is not installed in this interpreter")
+class ApiTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.app = Application(self.tmp.name, clock=FixedClock(), model=FakeModel([{"text": "好的，已记录。"}]))
+        from cw_adapters.api.server import create_app
+
+        self.client = TestClient(create_app(self.app, author_token="tok_test"))
+        self.client.headers.update({"Authorization": "Bearer tok_test"})
+        book = self.client.post("/api/v1/books", json={"title": "测试书"}).json()
+        self.book_id = book["bookId"]
+        session = self.client.post("/api/v1/sessions", json={"bookId": self.book_id}).json()
+        self.session_id = session["sessionId"]
+
+    def tearDown(self):
+        self.app.close()
+        self.tmp.cleanup()
+
+    def test_capabilities_and_books(self):
+        caps = self.client.get("/api/v1/capabilities").json()
+        self.assertEqual(1, caps["contractMajor"])
+        books = self.client.get("/api/v1/books").json()["books"]
+        self.assertEqual("测试书", books[0]["title"])
+
+    def test_turn_is_idempotent(self):
+        body = {"clientMessageId": "m1", "text": "你好"}
+        first = self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json=body)
+        self.assertEqual(202, first.status_code)
+        second = self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json=body).json()
+        self.assertTrue(second.get("deduped"))
+        snapshot = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()
+        self.assertEqual(1, len([m for m in snapshot["messages"] if m["role"] == "user"]))
+
+    def test_approval_requires_author_channel(self):
+        response = self.client.post("/api/v1/approvals/unknown/decision",
+                                    json={"decision": "allow", "nonce": "x"},
+                                    headers={"Authorization": "Bearer wrong"})
+        self.assertEqual(403, response.status_code)
+
+    def test_every_route_requires_author_token(self):
+        anonymous = TestClient(self.client.app)
+        self.assertEqual(403, anonymous.get("/api/v1/books").status_code)
+        self.assertEqual(403, anonymous.post("/api/v1/books", json={"title": "x"}).status_code)
+        self.assertEqual(403, anonymous.get("/api/v1/costs").status_code)
+        self.assertEqual(403, anonymous.get(f"/api/v1/sessions/{self.session_id}/snapshot").status_code)
+        self.assertEqual(200, anonymous.get("/api/v1/capabilities").status_code)
+        self.assertEqual("tok_test", anonymous.get("/api/v1/auth/session").json()["token"])
+
+    def test_host_header_must_be_loopback(self):
+        response = self.client.get("/api/v1/books", headers={"Host": "attacker.example"})
+        self.assertEqual(403, response.status_code)
+
+    def test_price_upsert_and_costs(self):
+        saved = self.client.put("/api/v1/providers/compat/prices", json={
+            "modelId": "model-a", "expectedRev": 0, "currency": "CNY", "input": "2", "output": "8"}).json()
+        self.assertEqual(1, saved["rev"])
+        costs = self.client.get("/api/v1/costs", params={"bookId": self.book_id}).json()
+        self.assertEqual("day", costs["groupBy"])
+
+    def test_security_headers_on_api(self):
+        response = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot")
+        self.assertEqual("DENY", response.headers["x-frame-options"])
+        self.assertIn("frame-ancestors 'none'", response.headers["content-security-policy"])
+        self.assertEqual("no-store", response.headers["cache-control"])
+
+    def test_pending_approval_is_in_snapshot_and_decision_needs_no_client_nonce(self):
+        target = str(self.app._books[self.book_id].root / "note.txt")
+        self.app.loop.model = FakeModel([
+            {"toolCalls": [{"name": "fs.write", "args": {"path": target, "text": "hello"}}]},
+            {"text": "完成"},
+        ])
+        turn = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
+                                json={"clientMessageId": "approval-1", "text": "写文件"}).json()
+        self.assertIn("approval", turn)
+        kinds = [event["type"] for event in self.app.events(self.session_id, 0)]
+        self.assertIn("approval.requested", kinds)
+        self.assertNotIn("approval.required", kinds)
+        snapshot = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()
+        self.assertEqual(1, len(snapshot["approvals"]))
+        approval = snapshot["approvals"][0]
+        self.assertEqual("pending", approval["status"])
+        self.assertEqual("R1", approval["risk"])
+        self.assertIsInstance(approval["scope"], str)
+        self.assertTrue(approval["nonce"])
+        decided = self.client.post(f"/api/v1/approvals/{approval['approvalId']}/decision",
+                                   json={"decision": "allow", "scopeChoice": "once",
+                                         "expectedPolicyRev": approval["policyRev"]})
+        self.assertEqual(200, decided.status_code, decided.text)
+        self.assertEqual("allow", decided.json()["decision"])
+        self.assertTrue(Path(target).exists())
+
+    def test_turn_budget_is_enforced_before_model_call(self):
+        response = self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={
+            "clientMessageId": "budget-0", "text": "写一句",
+            "budget": {"maxCny": "0", "maxCalls": 0},
+        })
+        self.assertEqual(402, response.status_code, response.text)
+        attempts = self.app.db.query("SELECT * FROM model_attempts WHERE run_id IN"
+                                     " (SELECT run_id FROM runs WHERE session_id=?)", (self.session_id,))
+        self.assertEqual(0, len(attempts))
+        run = self.app.db.one("SELECT state FROM runs WHERE session_id=? ORDER BY created_utc DESC LIMIT 1",
+                              (self.session_id,))
+        self.assertEqual("failed", run["state"])
+
+    def test_events_after_turn(self):
+        self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
+                         json={"clientMessageId": "m2", "text": "写一句"})
+        events = self.app.events(self.session_id, 0)
+        types = [event["type"] for event in events]
+        self.assertIn("run.state", types)
+        self.assertTrue(any(event["payload"].get("run") for event in events if event["type"] == "run.state"))
+        self.assertNotIn("run.completed", types)
+
+
+if __name__ == "__main__":
+    unittest.main()

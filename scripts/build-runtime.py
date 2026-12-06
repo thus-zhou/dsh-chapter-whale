@@ -46,13 +46,16 @@ def check_line_endings(files):
                          f'{detail}{more}')
 
 
-def write_manifest(runtime_version=None):
+def write_manifest(runtime_version=None, source_only=False):
     runtime = ROOT / 'runtime'
     previous = json.loads((ROOT / 'runtime-manifest.json').read_text(encoding='utf-8'))
     files = {}
     roots = [ROOT / 'backend' / name for name in
-             ('manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish', 'vendor')]
-    roots += [runtime / 'python', runtime / 'browsers']
+             ('manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish', 'vendor',
+              'cw_core', 'cw_domain', 'cw_adapters', 'cw_migrate', 'cw_app')]
+    roots += [ROOT / 'contracts' / 'v1', ROOT / 'packages' / 'workbench' / 'dist']
+    runtime_roots = [runtime / 'python', runtime / 'browsers']
+    have_runtime = all(base.is_dir() for base in runtime_roots)
     for base in roots:
         if not base.is_dir():
             raise ValueError(f'发行目录缺失：{base}')
@@ -63,6 +66,22 @@ def write_manifest(runtime_version=None):
                 if path.is_symlink():
                     raise ValueError(f'发行目录不接受符号链接：{path}')
                 files[path.relative_to(ROOT).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if have_runtime:
+        for base in runtime_roots:
+            for path in sorted(base.rglob('*')):
+                if (path.is_file() and '__pycache__' not in path.parts and '.links' not in path.parts
+                        and path.name != '.npmignore' and not path.name.endswith(('.pyc', '.pyo', '.lock'))):
+                    if path.is_symlink():
+                        raise ValueError(f'发行目录不接受符号链接：{path}')
+                    files[path.relative_to(ROOT).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    else:
+        # source-only regeneration on Linux/CI: keep the pinned runtime bytes from the
+        # previous manifest instead of dropping integrity coverage for runtime/.
+        carried = {name: digest for name, digest in (previous.get('files') or {}).items()
+                   if name.startswith('runtime/')}
+        if not carried and not source_only:
+            raise ValueError('发行目录缺失：runtime/（source-only 重建需要既有 runtime 清单）')
+        files.update(carried)
     check_line_endings(files)
     package_version = json.loads((ROOT / 'package.json').read_text(encoding='utf-8'))['version']
     previous.update(version=runtime_version or previous.get('version') or package_version,
@@ -115,8 +134,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--manifest-only', action='store_true', help='复用现有运行时，只重建源码与运行时清单')
     parser.add_argument('--runtime-version', help='轻量包复用的已发布运行时版本；仅配合 --manifest-only')
+    parser.add_argument('--source-only', action='store_true',
+                        help='只重建源码树清单，保留上一份 runtime/ 哈希（Linux/CI 用）')
     args = parser.parse_args()
     if args.manifest_only:
-        write_manifest(args.runtime_version)
+        write_manifest(args.runtime_version, source_only=args.source_only)
     else:
         main()

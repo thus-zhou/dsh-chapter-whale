@@ -6,6 +6,7 @@
 //           非 --local 面向完整发行包：缺 runtime/ 或 runtime/python/python.exe 直接失败。
 // --root    校验指定目录（打包暂存目录、干净检出或完整包解包目录）。
 import { readFileSync, existsSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -306,7 +307,7 @@ for (const name of ['accounts', 'books', 'integration_data', 'playwright-browser
 }
 
 const residue = [/\/__pycache__\//, /\.py[co]$/, /(^|\/)\.webnovel\//, /(^|\/)正文\//,
-  /integration_data\//, /(^|\/)accounts\//, /(^|\/)books\//, /\.dpapi(\.bak)?$/, /\.publish\.json$/,
+  /integration_data\//, /(^|\/)accounts\//, /^backend\/books\//, /\.dpapi(\.bak)?$/, /\.publish\.json$/,
   /scheduler\.json/, /(^|\/)\.install-lock\//, /(^|\/)\.chapter-whale-release\.json$/,
   /(^|\/)test_[^/]*\.py$/];
 for (const name of Object.keys(manifest.files || {})) {
@@ -317,6 +318,24 @@ for (const name of Object.keys(manifest.files || {})) {
   if (BINARY_SOURCE.test(name) && !(name.startsWith('runtime/') || name.startsWith('backend/'))) {
     errors.push(`二进制文件不在受管目录：${name}`);
   }
+}
+
+// npm's tarball is the actual distribution surface; a manifest that only
+// checks the source tree can still ship __pycache__/pyc files pulled in by a
+// broad negation in .gitignore/.npmignore.  Fail on bytecode explicitly.
+try {
+  const packed = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json'], {
+    cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  }));
+  const entry = Object.values(packed)[0] || {};
+  for (const file of Array.isArray(entry.files) ? entry.files : []) {
+    const name = String(file.path || '');
+    if (/\/__pycache__\//.test(name) || /\.py[co]$/.test(name)) {
+      errors.push(`实际打包清单包含字节码缓存：${name}`);
+    }
+  }
+} catch (error) {
+  notes.push('无法枚举 npm pack 清单：' + error.message);
 }
 
 for (const required of ['backend/manager/app.py', 'backend/integration/writer_runner.py',

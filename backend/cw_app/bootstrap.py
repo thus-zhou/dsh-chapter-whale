@@ -1,0 +1,411 @@
+"""Single composition root: wires adapters into core services."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from cw_adapters.documents.text import register_document_tools
+from cw_adapters.models.fake import FakeModel
+from cw_adapters.models.tools import register_model_tools
+from cw_adapters.os_tools.fs import register_fs_tools
+from cw_adapters.os_tools.shell import register_shell_tools
+from cw_adapters.secrets.vault import build_secret_vault
+from cw_adapters.sqlite.workspace import WorkspaceDatabase
+from cw_adapters.tools_books import register_book_tools
+from cw_adapters.web.tools import register_web_tools
+from cw_core.agent.loop import AgentLoop, LoopLimits
+from cw_core.agent.registry import ToolRegistry
+from cw_core.agent.steps import RunStore
+from cw_core.errors import Conflict, Forbidden, NotFound
+from cw_core.ids import new_id
+from cw_core.models.config import ConfigService
+from cw_core.models.ledger import UsageLedger
+from cw_core.models.pricing import PriceBook
+from cw_core.models.routing import resolve_effort
+from cw_core.policy.approvals import ApprovalService
+from cw_core.policy.engine import PolicyEngine
+from cw_core.policy.grants import GrantStore
+from cw_core.ports.clock import SystemClock
+from cw_core.ports.host import HostCapabilities, HostPolicy
+from cw_core.ports.model import Binding
+from cw_core.sessions.journal import SessionJournal
+from cw_core.timeutil import iso_utc
+from cw_domain.books.store import BookStore
+from cw_domain.memory.facts import FactStore
+from cw_domain.publication.service import PublicationService
+from cw_domain.quality.gates import QualityGate
+from cw_domain.readers.service import ReaderService
+from cw_domain.skills.novel.registry import NovelSkillRegistry, build_default_skills
+from cw_domain.writing.service import WritingService
+from cw_core.jobs.scheduler import JobStore
+
+
+class Application:
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        clock=None,
+        model=None,
+        host: Optional[HostCapabilities] = None,
+        fanqie=None,
+        host_policy: Optional[HostPolicy] = None,
+    ) -> None:
+        self.root = Path(root).expanduser().resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.clock = clock or SystemClock()
+        self.workspace_id = hashlib.sha256(str(self.root).encode("utf-8")).hexdigest()[:16]
+        self.db = WorkspaceDatabase(self.root / ".chapterwhale" / "workspace.sqlite3")
+        self.journal = SessionJournal(self.db, self.workspace_id, self.clock)
+        self.store = RunStore(self.db, self.clock)
+        self.grants = GrantStore(self.db, self.clock)
+        self.approvals = ApprovalService(self.db, self.clock)
+        self.vault = build_secret_vault(self.db, self.clock, self.root,
+                                        authorizer=lambda **_: True)
+        self.host = host or HostCapabilities()
+        self.host_policy = host_policy or HostPolicy()
+        self.policy = PolicyEngine(self.grants, self.approvals, self.clock, host_policy=self.host_policy)
+        self.prices = PriceBook(self.db, self.clock)
+        self.ledger = UsageLedger(self.db, self.clock, self.prices)
+        self.config = ConfigService(self.db, self.clock)
+        self.model = model or FakeModel([{"text": "当前构建未连接模型。"}])
+        self.binding = Binding("fake", "fake-1")
+        self.config.ensure_default({"providerId": self.binding.provider_id, "modelId": self.binding.model_id})
+        self.skills = NovelSkillRegistry()
+        for skill in build_default_skills():
+            self.skills.register(skill)
+        self.jobs = JobStore(self.db, self.clock)
+        self.readers = ReaderService(self.db, self.clock, model=self.model)
+        self.fanqie = fanqie
+        self.publication = PublicationService(self.db, self.clock, fanqie,
+                                              stores=lambda book_id: self.open_book(book_id))
+        self._books: Dict[str, BookStore] = {}
+        self.tools = ToolRegistry()
+        register_fs_tools(self.tools)
+        register_document_tools(self.tools)
+        register_web_tools(self.tools)
+        register_shell_tools(self.tools)
+        register_model_tools(self.tools)
+        register_book_tools(self.tools)
+        self.services = {
+            "model_catalog": self.model,
+            "price_book": self.prices,
+            "usage_ledger": self.ledger,
+            "config_service": self.config,
+            "book_store": self.open_book,
+            "facts": self.facts,
+            "writing": self.writing,
+            "jobs": self.jobs,
+            "publication": self.publication,
+            "secrets": self.vault,
+            "readers": self.readers,
+            "search": None,
+        }
+        self.loop = AgentLoop(model=self.model, tools=self.tools, policy=self.policy, journal=self.journal,
+                              store=self.store, clock=self.clock, ledger=self.ledger,
+                              router=self._route, services=self.services,
+                              limits=LoopLimits(max_rounds=16, max_calls=32))
+
+    # -- books ------------------------------------------------------------
+    def create_book(self, title: str, *, book_id: Optional[str] = None) -> Dict[str, Any]:
+        book_id = book_id or new_id("bk")
+        root = self.root / "books" / book_id
+        root.mkdir(parents=True, exist_ok=True)
+        store = BookStore(root, self.clock, book_id=book_id, title=title)
+        with self.db.tx():
+            self.db.execute(
+                "INSERT INTO books (book_id, title, root_path, created_utc) VALUES (?,?,?,?)"
+                " ON CONFLICT(book_id) DO UPDATE SET title=excluded.title, root_path=excluded.root_path",
+                (book_id, title, str(root), iso_utc(self.clock.now())),
+            )
+        self._books[book_id] = store
+        return {"bookId": book_id, "title": title, "root": str(root)}
+
+    def list_titles(self) -> List[Dict[str, Any]]:
+        rows = self.db.query("SELECT * FROM books ORDER BY created_utc")
+        return [{"bookId": r["book_id"], "title": r["title"], "root": r["root_path"]} for r in rows]
+
+    def open_book(self, book_id: str) -> BookStore:
+        if book_id in self._books:
+            return self._books[book_id]
+        row = self.db.one("SELECT * FROM books WHERE book_id=?", (book_id,))
+        if row is None:
+            raise NotFound(f"book {book_id} not found")
+        store = BookStore(Path(row["root_path"]), self.clock, book_id=book_id, title=row["title"])
+        self._books[book_id] = store
+        return store
+
+    def _book_stores(self) -> Dict[str, BookStore]:
+        return self._books
+
+    def facts(self, book_id: str) -> FactStore:
+        return FactStore(self.open_book(book_id))
+
+    def writing(self, book_id: str) -> WritingService:
+        store = self.open_book(book_id)
+        return WritingService(store=store, facts=FactStore(store), skills=self.skills,
+                              quality=QualityGate(store), model=self.model, binding=self.binding)
+
+    # -- routing ----------------------------------------------------------
+    def _route(self, scene: str):
+        try:
+            config = self.config.snapshot()
+        except NotFound:
+            return self.binding, "medium", scene
+        binding = Binding(config["defaultBinding"]["providerId"], config["defaultBinding"]["modelId"])
+        effort = resolve_effort(scene, global_scene=config["scenes"].get(scene),
+                                default_effort=config["defaultEffort"])
+        return binding, effort["effective"], scene
+
+    # -- sessions and turns -----------------------------------------------
+    def create_session(self, *, book_id: Optional[str] = None, label: str = "") -> Dict[str, Any]:
+        if book_id:
+            self.open_book(book_id)
+        return self.journal.create_session(book_id=book_id, label=label)
+
+    def submit_turn(self, session_id: str, text: str, *, client_message_id: Optional[str] = None,
+                    run_mode: str = "interactive", attachments: Optional[List[Dict[str, Any]]] = None,
+                    subject: str = "author:local", budget: Optional[Dict[str, Any]] = None,
+                    expected_session_rev: Optional[int] = None) -> Dict[str, Any]:
+        session = self.journal.session(session_id)
+        if expected_session_rev is not None and int(session["revision"]) != int(expected_session_rev):
+            raise Conflict("session revision changed", details={"currentRevision": session["revision"]})
+        started = self.loop.start_run(
+            session_id=session_id, book_id=session["bookId"], subject=subject, text=text,
+            client_message_id=client_message_id, attachments=attachments, run_mode=run_mode,
+            budget=budget,
+        )
+        if started.get("deduped"):
+            return {"deduped": True, **started["response"]}
+        self.journal.bump_session_revision(session_id)
+        run_id = started["run"]["runId"]
+        scope = self._scope(session["bookId"])
+        result = self.loop.execute(run_id, user_text=text, scope=scope, run_mode=run_mode)
+        response = {
+            "runId": run_id,
+            "messageId": started["message"]["messageId"],
+            "sessionRev": self.journal.session(session_id)["revision"],
+            "state": result["run"]["state"],
+            "finalText": result.get("finalText", ""),
+        }
+        if result.get("awaiting"):
+            response["approval"] = self.approvals.pending(subject, run_id=run_id)
+            response["card"] = {"kind": "approval", "runId": run_id}
+        return response
+
+    def _scope(self, book_id: Optional[str]) -> Dict[str, Any]:
+        scope: Dict[str, Any] = {"workspaceId": self.workspace_id, "workspacePath": str(self.root)}
+        if book_id:
+            row = self.db.one("SELECT root_path FROM books WHERE book_id=?", (book_id,))
+            if row is None:
+                raise NotFound(f"book {book_id} not found")
+            if not self.host_policy.allows_root(row["root_path"]):
+                raise Forbidden("book root is outside the host policy")
+            scope["bookId"] = book_id
+            scope["rootIds"] = [row["root_path"]]
+        else:
+            scope["rootIds"] = [str(self.root)]
+        return scope
+
+    def decide_approval(self, approval_id: str, *, decision: str, nonce: Optional[str] = None,
+                        scope_choice: str = "once", expected_policy_rev: Optional[int] = None,
+                        author_channel: bool = False) -> Dict[str, Any]:
+        if scope_choice not in ("once", "book", "tool", "job", "session"):
+            raise Conflict("scopeChoice must be once, book, tool, job or session")
+        approval = self.approvals.get(approval_id)
+        if author_channel:
+            # The bearer/X-Author-Channel token is the real boundary; the UI's
+            # per-approval challenge is not the server nonce.  Use the stored
+            # server nonce after the route has verified the author token.
+            nonce = self.approvals.get(approval_id).get("nonce") or nonce
+        if expected_policy_rev is not None and int(approval["policyRev"]) != int(expected_policy_rev):
+            raise Conflict("policy revision changed", details={"currentRev": approval["policyRev"]})
+        result = self.approvals.decide(approval_id, decision=decision, nonce=nonce, scope_choice=scope_choice)
+        if decision == "allow":
+            # An approval authorises this call; "session" keeps the grant for the
+            # current book workflow but still expires instead of becoming a
+            # forever write-anywhere permission.
+            uses = 1 if scope_choice == "once" else None
+            grant_constraints = dict(approval.get("constraints") or {})
+            if scope_choice in ("book", "tool", "job"):
+                # "此作品以后允许" authorises the tool+scope, not one exact
+                # argument blob; keeping argsDigest made the button a 15-minute
+                # single-argument grant in disguise.
+                grant_constraints.pop("argsDigest", None)
+                grant_constraints.pop("args", None)
+            self.grants.add(subject=approval["subject"], tool_pattern=approval["toolId"],
+                            risk_ceiling=approval["risk"], scope=approval["scope"],
+                            constraints=grant_constraints,
+                            policy_rev=approval["policyRev"] + 1, uses_remaining=uses,
+                            expires_at=None if scope_choice in ("book", "tool", "job") else
+                            (approval["expiresAt"] if scope_choice == "session" else None))
+        run_id = approval["runId"]
+        if run_id and decision == "allow":
+            self.resume_run(run_id)
+        return {**result, "runId": run_id}
+
+    def resume_run(self, run_id: str) -> Dict[str, Any]:
+        run = self.store.run(run_id)
+        messages = self.journal.messages(run["sessionId"])
+        user_text = next((m["text"] for m in reversed(messages) if m["role"] == "user"), "")
+        return self.loop.execute(run_id, user_text=user_text, scope=self._scope(run["bookId"]),
+                                 run_mode=run.get("runMode") or "interactive")
+
+    def recover_run(self, run_id: str) -> Dict[str, Any]:
+        return self.loop.recover(run_id)
+
+    # -- costs ------------------------------------------------------------
+    def costs(self, **filters) -> Dict[str, Any]:
+        return self.ledger.costs(**filters)
+
+    def upsert_price(self, provider_id: str, model_id: str, rate: Dict[str, Any], expected_rev: int) -> Dict[str, Any]:
+        return self.prices.upsert(provider_id, model_id, expected_rev=expected_rev, rate=rate)
+
+    def capabilities(self) -> Dict[str, Any]:
+        return {
+            "contractMajor": 1,
+            "workspaceId": self.workspace_id,
+            "generation": "G1",
+            "available": {
+                "agentLoop": "local",
+                "models": self.model.__class__.__name__,
+                "search": "unavailable" if self.services.get("search") is None else "configured",
+                "fanqie": "fixture" if self.fanqie is not None else "unavailable",
+            },
+            "host": self.host.to_dict(),
+        }
+
+    def events(self, session_id: str, after: int = 0, limit: int = 500) -> List[Dict[str, Any]]:
+        rows = self.journal.events_after(session_id, after, limit)
+        messages = self.journal.messages(session_id)
+        message_id = messages[-1]["messageId"] if messages else ""
+        mapped: List[Dict[str, Any]] = []
+        for event in rows:
+            payload = event.get("payload") or {}
+            kind = event.get("type")
+            if kind == "approval.required":
+                approval = payload.get("approval") or {}
+                approval_id = approval.get("approvalId")
+                if approval_id:
+                    try:
+                        full = self.approvals.get(approval_id)
+                    except Exception:
+                        full = None
+                    if full:
+                        event = {**event, "type": "approval.requested",
+                                 "payload": {"approval": self._approval_dto(full, message_id)}}
+            elif kind in ("run.queued", "run.started", "run.completed", "run.error", "run.stalled"):
+                run_id = payload.get("runId")
+                if run_id:
+                    try:
+                        run = self._run_dto(run_id)
+                    except Exception:
+                        run = None
+                    if run:
+                        event = {**event, "type": "run.state", "payload": {"run": run}}
+            elif kind == "text.delta":
+                event = {**event, "type": "message.delta",
+                         "payload": {"runId": payload.get("runId"), "text": payload.get("text", "")}}
+            elif kind in ("tool.call", "tool.result", "tool.error"):
+                step = self._step_dto(event)
+                if step:
+                    event = {**event, "type": "tool.result" if kind != "tool.call" else "tool.intent",
+                             "payload": {"step": step}}
+            mapped.append(event)
+        return mapped
+
+    def _run_dto(self, run_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            raw = self.store.run(run_id)
+        except NotFound:
+            return None
+        step_count = int(self.db.scalar(
+            "SELECT COUNT(*) FROM tool_calls WHERE run_id=?", (raw["runId"],)
+        ) or 0)
+        return {
+            "runId": raw["runId"],
+            "status": raw["state"],
+            "rev": raw["rev"],
+            "phase": raw.get("purpose") or "",
+            "planRev": raw["planRev"],
+            "model": None,
+            "startedAt": raw["createdUtc"],
+            "updatedAt": raw["updatedUtc"],
+            "stepCount": step_count,
+        }
+
+    def _step_dto(self, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        payload = event.get("payload") or {}
+        call_id = payload.get("callId")
+        if not call_id:
+            return None
+        row = self.db.one("SELECT * FROM tool_calls WHERE call_id=?", (call_id,))
+        if row is None:
+            return None
+        status = {"succeeded": "completed", "failed": "failed"}.get(row["status"], "started")
+        return {
+            "stepId": call_id,
+            "runId": row["run_id"],
+            "toolId": row["tool_id"],
+            "status": status,
+            "summary": row["tool_id"],
+        }
+
+    def _approval_dto(self, full: Dict[str, Any], message_id: str) -> Dict[str, Any]:
+        scope = full.get("scope") or {}
+        roots = scope.get("rootIds") or []
+        scope_label = ", ".join(str(item) for item in roots) if isinstance(roots, list) else str(scope)
+        return {
+            "approvalId": full["approvalId"],
+            "messageId": message_id,
+            "opId": full["approvalId"],
+            "operation": full.get("operation") or full["toolId"],
+            "scope": scope_label or "作品工作区",
+            "destination": full["toolId"],
+            "budget": None,
+            "risk": f"R{int(full['risk'])}",
+            "policyRev": full["policyRev"],
+            "expiresAt": full.get("expiresAt"),
+            "status": "pending",
+            "decision": None,
+            "nonce": full.get("nonce"),
+        }
+
+    def snapshot(self, session_id: str) -> Dict[str, Any]:
+        """Canonical workbench snapshot: session + messages + current run + pending approval."""
+        session = self.journal.session(session_id)
+        messages = self.journal.messages(session_id)
+        message_id = messages[-1]["messageId"] if messages else ""
+        row = self.db.one(
+            "SELECT run_id FROM runs WHERE session_id=? ORDER BY created_utc DESC, rowid DESC LIMIT 1",
+            (session_id,),
+        )
+        run = None
+        approvals: List[Dict[str, Any]] = []
+        if row is not None:
+            run = self._run_dto(row["run_id"])
+            raw = self.store.run(row["run_id"])
+            pending = self.approvals.pending(raw["subject"], run_id=raw["runId"])
+            if pending is not None:
+                try:
+                    full = self.approvals.get(pending["approvalId"])
+                except Exception:
+                    full = None
+                if full:
+                    approvals.append(self._approval_dto(full, message_id))
+        return {
+            "session": session,
+            "asOfSeq": self.journal.last_seq(session_id),
+            "messages": messages,
+            "run": run,
+            "approvals": approvals,
+            "resources": {},
+        }
+
+    def close(self) -> None:
+        for store in self._books.values():
+            store.close()
+        self.db.close()

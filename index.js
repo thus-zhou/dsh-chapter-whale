@@ -81,6 +81,9 @@ export const Config = Schema.object({
   ),
   upstreamTimeoutMs: Schema.natural().min(1_000).max(600_000).default(DEFAULT_UPSTREAM_TIMEOUT_MS),
   maxBodyBytes: Schema.natural().min(1_024).default(DEFAULT_MAX_BODY_BYTES),
+  agentV1: Schema.boolean().default(false).description(
+    '候选开关：注册对话式 Agent v1 语义工具（chapter_whale_run）。默认关闭，失败可回退旧工具。',
+  ),
 });
 
 /* ------------------------------------------------------------------ config */
@@ -435,6 +438,9 @@ const AUTHOR_ROUTES = [
  * @returns whether `method path` is a whitelisted mutation of the manager.
  */
 export function allowsMutation(method, segments) {
+  // v1 writes are authenticated by the author bearer token in the sub-app;
+  // the proxy only decides whether the method+path shape may pass through.
+  if (segments[0] === 'api' && segments[1] === 'v1') return !SAFE_METHODS.has(String(method).toUpperCase());
   return WRITE_ROUTES.some((route) => routeMatches(route, method, segments));
 }
 
@@ -1019,6 +1025,12 @@ async function forward(request, response, config, context, targetPath, search) {
   // SSE reconnects carry Last-Event-ID; the manager replays events after it.
   const lastEventId = request.headers['last-event-id'];
   if (typeof lastEventId === 'string' && lastEventId) headers['last-event-id'] = lastEventId;
+  // v1 author routes authenticate with the caller's bearer token; dropping it
+  // at the proxy made every proxied workbench request look anonymous.
+  const authorization = request.headers.authorization;
+  if (typeof authorization === 'string' && authorization) headers.authorization = authorization;
+  const authorChannel = request.headers['x-author-channel'];
+  if (typeof authorChannel === 'string' && authorChannel) headers['x-author-channel'] = authorChannel;
   // The manager refuses writes without its own marker. The marker is not a
   // credential: gate 4 already decided this exact method+path may mutate, and
   // gate 3 authenticated the caller. Only mutations carry it upstream.
@@ -1354,12 +1366,21 @@ async function requestUpstream(config, method, path, body, signal) {
       headers['x-novel-helper'] = '1';
       payload = JSON.stringify(body ?? {});
     }
-    const response = await fetch(`${baseUrl(config)}${path}`, {
+    if (path.startsWith('/api/v1/')) {
+      const token = process.env.CW_AUTHOR_TOKEN || cachedAuthorToken;
+      if (token) headers.authorization = `Bearer ${token}`;
+    }
+    const doFetch = async (extraHeaders = {}) => fetch(`${baseUrl(config)}${path}`, {
       method,
-      headers,
+      headers: { ...headers, ...extraHeaders },
       body: payload,
       signal: controller.signal,
     });
+    let response = await doFetch();
+    if (response.status === 403 && path.startsWith('/api/v1/')) {
+      const token = await authorToken(config);
+      if (token) response = await doFetch({ authorization: `Bearer ${token}` });
+    }
     const text = await response.text();
     let parsed;
     try {
@@ -1372,6 +1393,24 @@ async function requestUpstream(config, method, path, body, signal) {
     clearTimeout(timer);
     signal?.removeEventListener('abort', forwardAbort);
   }
+}
+
+let cachedAuthorToken = null;
+async function authorToken(config) {
+  if (process.env.CW_AUTHOR_TOKEN) return process.env.CW_AUTHOR_TOKEN;
+  if (cachedAuthorToken) return cachedAuthorToken;
+  try {
+    const response = await fetch(`${baseUrl(config)}/api/v1/auth/session`, {
+      headers: { accept: 'application/json', 'x-novel-helper': '1' },
+    });
+    if (response.ok) {
+      const body = await response.json();
+      if (body && typeof body.token === 'string') cachedAuthorToken = body.token;
+    }
+  } catch {
+    // Leave the token empty; the server will return a clear 403.
+  }
+  return cachedAuthorToken;
 }
 
 function assertToolPath(path, method) {
@@ -1410,6 +1449,71 @@ function assertToolPath(path, method) {
     );
   }
   return segments;
+}
+
+/**
+ * P3/P5 candidate entry: a semantic tool that speaks the v1 turn protocol.
+ * It never invents paths; the backend decides what the turn may do, and every
+ * side effect still goes through the Python policy engine.
+ */
+export function makeAgentTool(ctx, config) {
+  const sessions = new Map();
+  const postJson = async (path, body, signal) => {
+    const { response, parsed } = await requestUpstream(config, 'POST', path, body, signal);
+    if (!response.ok) {
+      const detail = parsed && typeof parsed === 'object'
+        ? (parsed.detail || parsed.message || parsed.code || '')
+        : '';
+      throw new Error(`${response.status} ${detail || '请求失败'}`);
+    }
+    return parsed;
+  };
+  return {
+    name: 'chapter_whale_run',
+    description:
+      '码章鲸对话式 Agent：用一句自然语言让 Agent 读写当前作品。首次修改需要作者在面板授权；'
+      + '结果不确定的对外发布必须先对账。',
+    parameters: {
+      type: 'object',
+      properties: {
+        bookId: { type: 'string', description: '作品 ID；缺省使用最近一次会话的作品' },
+        text: { type: 'string', description: '作者原话' },
+        sessionId: { type: 'string', description: '已有会话 ID（可选）' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'object', additionalProperties: true }, render: textRender },
+    async execute(args, exec) {
+      const signal = exec?.signal;
+      let sessionId = args?.sessionId || (args?.bookId ? sessions.get(args.bookId) : undefined);
+      if (!sessionId) {
+        const created = await postJson('/api/v1/sessions', { bookId: args?.bookId || '' }, signal);
+        sessionId = created.sessionId;
+        if (created.bookId || args?.bookId) sessions.set(created.bookId || args.bookId, sessionId);
+      }
+      const turn = await postJson(`/api/v1/sessions/${encodeURIComponent(sessionId)}/turns`, {
+        clientMessageId: `dsh-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        text: String(args?.text || ''),
+      }, signal);
+      const pending = turn.approval || null;
+      return {
+        ok: true,
+        sessionId,
+        runId: turn.runId,
+        state: turn.state,
+        finalText: turn.finalText || '',
+        // The model may see that an approval exists, never the decision token.
+        approval: pending ? {
+          approvalId: pending.approvalId,
+          toolId: pending.toolId,
+          operation: pending.operation,
+          risk: pending.risk,
+          expiresAt: pending.expiresAt,
+        } : null,
+      };
+    },
+  };
 }
 
 function makeTool(ctx, config) {
@@ -1581,6 +1685,12 @@ export function apply(ctx, config = {}) {
     const dispose = ctx.tools.register(makeTool(ctx, resolved));
     return typeof dispose === 'function' ? dispose : () => {};
   }, 'novel-helper: tool');
+  if (resolved.agentV1) {
+    ctx.effect(() => {
+      const dispose = ctx.tools.register(makeAgentTool(ctx, resolved));
+      return typeof dispose === 'function' ? dispose : () => {};
+    }, 'novel-helper: agent v1 tool');
+  }
   if (resolved.stopOnDispose) {
     // Opt-in: a plugin reload during a publish run must not SIGTERM the worker.
     ctx.effect(
@@ -1606,6 +1716,7 @@ export const __internals = {
   allowsRead,
   assertToolPath,
   makeTool,
+  makeAgentTool,
   parseTarget,
   originProblem,
   isLoopbackAuthority,

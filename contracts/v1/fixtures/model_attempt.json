@@ -1,0 +1,18 @@
+{
+  "attemptId": "at_01",
+  "logicalCallId": "lc_01",
+  "ordinal": 1,
+  "runId": "run_01",
+  "stepId": "st_01",
+  "scope": "book",
+  "bookId": "bk_01",
+  "scene": "draft",
+  "providerId": "compat",
+  "modelId": "model-a",
+  "configRev": 1,
+  "effortRequested": "medium",
+  "effortEffective": "medium",
+  "startedUtc": "2026-01-01T00:00:00Z",
+  "status": "dispatched",
+  "usageState": "unknown"
+}

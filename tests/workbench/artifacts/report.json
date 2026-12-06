@@ -1,0 +1,1351 @@
+{
+  "generatedAt": "2026-12-06T15:27:39Z",
+  "phase": 5,
+  "command": "PLAYWRIGHT_BROWSERS_PATH=<playwright cache> python tests/workbench/run.py",
+  "viewport": {
+    "width": 1280,
+    "height": 900
+  },
+  "browser": {
+    "version": "143.0.7499.4",
+    "executable": "/home/ubuntu/.cache/ms-playwright/chromium-1200/chrome-linux64/chrome"
+  },
+  "summary": {
+    "total": 104,
+    "passed": 104,
+    "failed": 0
+  },
+  "checks": [
+    {
+      "id": "bundle-hygiene",
+      "category": "bundle",
+      "expected": "产物不含作者数据、本机路径或密钥",
+      "actual": "clean",
+      "status": "PASS",
+      "details": "427581 bytes · clean"
+    },
+    {
+      "id": "bundle-exports",
+      "category": "bundle",
+      "expected": "同一产物导出 mountWorkbench 与 FakeTransport",
+      "actual": true,
+      "status": "PASS",
+      "details": "exports"
+    },
+    {
+      "id": "node-unit-tests",
+      "category": "unit",
+      "expected": "reducer、宿主通道与 HTTP 契约 25 项通过",
+      "actual": {
+        "passed": 25,
+        "failed": 0,
+        "exit": 0
+      },
+      "status": "PASS",
+      "details": "pass 25 · fail 0 · exit 0"
+    },
+    {
+      "id": "layout-320",
+      "category": "layout",
+      "expected": {
+        "mode": "narrow",
+        "chat": true,
+        "composer": true,
+        "noOverflow": true,
+        "width": 320
+      },
+      "actual": {
+        "mode": "narrow",
+        "chat": true,
+        "composer": true,
+        "overflow": false,
+        "width": 320
+      },
+      "status": "PASS",
+      "details": "mode narrow · chat True · composer True · root 320/320"
+    },
+    {
+      "id": "hit-top-320",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 6,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "6 个按钮"
+    },
+    {
+      "id": "hit-bottom-320",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 8,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "8 个按钮"
+    },
+    {
+      "id": "canvas-320",
+      "category": "canvas",
+      "expected": "画布全屏子视图 + 返回",
+      "actual": {
+        "canvas": true,
+        "chat": false,
+        "composer": false,
+        "back": true
+      },
+      "status": "PASS",
+      "details": "canvas True · chat False · composer False · back True"
+    },
+    {
+      "id": "hit-canvas-320",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 5,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "5 个按钮"
+    },
+    {
+      "id": "canvas-close-320",
+      "category": "canvas",
+      "expected": "关闭/返回后回到对话且输入框可见",
+      "actual": {
+        "composer": true,
+        "chat": true
+      },
+      "status": "PASS",
+      "details": "closed"
+    },
+    {
+      "id": "layout-360",
+      "category": "layout",
+      "expected": {
+        "mode": "narrow",
+        "chat": true,
+        "composer": true,
+        "noOverflow": true,
+        "width": 360
+      },
+      "actual": {
+        "mode": "narrow",
+        "chat": true,
+        "composer": true,
+        "overflow": false,
+        "width": 360
+      },
+      "status": "PASS",
+      "details": "mode narrow · chat True · composer True · root 360/360"
+    },
+    {
+      "id": "hit-top-360",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 7,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "7 个按钮"
+    },
+    {
+      "id": "hit-bottom-360",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 8,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "8 个按钮"
+    },
+    {
+      "id": "canvas-360",
+      "category": "canvas",
+      "expected": "画布全屏子视图 + 返回",
+      "actual": {
+        "canvas": true,
+        "chat": false,
+        "composer": false,
+        "back": true
+      },
+      "status": "PASS",
+      "details": "canvas True · chat False · composer False · back True"
+    },
+    {
+      "id": "hit-canvas-360",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 5,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "5 个按钮"
+    },
+    {
+      "id": "canvas-close-360",
+      "category": "canvas",
+      "expected": "关闭/返回后回到对话且输入框可见",
+      "actual": {
+        "composer": true,
+        "chat": true
+      },
+      "status": "PASS",
+      "details": "closed"
+    },
+    {
+      "id": "layout-420",
+      "category": "layout",
+      "expected": {
+        "mode": "narrow",
+        "chat": true,
+        "composer": true,
+        "noOverflow": true,
+        "width": 420
+      },
+      "actual": {
+        "mode": "narrow",
+        "chat": true,
+        "composer": true,
+        "overflow": false,
+        "width": 420
+      },
+      "status": "PASS",
+      "details": "mode narrow · chat True · composer True · root 420/420"
+    },
+    {
+      "id": "hit-top-420",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 7,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "7 个按钮"
+    },
+    {
+      "id": "hit-bottom-420",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 8,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "8 个按钮"
+    },
+    {
+      "id": "canvas-420",
+      "category": "canvas",
+      "expected": "画布全屏子视图 + 返回",
+      "actual": {
+        "canvas": true,
+        "chat": false,
+        "composer": false,
+        "back": true
+      },
+      "status": "PASS",
+      "details": "canvas True · chat False · composer False · back True"
+    },
+    {
+      "id": "hit-canvas-420",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 5,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "5 个按钮"
+    },
+    {
+      "id": "canvas-close-420",
+      "category": "canvas",
+      "expected": "关闭/返回后回到对话且输入框可见",
+      "actual": {
+        "composer": true,
+        "chat": true
+      },
+      "status": "PASS",
+      "details": "closed"
+    },
+    {
+      "id": "layout-599",
+      "category": "layout",
+      "expected": {
+        "mode": "narrow",
+        "chat": true,
+        "composer": true,
+        "noOverflow": true,
+        "width": 599
+      },
+      "actual": {
+        "mode": "narrow",
+        "chat": true,
+        "composer": true,
+        "overflow": false,
+        "width": 599
+      },
+      "status": "PASS",
+      "details": "mode narrow · chat True · composer True · root 599/599"
+    },
+    {
+      "id": "hit-top-599",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 7,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "7 个按钮"
+    },
+    {
+      "id": "hit-bottom-599",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 8,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "8 个按钮"
+    },
+    {
+      "id": "canvas-599",
+      "category": "canvas",
+      "expected": "画布全屏子视图 + 返回",
+      "actual": {
+        "canvas": true,
+        "chat": false,
+        "composer": false,
+        "back": true
+      },
+      "status": "PASS",
+      "details": "canvas True · chat False · composer False · back True"
+    },
+    {
+      "id": "hit-canvas-599",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 5,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "5 个按钮"
+    },
+    {
+      "id": "canvas-close-599",
+      "category": "canvas",
+      "expected": "关闭/返回后回到对话且输入框可见",
+      "actual": {
+        "composer": true,
+        "chat": true
+      },
+      "status": "PASS",
+      "details": "closed"
+    },
+    {
+      "id": "layout-600",
+      "category": "layout",
+      "expected": {
+        "mode": "medium",
+        "chat": true,
+        "composer": true,
+        "noOverflow": true,
+        "width": 600
+      },
+      "actual": {
+        "mode": "medium",
+        "chat": true,
+        "composer": true,
+        "overflow": false,
+        "width": 600
+      },
+      "status": "PASS",
+      "details": "mode medium · chat True · composer True · root 600/600"
+    },
+    {
+      "id": "hit-top-600",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 8,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "8 个按钮"
+    },
+    {
+      "id": "hit-bottom-600",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 9,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "9 个按钮"
+    },
+    {
+      "id": "canvas-600",
+      "category": "canvas",
+      "expected": "同一空间切到画布，输入框仍可见",
+      "actual": {
+        "canvas": true,
+        "chat": false,
+        "composer": true,
+        "back": false
+      },
+      "status": "PASS",
+      "details": "canvas True · chat False · composer True · back False"
+    },
+    {
+      "id": "hit-canvas-600",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 6,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "6 个按钮"
+    },
+    {
+      "id": "canvas-close-600",
+      "category": "canvas",
+      "expected": "关闭/返回后回到对话且输入框可见",
+      "actual": {
+        "composer": true,
+        "chat": true
+      },
+      "status": "PASS",
+      "details": "closed"
+    },
+    {
+      "id": "layout-620",
+      "category": "layout",
+      "expected": {
+        "mode": "medium",
+        "chat": true,
+        "composer": true,
+        "noOverflow": true,
+        "width": 620
+      },
+      "actual": {
+        "mode": "medium",
+        "chat": true,
+        "composer": true,
+        "overflow": false,
+        "width": 620
+      },
+      "status": "PASS",
+      "details": "mode medium · chat True · composer True · root 620/620"
+    },
+    {
+      "id": "hit-top-620",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 8,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "8 个按钮"
+    },
+    {
+      "id": "hit-bottom-620",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 9,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "9 个按钮"
+    },
+    {
+      "id": "canvas-620",
+      "category": "canvas",
+      "expected": "同一空间切到画布，输入框仍可见",
+      "actual": {
+        "canvas": true,
+        "chat": false,
+        "composer": true,
+        "back": false
+      },
+      "status": "PASS",
+      "details": "canvas True · chat False · composer True · back False"
+    },
+    {
+      "id": "hit-canvas-620",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 6,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "6 个按钮"
+    },
+    {
+      "id": "canvas-close-620",
+      "category": "canvas",
+      "expected": "关闭/返回后回到对话且输入框可见",
+      "actual": {
+        "composer": true,
+        "chat": true
+      },
+      "status": "PASS",
+      "details": "closed"
+    },
+    {
+      "id": "layout-959",
+      "category": "layout",
+      "expected": {
+        "mode": "medium",
+        "chat": true,
+        "composer": true,
+        "noOverflow": true,
+        "width": 959
+      },
+      "actual": {
+        "mode": "medium",
+        "chat": true,
+        "composer": true,
+        "overflow": false,
+        "width": 959
+      },
+      "status": "PASS",
+      "details": "mode medium · chat True · composer True · root 959/959"
+    },
+    {
+      "id": "hit-top-959",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 8,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "8 个按钮"
+    },
+    {
+      "id": "hit-bottom-959",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 9,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "9 个按钮"
+    },
+    {
+      "id": "canvas-959",
+      "category": "canvas",
+      "expected": "同一空间切到画布，输入框仍可见",
+      "actual": {
+        "canvas": true,
+        "chat": false,
+        "composer": true,
+        "back": false
+      },
+      "status": "PASS",
+      "details": "canvas True · chat False · composer True · back False"
+    },
+    {
+      "id": "hit-canvas-959",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 6,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "6 个按钮"
+    },
+    {
+      "id": "canvas-close-959",
+      "category": "canvas",
+      "expected": "关闭/返回后回到对话且输入框可见",
+      "actual": {
+        "composer": true,
+        "chat": true
+      },
+      "status": "PASS",
+      "details": "closed"
+    },
+    {
+      "id": "layout-960",
+      "category": "layout",
+      "expected": {
+        "mode": "wide",
+        "chat": true,
+        "composer": true,
+        "noOverflow": true,
+        "width": 960
+      },
+      "actual": {
+        "mode": "wide",
+        "chat": true,
+        "composer": true,
+        "overflow": false,
+        "width": 960
+      },
+      "status": "PASS",
+      "details": "mode wide · chat True · composer True · root 960/960"
+    },
+    {
+      "id": "columns-960",
+      "category": "layout",
+      "expected": "双栏 chat>=360 canvas>=420",
+      "actual": {
+        "chat": 398,
+        "canvas": 519
+      },
+      "status": "PASS",
+      "details": "chat 398 · canvas 519"
+    },
+    {
+      "id": "hit-top-960",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 7,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "7 个按钮"
+    },
+    {
+      "id": "hit-bottom-960",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 8,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "8 个按钮"
+    },
+    {
+      "id": "canvas-960",
+      "category": "canvas",
+      "expected": "双栏同时可见",
+      "actual": {
+        "canvas": true,
+        "chat": true,
+        "composer": true,
+        "back": false
+      },
+      "status": "PASS",
+      "details": "canvas True · chat True · composer True · back False"
+    },
+    {
+      "id": "hit-canvas-960",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 9,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "9 个按钮"
+    },
+    {
+      "id": "canvas-close-960",
+      "category": "canvas",
+      "expected": "关闭/返回后回到对话且输入框可见",
+      "actual": {
+        "composer": true,
+        "chat": true
+      },
+      "status": "PASS",
+      "details": "closed"
+    },
+    {
+      "id": "layout-1280",
+      "category": "layout",
+      "expected": {
+        "mode": "wide",
+        "chat": true,
+        "composer": true,
+        "noOverflow": true,
+        "width": 1280
+      },
+      "actual": {
+        "mode": "wide",
+        "chat": true,
+        "composer": true,
+        "overflow": false,
+        "width": 1280
+      },
+      "status": "PASS",
+      "details": "mode wide · chat True · composer True · root 1280/1280"
+    },
+    {
+      "id": "columns-1280",
+      "category": "layout",
+      "expected": "双栏 chat>=360 canvas>=420",
+      "actual": {
+        "chat": 539,
+        "canvas": 698
+      },
+      "status": "PASS",
+      "details": "chat 539 · canvas 698"
+    },
+    {
+      "id": "hit-top-1280",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 7,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "7 个按钮"
+    },
+    {
+      "id": "hit-bottom-1280",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 8,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "8 个按钮"
+    },
+    {
+      "id": "canvas-1280",
+      "category": "canvas",
+      "expected": "双栏同时可见",
+      "actual": {
+        "canvas": true,
+        "chat": true,
+        "composer": true,
+        "back": false
+      },
+      "status": "PASS",
+      "details": "canvas True · chat True · composer True · back False"
+    },
+    {
+      "id": "hit-canvas-1280",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 9,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "9 个按钮"
+    },
+    {
+      "id": "canvas-close-1280",
+      "category": "canvas",
+      "expected": "关闭/返回后回到对话且输入框可见",
+      "actual": {
+        "composer": true,
+        "chat": true
+      },
+      "status": "PASS",
+      "details": "closed"
+    },
+    {
+      "id": "settings-320",
+      "category": "settings",
+      "expected": "弹层适配面板宽度且无横向溢出",
+      "actual": {
+        "width": 294,
+        "scroll": 292,
+        "client": 292
+      },
+      "status": "PASS",
+      "details": "dialog 294px · 292/292"
+    },
+    {
+      "id": "hit-settings-320",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 4,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "4 个按钮"
+    },
+    {
+      "id": "settings-960",
+      "category": "settings",
+      "expected": "弹层适配面板宽度且无横向溢出",
+      "actual": {
+        "width": 598,
+        "scroll": 596,
+        "client": 596
+      },
+      "status": "PASS",
+      "details": "dialog 598px · 596/596"
+    },
+    {
+      "id": "hit-settings-960",
+      "category": "hit-test",
+      "expected": "每个可见按钮中心命中自身或后代",
+      "actual": {
+        "tested": 5,
+        "failures": []
+      },
+      "status": "PASS",
+      "details": "5 个按钮"
+    },
+    {
+      "id": "keyboard-settings-open",
+      "category": "keyboard",
+      "expected": "键盘打开设置并聚焦第一个页签",
+      "actual": {
+        "tag": "BUTTON",
+        "label": null,
+        "action": null,
+        "text": "模型与成本"
+      },
+      "status": "PASS",
+      "details": "focus={'tag': 'BUTTON', 'label': None, 'action': None, 'text': '模型与成本'}"
+    },
+    {
+      "id": "keyboard-focus-trap",
+      "category": "keyboard",
+      "expected": "Tab 始终停留在模态内",
+      "actual": true,
+      "status": "PASS",
+      "details": "24 次 Tab 未逃逸"
+    },
+    {
+      "id": "keyboard-price-save",
+      "category": "settings",
+      "expected": "键盘为无历史价目模型保存并显示三项计数",
+      "actual": "已保存 1 条；补算 1 条；仍缺 2 条\n\necho / echo-large · 版本 1\n\nlocal-mini：缺少币种",
+      "status": "PASS",
+      "details": "已保存 1 条；补算 1 条；仍缺 2 条 /  / echo / echo-large · 版本 1 /  / local-mini：缺少币种"
+    },
+    {
+      "id": "price-receipt-state",
+      "category": "settings",
+      "expected": "传输层返回保存回执",
+      "actual": {
+        "priceId": "price-echo-echo-large-2",
+        "providerId": "echo",
+        "modelId": "echo-large",
+        "rev": 1,
+        "saved": 1,
+        "backfilled": 1,
+        "missing": 2,
+        "failures": [
+          {
+            "modelId": "local-mini",
+            "reason": "缺少币种"
+          }
+        ],
+        "message": "已保存 1 条；补算 1 条；仍缺 2 条"
+      },
+      "status": "PASS",
+      "details": "{\"priceId\": \"price-echo-echo-large-2\", \"providerId\": \"echo\", \"modelId\": \"echo-large\", \"rev\": 1, \"saved\": 1, \"backfilled\": 1, \"missing\": 2, \"failures\": [{\"modelI"
+    },
+    {
+      "id": "keyboard-focus-restore",
+      "category": "keyboard",
+      "expected": "Esc 关闭后焦点回到设置按钮",
+      "actual": {
+        "tag": "BUTTON",
+        "label": null,
+        "action": "open-settings",
+        "text": "设置"
+      },
+      "status": "PASS",
+      "details": "focus={'tag': 'BUTTON', 'label': None, 'action': 'open-settings', 'text': '设置'}"
+    },
+    {
+      "id": "modal-background-inert",
+      "category": "accessibility",
+      "expected": "模态打开时背景 inert 且输入区不可命中",
+      "actual": {
+        "inert": true,
+        "hit": {
+          "composer": false,
+          "hit": "wb-overlay-backdrop"
+        }
+      },
+      "status": "PASS",
+      "details": "inert=True · composerHit=False"
+    },
+    {
+      "id": "revoke-confirm-layer",
+      "category": "keyboard",
+      "expected": "撤销动作先进入第二层确认",
+      "actual": [
+        {
+          "kind": "settings",
+          "tab": "permissions"
+        },
+        {
+          "kind": "revoke-confirm",
+          "grantId": "grant-publish",
+          "grantLabel": "fanqie.submit"
+        }
+      ],
+      "status": "PASS",
+      "details": "[{\"kind\": \"settings\", \"tab\": \"permissions\"}, {\"kind\": \"revoke-confirm\", \"grantId\": \"grant-publish\", \"grantLabel\": \"fanqie.submit\"}]"
+    },
+    {
+      "id": "esc-layer-by-layer",
+      "category": "keyboard",
+      "expected": "第一层 Esc 只关闭确认层，焦点回撤销按钮",
+      "actual": {
+        "overlays": [
+          {
+            "kind": "settings",
+            "tab": "permissions"
+          }
+        ],
+        "focus": {
+          "tag": "BUTTON",
+          "label": null,
+          "action": "revoke-grant",
+          "text": "撤销"
+        }
+      },
+      "status": "PASS",
+      "details": "overlays=1 focus={'tag': 'BUTTON', 'label': None, 'action': 'revoke-grant', 'text': '撤销'}"
+    },
+    {
+      "id": "esc-closes-settings",
+      "category": "keyboard",
+      "expected": "第二次 Esc 关闭设置并归还焦点",
+      "actual": {
+        "tag": "BUTTON",
+        "label": null,
+        "action": "open-settings",
+        "text": "设置"
+      },
+      "status": "PASS",
+      "details": "focus={'tag': 'BUTTON', 'label': None, 'action': 'open-settings', 'text': '设置'}"
+    },
+    {
+      "id": "grant-revoked",
+      "category": "permissions",
+      "expected": "撤销后授权带 revokedAt 且按钮禁用",
+      "actual": {
+        "revoked": 1,
+        "stats": {
+          "turns": 0,
+          "modelDecisionAttempts": 0,
+          "approvalDecisions": 0,
+          "priceSaves": 0,
+          "grantRevokes": 1
+        }
+      },
+      "status": "PASS",
+      "details": "revoked=1"
+    },
+    {
+      "id": "draft-switch-empty",
+      "category": "draft",
+      "expected": "切到书二后输入框为空",
+      "actual": "",
+      "status": "PASS",
+      "details": "value=''"
+    },
+    {
+      "id": "draft-book-ids",
+      "category": "draft",
+      "expected": "两份草稿分别带 bookId",
+      "actual": {
+        "book-a": "书一草稿：改第二段",
+        "book-b": "书二草稿：换开头"
+      },
+      "status": "PASS",
+      "details": "{\"book-a\": \"书一草稿：改第二段\", \"book-b\": \"书二草稿：换开头\"}"
+    },
+    {
+      "id": "draft-switch-back",
+      "category": "draft",
+      "expected": "切回书一恢复原草稿",
+      "actual": "书一草稿：改第二段",
+      "status": "PASS",
+      "details": "value='书一草稿：改第二段'"
+    },
+    {
+      "id": "duplicate-submit",
+      "category": "dedupe",
+      "expected": "双击只产生一个回合",
+      "actual": {
+        "turns": 1,
+        "domUser": 1,
+        "stateUser": 1
+      },
+      "status": "PASS",
+      "details": "turns +1 · dom 1 · state 1"
+    },
+    {
+      "id": "duplicate-ack",
+      "category": "dedupe",
+      "expected": "助手回包只追加一次",
+      "actual": 1,
+      "status": "PASS",
+      "details": "replies=1"
+    },
+    {
+      "id": "late-response-dropped",
+      "category": "isolation",
+      "expected": "切书后旧回包不渲染到新书",
+      "actual": {
+        "dom": false,
+        "state": false,
+        "optimisticBefore": true
+      },
+      "status": "PASS",
+      "details": "optimistic True · dom False · state False"
+    },
+    {
+      "id": "approval-model-forgery",
+      "category": "approval",
+      "expected": "模型路径提交审批被拒绝且决定未生效",
+      "actual": {
+        "result": {
+          "ok": false,
+          "code": "forbidden",
+          "message": "审批决定必须来自受信作者通道"
+        },
+        "attempts": 1,
+        "status": "pending"
+      },
+      "status": "PASS",
+      "details": "code=forbidden · attempts=1 · status=pending"
+    },
+    {
+      "id": "approval-author-decision",
+      "category": "approval",
+      "expected": "作者通道批准后卡片显示已批准（仅本次）",
+      "actual": {
+        "decision": "approve_once",
+        "card": "CNY\n\n已批准（仅本次）\n\n有效期至 2026-12-06T12:00:00Z"
+      },
+      "status": "PASS",
+      "details": "decision=approve_once"
+    },
+    {
+      "id": "canvas-pinned-no-steal",
+      "category": "canvas",
+      "expected": "固定画布时自动打开只进入待查看",
+      "actual": {
+        "target": "outline_world",
+        "deferred": "chapter"
+      },
+      "status": "PASS",
+      "details": "target=outline_world · deferred=chapter"
+    },
+    {
+      "id": "canvas-deferred-button",
+      "category": "canvas",
+      "expected": "待查看按钮可见",
+      "actual": true,
+      "status": "PASS",
+      "details": "查看新结果"
+    },
+    {
+      "id": "canvas-deferred-take",
+      "category": "canvas",
+      "expected": "作者点击后切到新结果",
+      "actual": "chapter",
+      "status": "PASS",
+      "details": "chapter"
+    },
+    {
+      "id": "canvas-dirty-no-steal",
+      "category": "canvas",
+      "expected": "未保存修改时自动结果只进入待查看",
+      "actual": {
+        "dirty": true,
+        "deferred": true
+      },
+      "status": "PASS",
+      "details": "dirty + deferred"
+    },
+    {
+      "id": "canvas-dirty-close-confirm",
+      "category": "canvas",
+      "expected": "有未保存修改时关闭需确认，Esc 留在画布",
+      "actual": {
+        "openAfterEsc": true,
+        "openAfterDiscard": false
+      },
+      "status": "PASS",
+      "details": "confirm layer respected"
+    },
+    {
+      "id": "keyboard-canvas-reachable",
+      "category": "keyboard",
+      "expected": "键盘可从顶栏进入画布空状态按钮",
+      "actual": {
+        "tag": "BUTTON",
+        "label": null,
+        "action": "open-cost",
+        "text": "查看本章成本"
+      },
+      "status": "PASS",
+      "details": "focus={'tag': 'BUTTON', 'label': None, 'action': 'open-cost', 'text': '查看本章成本'}"
+    },
+    {
+      "id": "keyboard-visible-focus",
+      "category": "accessibility",
+      "expected": "键盘聚焦有可见轮廓",
+      "actual": {
+        "outline": "solid",
+        "width": "2px"
+      },
+      "status": "PASS",
+      "details": "outline={'outline': 'solid', 'width': '2px'}"
+    },
+    {
+      "id": "cost-currency-sections",
+      "category": "cost",
+      "expected": "成本按 CNY/USD 分币种展示并单列未知笔数",
+      "actual": [
+        {
+          "currency": "CNY",
+          "unknown": "2"
+        },
+        {
+          "currency": "USD",
+          "unknown": "0"
+        }
+      ],
+      "status": "PASS",
+      "details": "[{\"currency\": \"CNY\", \"unknown\": \"2\"}, {\"currency\": \"USD\", \"unknown\": \"0\"}]"
+    },
+    {
+      "id": "cost-group-filter",
+      "category": "cost",
+      "expected": "分组筛选走同一报表接口",
+      "actual": "day",
+      "status": "PASS",
+      "details": "groupBy=day"
+    },
+    {
+      "id": "font-200-percent",
+      "category": "accessibility",
+      "expected": "系统字号 200% 时无横向溢出且输入框可见",
+      "actual": {
+        "mode": "medium",
+        "width": 620,
+        "rootScroll": 620,
+        "rootClient": 620,
+        "bodyScroll": 620,
+        "bodyClient": 620,
+        "headerScroll": 594,
+        "headerClient": 594,
+        "box": {
+          "width": 620,
+          "height": 720
+        }
+      },
+      "status": "PASS",
+      "details": "root 620/620 · header 594/594"
+    },
+    {
+      "id": "zoom-200-proxy",
+      "category": "accessibility",
+      "expected": "200% 缩放等价视口下布局切到中档且不溢出",
+      "actual": {
+        "mode": "medium",
+        "root": [
+          640,
+          640
+        ],
+        "composer": true
+      },
+      "status": "PASS",
+      "details": "mode=medium"
+    },
+    {
+      "id": "muted-contrast-aurora",
+      "category": "accessibility",
+      "expected": "浅色 muted 对比度 >= 4.5:1",
+      "actual": {
+        "var": "rgba(51, 60, 76, 0.86)",
+        "ratio": 5.07
+      },
+      "status": "PASS",
+      "details": "rgba(51, 60, 76, 0.86) · 5.07:1"
+    },
+    {
+      "id": "muted-contrast-frost",
+      "category": "accessibility",
+      "expected": "浅色 muted 对比度 >= 4.5:1",
+      "actual": {
+        "var": "rgba(56, 68, 88, 0.88)",
+        "ratio": 4.76
+      },
+      "status": "PASS",
+      "details": "rgba(56, 68, 88, 0.88) · 4.76:1"
+    },
+    {
+      "id": "book-switch-dirty-confirm",
+      "category": "draft",
+      "expected": "有未保存画布修改时切书先确认，取消后留在原书",
+      "actual": {
+        "book": "book-a",
+        "overlay": "book-switch-confirm"
+      },
+      "status": "PASS",
+      "details": "overlay=book-switch-confirm · 仍为 book-a"
+    },
+    {
+      "id": "book-switch-cancel",
+      "category": "draft",
+      "expected": "取消后留在原书且草稿仍在",
+      "actual": {
+        "book": "book-a",
+        "dirty": true
+      },
+      "status": "PASS",
+      "details": "cancel keeps book-a + dirty"
+    },
+    {
+      "id": "book-switch-confirm",
+      "category": "draft",
+      "expected": "确认后切到书二并清空书一授权",
+      "actual": {
+        "book": "book-b",
+        "grants": []
+      },
+      "status": "PASS",
+      "details": "book-b · grants cleared"
+    },
+    {
+      "id": "brief-adopt-preserves-draft",
+      "category": "draft",
+      "expected": "采纳建议不覆盖作者未发送的输入框草稿",
+      "actual": {
+        "composer": "作者未发送的草稿",
+        "turns": 1
+      },
+      "status": "PASS",
+      "details": "composer='作者未发送的草稿'"
+    },
+    {
+      "id": "cross-http-bootstrap",
+      "category": "http",
+      "expected": "真实 GET /books 信封驱动 bootstrap 到 ready",
+      "actual": {
+        "status": "ready",
+        "titles": [
+          "真实 HTTP 作品"
+        ]
+      },
+      "status": "PASS",
+      "details": "status=ready · titles=['真实 HTTP 作品']"
+    },
+    {
+      "id": "cross-http-snapshot",
+      "category": "http",
+      "expected": "真实 {session,asOfSeq,messages} 快照应用到时间线",
+      "actual": {
+        "messages": [
+          "真实 HTTP 快照消息：写第 18 章。",
+          "真实 HTTP 助手回复：已读取当前章。"
+        ],
+        "lastSeq": 1
+      },
+      "status": "PASS",
+      "details": "lastSeq=1"
+    },
+    {
+      "id": "cross-http-snapshot-dom",
+      "category": "http",
+      "expected": "快照历史渲染到真实页面",
+      "actual": true,
+      "status": "PASS",
+      "details": "snapshot rendered"
+    },
+    {
+      "id": "cross-http-price",
+      "category": "http",
+      "expected": "真实 PUT prices 接受数字 expectedRev 并返回回执",
+      "actual": {
+        "receipt": "已保存 1 条；补算 0 条；仍缺 0 条 /  / fixture-provider / http-model · 版本 1",
+        "rev": 1
+      },
+      "status": "PASS",
+      "details": "已保存 1 条；补算 0 条；仍缺 0 条 /  / fixture-provider / http-model · 版本 1"
+    },
+    {
+      "id": "cross-http-costs",
+      "category": "http",
+      "expected": "真实 GET /costs 结果按工作台报表形状归一化",
+      "actual": {
+        "groupBy": "chapter",
+        "totals": []
+      },
+      "status": "PASS",
+      "details": "groupBy=chapter · totals=0"
+    },
+    {
+      "id": "runtime-errors",
+      "category": "runtime",
+      "expected": "无未捕获页面异常",
+      "actual": [],
+      "status": "PASS",
+      "details": "clean"
+    }
+  ],
+  "screenshots": [
+    "tests/workbench/artifacts/screens/layout-320.png",
+    "tests/workbench/artifacts/screens/canvas-320.png",
+    "tests/workbench/artifacts/screens/layout-360.png",
+    "tests/workbench/artifacts/screens/canvas-360.png",
+    "tests/workbench/artifacts/screens/layout-420.png",
+    "tests/workbench/artifacts/screens/canvas-420.png",
+    "tests/workbench/artifacts/screens/layout-599.png",
+    "tests/workbench/artifacts/screens/canvas-599.png",
+    "tests/workbench/artifacts/screens/layout-600.png",
+    "tests/workbench/artifacts/screens/canvas-600.png",
+    "tests/workbench/artifacts/screens/layout-620.png",
+    "tests/workbench/artifacts/screens/canvas-620.png",
+    "tests/workbench/artifacts/screens/layout-959.png",
+    "tests/workbench/artifacts/screens/canvas-959.png",
+    "tests/workbench/artifacts/screens/layout-960.png",
+    "tests/workbench/artifacts/screens/canvas-960.png",
+    "tests/workbench/artifacts/screens/layout-1280.png",
+    "tests/workbench/artifacts/screens/canvas-1280.png",
+    "tests/workbench/artifacts/screens/settings-320.png",
+    "tests/workbench/artifacts/screens/settings-960.png",
+    "tests/workbench/artifacts/screens/settings-price-receipt.png",
+    "tests/workbench/artifacts/screens/draft-isolation.png",
+    "tests/workbench/artifacts/screens/approval-resolved.png",
+    "tests/workbench/artifacts/screens/canvas-cost-620.png",
+    "tests/workbench/artifacts/screens/font-200-percent.png",
+    "tests/workbench/artifacts/screens/zoom-200-proxy.png"
+  ],
+  "build": {
+    "workbenchJs": "packages/workbench/dist/workbench.js",
+    "workbenchJsBytes": 427581,
+    "workbenchCss": "packages/workbench/dist/workbench.css",
+    "workbenchCssBytes": 36000,
+    "hygiene": "clean"
+  },
+  "nodeTests": {
+    "command": "node --test tests/workbench/node/core.test.mjs tests/workbench/node/host-dsh.test.mjs tests/workbench/node/http-contract.test.mjs",
+    "exitCode": 0,
+    "passed": 25,
+    "failed": 0,
+    "outputTail": "✔ 乐观消息在 ack 与事件重放后只保留一条 (2.770692ms)\n✔ 旧书/旧代次的异步结果被拒收 (0.262002ms)\n✔ 事件 seq 单调，重放不重复追加卡片 (0.365707ms)\n✔ 草稿按 bookId 隔离，切书不丢另一本 (0.286598ms)\n✔ 画布固定或未保存时自动打开只进入待查看 (0.764775ms)\n✔ 另一本书的画布目标不会在当前书打开 (0.376657ms)\n✔ 切书清空上一本的授权与成本，SNAPSHOT 容忍缺省集合 (0.841308ms)\n✔ 布局测量只按容器宽度切换三档 (0.34579ms)\n✔ SNAPSHOT 恢复 pending approval 并把它挂到消息卡片 (0.907845ms)\n✔ 审批挑战签发后只能消费一次 (2.411267ms)\n✔ 策略版本变化与过期都返回 stale_approval (0.2929ms)\n✔ 模型路径永远不能提交审批决定 (0.289604ms)\n✔ 同一元素重复挂载只创建一套根，引用计数归零才卸载 (0.371848ms)\n✔ Cordis effect 释放时只卸载一次 (0.304823ms)\n✔ DshTransport 以 nonce + X-Author-Channel 提交审批，失败不烧挑战 (37.789031ms)\n✔ 宿主收到 approval.requested 时自动签发挑战 (11.960758ms)\n✔ GET /books 解包 {books: []} 并拒绝非数组 (44.750272ms)\n✔ tokenProvider 为空时自动取 auth/session；取不到给出明确 403 (11.541079ms)\n✔ 真实 snapshot {session,asOfSeq,messages} 展平后驱动 SNAPSHOT 就绪 (27.484213ms)\n✔ bootstrap 遇到非数组 books 显示 contract_mismatch 而不是卡在 loading (5.387646ms)\n✔ SSE 正常结束后带 last seq 指数退避重连，取消后停止 (102.256363ms)\n✔ costs 使用服务端 fromUtc/toUtc 参数并归一化真实报表 (4.102412ms)\n✔ 价目保存发送数字 expectedRev 并归一化真实回执 (5.496991ms)\n✔ legacyLinks 只接受本地/相对入口 (0.577224ms)\n✔ 采纳建议不清空作者未发送的输入框草稿 (3.724384ms)\nℹ tests 25\nℹ suites 0\nℹ pass 25\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 343.235266"
+  },
+  "consoleErrors": []
+}

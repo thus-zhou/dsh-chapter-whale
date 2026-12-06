@@ -1,0 +1,13 @@
+{
+  "id": "cw.migrate",
+  "version": "1.0.0",
+  "apiMajor": 1,
+  "requires": [],
+  "optional": [],
+  "provides": [
+    "migration"
+  ],
+  "platforms": [
+    "portable"
+  ]
+}

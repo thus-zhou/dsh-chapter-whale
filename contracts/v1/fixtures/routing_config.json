@@ -1,0 +1,16 @@
+{
+  "revision": 8,
+  "defaultBinding": {
+    "providerId": "host",
+    "modelId": "author-default"
+  },
+  "defaultEffort": "auto",
+  "scenes": {
+    "outline": {
+      "effort": "high"
+    },
+    "draft": {
+      "effort": "medium"
+    }
+  }
+}

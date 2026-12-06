@@ -1,0 +1,16 @@
+{
+  "grantId": "gr_01",
+  "subject": "author:local",
+  "effect": "allow",
+  "toolPattern": "fs.write",
+  "riskCeiling": "R1",
+  "scope": {
+    "workspaceId": "ws_01",
+    "bookId": "bk_01",
+    "domainIds": [
+      "book-root"
+    ]
+  },
+  "constraints": {},
+  "policyRev": 3
+}
