@@ -1,0 +1,19 @@
+{
+  "id": "fs.read",
+  "version": "1.0.0",
+  "inputSchema": {
+    "type": "object",
+    "required": [
+      "root",
+      "path"
+    ]
+  },
+  "outputSchema": {
+    "type": "object"
+  },
+  "risk": "R0",
+  "effect": "read",
+  "capabilities": [],
+  "idempotency": "pure",
+  "timeoutMs": 15000
+}

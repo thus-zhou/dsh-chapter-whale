@@ -1,0 +1,220 @@
+"""Publish intents with durable state, receipts and no blind re-send."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any, Dict, Optional
+
+from cw_core.errors import Conflict, Forbidden, Invalid, NeedsReconciliation, NotFound
+from cw_core.ids import new_id
+from cw_core.timeutil import iso_utc
+
+STATES = ("prepared", "dispatching", "remote_pending", "verified", "rejected", "needs_reconciliation")
+
+
+def _digest(payload: Any) -> str:
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def normalize_body(text: str) -> str:
+    """Platforms collapse blank lines and trailing spaces; hash the same normal form."""
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    collapsed = []
+    blank = False
+    for line in lines:
+        if not line.strip():
+            if blank:
+                continue
+            blank = True
+            collapsed.append("")
+        else:
+            blank = False
+            collapsed.append(line)
+    return "\n".join(collapsed).strip()
+
+
+class PublicationService:
+    def __init__(self, db, clock, transport, stores=None) -> None:
+        self.db = db
+        self.clock = clock
+        self.transport = transport
+        self.stores = stores or {}
+
+    def create_intent(
+        self,
+        *,
+        book_id: str,
+        account_id: str,
+        remote_book_id: str,
+        remote_chapter_slot: str,
+        version_id: str,
+        body_sha256: str,
+        policy_rev: int,
+        mode: str = "now",
+        scheduled_utc: Optional[str] = None,
+        op_id: str = "",
+        author_approved: bool = False,
+    ) -> Dict[str, Any]:
+        if mode not in ("now", "scheduled", "edit_existing"):
+            raise Invalid("invalid publish mode")
+        if mode == "scheduled" and not scheduled_utc:
+            raise Invalid("scheduled mode needs scheduledUtc")
+        store = None
+        if callable(self.stores):
+            try:
+                store = self.stores(book_id)
+            except Exception:  # noqa: BLE001 - book may not be open yet
+                store = None
+        else:
+            store = self.stores.get(book_id)
+        if store is not None:
+            from cw_domain.quality.gates import QualityGate
+
+            gate = QualityGate(store)
+            gate.publish_gate(version_id, author_approved=author_approved)
+            version = store.version(version_id)
+            if version["bodySha256"] != body_sha256:
+                raise Conflict("body hash does not match the stored version")
+        existing = self.db.one(
+            "SELECT * FROM publication_intents WHERE account_id=? AND remote_book_id=? AND remote_chapter_slot=?",
+            (account_id, remote_book_id, remote_chapter_slot),
+        )
+        if existing:
+            if existing["state"] in ("dispatching", "remote_pending", "verified"):
+                if existing["version_id"] != version_id:
+                    raise Conflict("this chapter slot already has a submitted version; use edit_existing")
+                return self.intent(existing["intent_id"])
+            if existing["state"] == "prepared":
+                if existing["version_id"] == version_id and existing["body_sha256"] == body_sha256:
+                    return self.intent(existing["intent_id"])
+                with self.db.tx():
+                    self.db.execute(
+                        "UPDATE publication_intents SET version_id=?, body_sha256=?, policy_rev=?, mode=?,"
+                        " scheduled_utc=?, op_id=?, updated_utc=? WHERE intent_id=?",
+                        (version_id, body_sha256, policy_rev, mode, scheduled_utc, op_id,
+                         iso_utc(self.clock.now()), existing["intent_id"]),
+                    )
+                return self.intent(existing["intent_id"])
+            if existing["state"] == "needs_reconciliation":
+                raise NeedsReconciliation("previous attempt for this slot is unresolved; reconcile first")
+        intent_id = new_id("pi")
+        with self.db.tx():
+            self.db.execute(
+                "INSERT INTO publication_intents (intent_id, book_id, account_id, remote_book_id,"
+                " remote_chapter_slot, version_id, body_sha256, policy_rev, mode, scheduled_utc, op_id, state,"
+                " remote_state, created_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (intent_id, book_id, account_id, remote_book_id, remote_chapter_slot, version_id, body_sha256,
+                 int(policy_rev), mode, scheduled_utc, op_id or new_id("op"), "prepared", "unknown",
+                 iso_utc(self.clock.now()), iso_utc(self.clock.now())),
+            )
+        return self.intent(intent_id)
+
+    def intent(self, intent_id: str) -> Dict[str, Any]:
+        row = self.db.one("SELECT * FROM publication_intents WHERE intent_id=?", (intent_id,))
+        if row is None:
+            raise NotFound(f"intent {intent_id} not found")
+        return {
+            "intentId": row["intent_id"], "bookId": row["book_id"], "accountId": row["account_id"],
+            "remoteBookId": row["remote_book_id"], "remoteChapterSlot": row["remote_chapter_slot"],
+            "versionId": row["version_id"], "bodySha256": row["body_sha256"],
+            "policyRev": int(row["policy_rev"]), "mode": row["mode"], "scheduledUtc": row["scheduled_utc"],
+            "opId": row["op_id"], "state": row["state"], "remoteState": row["remote_state"],
+            "receiptRef": row["receipt_ref"],
+        }
+
+    def submit(self, intent_id: str) -> Dict[str, Any]:
+        intent = self.intent(intent_id)
+        if intent["state"] in ("verified", "rejected"):
+            return intent
+        if intent["state"] == "needs_reconciliation":
+            raise NeedsReconciliation("intent needs reconciliation before another attempt")
+        if intent["state"] not in ("prepared",):
+            raise Conflict(f"intent is {intent['state']}")
+        caps = self.transport.capabilities()
+        if not caps.submit_now:
+            raise CapabilityUnavailable("this build cannot publish to fanqie without a verified transport")
+        payload = {
+            "key": f"{intent['accountId']}|{intent['remoteBookId']}|{intent['remoteChapterSlot']}",
+            "intentId": intent_id,
+            "bookId": intent["bookId"],
+            "accountId": intent["accountId"],
+            "remoteBookId": intent["remoteBookId"],
+            "remoteChapterSlot": intent["remoteChapterSlot"],
+            "versionId": intent["versionId"],
+            "bodySha256": intent["bodySha256"],
+            "mode": intent["mode"],
+            "scheduledUtc": intent["scheduledUtc"],
+        }
+        with self.db.tx():
+            self.db.execute("UPDATE publication_intents SET state='dispatching', updated_utc=? WHERE intent_id=?",
+                            (iso_utc(self.clock.now()), intent_id))
+        try:
+            result = self.transport.submit(payload)
+        except Exception as exc:  # noqa: BLE001 - unknown external effect
+            self._unknown(intent_id, {"error": str(exc), "stage": "submit"})
+            raise NeedsReconciliation("submit outcome is unknown; reconcile before retrying") from exc
+        remote_state = result.get("remoteState", "unknown")
+        if result.get("state") == "rejected":
+            with self.db.tx():
+                self.db.execute("UPDATE publication_intents SET state='rejected', remote_state='rejected',"
+                                " updated_utc=? WHERE intent_id=?", (iso_utc(self.clock.now()), intent_id))
+            return self.intent(intent_id)
+        with self.db.tx():
+            self.db.execute("UPDATE publication_intents SET state='remote_pending', remote_state=?,"
+                            " updated_utc=? WHERE intent_id=?",
+                            (remote_state, iso_utc(self.clock.now()), intent_id))
+        self._receipt(intent_id, remote_state, result.get("bodySha256"), result)
+        return self.intent(intent_id)
+
+    def _unknown(self, intent_id: str, detail: Dict[str, Any]) -> None:
+        with self.db.tx():
+            self.db.execute("UPDATE publication_intents SET state='needs_reconciliation', updated_utc=?"
+                            " WHERE intent_id=?", (iso_utc(self.clock.now()), intent_id))
+            self.db.execute("INSERT INTO publication_receipts (receipt_id, intent_id, remote_state,"
+                            " remote_body_sha256, observed_utc, evidence_json) VALUES (?,?,?,?,?,?)",
+                            (new_id("rcp"), intent_id, "unknown", None, iso_utc(self.clock.now()),
+                             json.dumps(detail, ensure_ascii=False)))
+
+    def _receipt(self, intent_id: str, remote_state: str, body_sha256: Optional[str],
+                 evidence: Dict[str, Any]) -> str:
+        receipt_id = new_id("rcp")
+        with self.db.tx():
+            self.db.execute("INSERT INTO publication_receipts (receipt_id, intent_id, remote_state,"
+                            " remote_body_sha256, observed_utc, evidence_json) VALUES (?,?,?,?,?,?)",
+                            (receipt_id, intent_id, remote_state, body_sha256, iso_utc(self.clock.now()),
+                             json.dumps(evidence, ensure_ascii=False)))
+            self.db.execute("UPDATE publication_intents SET receipt_ref=? WHERE intent_id=?",
+                            (receipt_id, intent_id))
+        return receipt_id
+
+    def reconcile(self, intent_id: str, *, platform_absent_proof: bool = False) -> Dict[str, Any]:
+        intent = self.intent(intent_id)
+        payload = {
+            "key": f"{intent['accountId']}|{intent['remoteBookId']}|{intent['remoteChapterSlot']}",
+            "intentId": intent_id, "remoteBookId": intent["remoteBookId"],
+            "remoteChapterSlot": intent["remoteChapterSlot"], "bodySha256": intent["bodySha256"],
+        }
+        result = self.transport.verify(payload)
+        remote_state = result.get("remoteState", "unknown")
+        receipt_id = self._receipt(intent_id, remote_state, result.get("bodySha256"), result)
+        if remote_state == "published" and result.get("bodySha256") == intent["bodySha256"]:
+            with self.db.tx():
+                self.db.execute("UPDATE publication_intents SET state='verified', remote_state='published',"
+                                " receipt_ref=?, updated_utc=? WHERE intent_id=?",
+                                (receipt_id, iso_utc(self.clock.now()), intent_id))
+        elif remote_state in ("reviewing", "scheduled"):
+            with self.db.tx():
+                self.db.execute("UPDATE publication_intents SET state='remote_pending', remote_state=?,"
+                                " updated_utc=? WHERE intent_id=?",
+                                (remote_state, iso_utc(self.clock.now()), intent_id))
+        elif platform_absent_proof and remote_state == "unknown":
+            with self.db.tx():
+                self.db.execute("UPDATE publication_intents SET state='rejected', remote_state='unknown',"
+                                " updated_utc=? WHERE intent_id=?", (iso_utc(self.clock.now()), intent_id))
+        else:
+            with self.db.tx():
+                self.db.execute("UPDATE publication_intents SET state='needs_reconciliation',"
+                                " remote_state=?, updated_utc=? WHERE intent_id=?",
+                                (remote_state, iso_utc(self.clock.now()), intent_id))
+        return self.intent(intent_id)

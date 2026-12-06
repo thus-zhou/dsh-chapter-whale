@@ -1,0 +1,426 @@
+"""Recoverable agent loop: model decides, tools execute, observations feed back."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from ..errors import Conflict, CwError, Forbidden, Invalid, NeedsReconciliation
+from ..ids import new_id
+from ..ports.model import Binding, CancelToken, ModelRequest
+from ..timeutil import iso_utc
+from .registry import ToolContext, ToolRegistry
+from .steps import RunStore
+
+SYSTEM_PROMPT = """你是码章鲸的作者助理。你只通过工具读取和修改作品，不能声称未执行的操作已经完成。
+规则：
+1. 先读取必要资料再写作；工具返回错误时调整计划，不要重复相同参数的失败调用。
+2. 修改正文、调用外部平台、产生费用、运行命令需要作者授权；缺少授权时停下等待。
+3. 不编造作品事实；引用设定时说明来源章节。
+4. 完成时用简短中文说明做了什么、改动了哪些资源、还需要作者决定什么。"""
+
+
+@dataclass
+class LoopLimits:
+    max_rounds: int = 16
+    max_calls: int = 32
+    no_progress_limit: int = 2
+
+
+class AgentLoop:
+    def __init__(
+        self,
+        *,
+        model,
+        tools: ToolRegistry,
+        policy,
+        journal,
+        store: RunStore,
+        clock,
+        limits: LoopLimits | None = None,
+        ledger=None,
+        router: Optional[Callable[[str], Tuple[Binding, str, str]]] = None,
+        default_binding: Binding | None = None,
+        services: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.model = model
+        self.tools = tools
+        self.policy = policy
+        self.journal = journal
+        self.store = store
+        self.clock = clock
+        self.limits = limits or LoopLimits()
+        self.ledger = ledger
+        self.router = router
+        self.default_binding = default_binding or Binding("fake", "fake-1")
+        self.services = services or {}
+        self.current_fence: Dict[str, int] = {}
+
+    # -- public API -------------------------------------------------------
+    def start_run(
+        self,
+        *,
+        session_id: str,
+        book_id: Optional[str],
+        subject: str,
+        text: str,
+        client_message_id: Optional[str] = None,
+        attachments: Optional[List[Dict[str, Any]]] = None,
+        purpose: str = "turn",
+        run_mode: str = "interactive",
+        budget: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        digest = self.journal.digest({"text": text, "attachments": attachments or []})
+        existing = None
+        if client_message_id:
+            existing = self.journal.dedupe_turn(session_id, client_message_id, digest)
+        if existing:
+            return {"deduped": True, "message": existing["message"], "response": existing["response"]}
+        run = self.store.create_run(session_id=session_id, book_id=book_id, subject=subject,
+                                    purpose=purpose, budget=budget)
+        message = self.journal.add_message(
+            session_id, role="user", text=text, client_message_id=client_message_id,
+            attachments=attachments or [], status="accepted",
+            request_digest=digest,
+        )
+        self.journal.append(
+            "run.queued",
+            {"runId": run["runId"], "messageId": message["messageId"], "text": text},
+            session_id=session_id, book_id=book_id,
+        )
+        response = {
+            "runId": run["runId"],
+            "messageId": message["messageId"],
+            "sessionRev": self.journal.session(session_id)["revision"],
+        }
+        if client_message_id:
+            self._store_turn_response(session_id, client_message_id, response)
+        return {"deduped": False, "run": run, "message": message, "response": response}
+
+    def _store_turn_response(self, session_id: str, client_message_id: str, response: Dict[str, Any]) -> None:
+        with self.store.db.tx():
+            self.store.db.execute(
+                "UPDATE messages SET response_json=?, status='completed'"
+                " WHERE session_id=? AND client_message_id=?",
+                (json.dumps(response, ensure_ascii=False), session_id, client_message_id),
+            )
+
+    def execute(
+        self,
+        run_id: str,
+        *,
+        user_text: str,
+        scope: Dict[str, Any],
+        run_mode: str = "interactive",
+        approved_calls: Optional[set[str]] = None,
+        owner: str = "worker:local",
+    ) -> Dict[str, Any]:
+        run = self.store.run(run_id)
+        if run["state"] in ("completed", "failed", "cancelled"):
+            return {"run": run, "events": []}
+        try:
+            fence = self.store.acquire_lease(run_id, owner)
+        except Conflict as exc:
+            return {"run": run, "events": [], "blocked": exc.message}
+        self.current_fence[run_id] = fence
+        self.store.transition(run_id, "running")
+        self.journal.append("run.started", {"runId": run_id}, session_id=run["sessionId"], book_id=run["bookId"])
+        messages: List[Dict[str, Any]] = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_text},
+        ]
+        calls_used = 0
+        no_progress = 0
+        last_signature: Optional[str] = None
+        rounds = 0
+        try:
+            while rounds < self.limits.max_rounds:
+                current = self.store.run(run_id)
+                if current["state"] in ("cancelled",):
+                    return self._finish(run_id, "cancelled", "已取消", messages, fence)
+                if current["state"] == "paused":
+                    return {"run": current, "events": [], "paused": True}
+                if current["amendment"] and not current["amendment"].get("consumed"):
+                    messages.append(
+                        {"role": "user", "content": f"作者改令：{current['amendment']['text']}。旧计划尚未执行的步骤作废。"}
+                    )
+                    with self.store.db.tx():
+                        self.store.db.execute(
+                            "UPDATE runs SET amendment_json=? WHERE run_id=?",
+                            (json.dumps({**current["amendment"], "consumed": True}, ensure_ascii=False), run_id),
+                        )
+                    self.journal.append("run.amended", {"runId": run_id, "text": current["amendment"]["text"]},
+                                        session_id=current["sessionId"], book_id=current["bookId"])
+
+                # 1) execute persisted planned calls (after approval or recovery)
+                planned = [c for c in self.store.calls(run_id) if c["status"] in ("planned", "dispatching")]
+                for call in planned:
+                    if calls_used >= self.limits.max_calls:
+                        break
+                    plan_rev = self.store.run(run_id)["planRev"]
+                    if call["planRev"] < plan_rev:
+                        self.store.mark_error(call["callId"], {"code": "superseded", "message": "amended plan"})
+                        self.journal.append("tool.superseded", {"runId": run_id, "callId": call["callId"]},
+                                            session_id=current["sessionId"], book_id=current["bookId"])
+                        continue
+                    outcome = self._execute_call(run_id, call, scope, run_mode, fence,
+                                                 approved=(approved_calls or set()))
+                    calls_used += 1
+                    if outcome == "awaiting":
+                        state = self.store.run(run_id)
+                        return {"run": state, "events": [], "awaiting": True}
+                    if outcome == "cancelled":
+                        self.store.transition(run_id, "cancelled")
+                        return self._finish(run_id, "cancelled", "已取消", messages, fence)
+                    if outcome == "unknown":
+                        state = self.store.transition(run_id, "needs_reconciliation")
+                        return {"run": state, "events": [], "needsReconciliation": True}
+
+                # 2) model step
+                rounds += 1
+                step_id = self.store.add_step(run_id, ordinal=self.store.next_ordinal(run_id), kind="model",
+                                              plan_rev=self.store.run(run_id)["planRev"])
+                binding, effort, scene = self._route("general")
+                attempt_id = None
+                if self.ledger is not None:
+                    attempt = self.ledger.reserve(
+                        logical_call_id=new_id("lc"), ordinal=1, scope="book" if run["bookId"] else "workspace",
+                        scene=scene, provider_id=binding.provider_id, model_id=binding.model_id,
+                        config_rev=0, effort_requested=effort, effort_effective=effort,
+                        run_id=run_id, step_id=step_id, book_id=run["bookId"],
+                    )
+                    attempt_id = attempt["attemptId"]
+                    self.ledger.dispatch(attempt_id)
+                request = ModelRequest(
+                    binding=binding, messages=messages, tools=self.tools.model_tools(), effort=effort,
+                    book_id=run["bookId"], scene=scene, logical_call_id=new_id("lc"),
+                    attempt_id=attempt_id or "", config_rev=0,
+                )
+                text_parts: List[str] = []
+                tool_calls: List[Dict[str, Any]] = []
+                usage = None
+                final_reason = None
+                error = None
+                cancel = CancelToken()
+                for event in self.model.stream(request, cancel):
+                    if event.type == "text_delta":
+                        text_parts.append(event.text)
+                        if event.text:
+                            self.journal.append("text.delta", {"runId": run_id, "text": event.text},
+                                                session_id=current["sessionId"], book_id=current["bookId"],
+                                                durable=False)
+                    elif event.type == "tool_call_delta" and event.tool_call:
+                        tool_calls.append(event.tool_call)
+                    elif event.type == "usage":
+                        usage = event.usage
+                    elif event.type == "final":
+                        final_reason = event.finish_reason
+                    elif event.type == "error":
+                        error = event.error
+                if self.ledger is not None and attempt_id:
+                    from ..models.pricing import Usage
+
+                    parts = None
+                    if usage:
+                        parts = Usage(
+                            uncached_input=usage.get("uncachedInput"),
+                            cache_read=usage.get("cacheRead"),
+                            cache_write=usage.get("cacheWrite"),
+                            output_total=usage.get("outputTotal"),
+                            reasoning=usage.get("reasoning"),
+                            reasoning_included_in_output=usage.get("reasoningIncludedInOutput"),
+                            source=usage.get("source", "reported"),
+                        )
+                    self.ledger.settle(attempt_id, usage=parts, status="failed" if error else "success",
+                                       error=error)
+                self.store.finish_step(step_id, "failed" if error else "succeeded",
+                                       {"text": "".join(text_parts), "toolCalls": len(tool_calls)})
+                if error:
+                    self.journal.append("run.error", {"runId": run_id, "error": error},
+                                        session_id=current["sessionId"], book_id=current["bookId"])
+                    self.store.transition(run_id, "failed")
+                    return self._finish(run_id, "failed", f"模型调用失败：{error}", messages, fence)
+
+                assistant_text = "".join(text_parts)
+                if assistant_text:
+                    self.journal.add_message(current["sessionId"], role="assistant", text=assistant_text)
+                    messages.append({"role": "assistant", "content": assistant_text})
+                if not tool_calls:
+                    self.store.transition(run_id, "completed")
+                    self.journal.append("run.completed", {"runId": run_id, "text": assistant_text},
+                                        session_id=current["sessionId"], book_id=current["bookId"])
+                    self._store_turn_response(current["sessionId"],
+                                              self._client_message_id(run_id),
+                                              {"runId": run_id, "finalText": assistant_text})
+                    return self._finish(run_id, "completed", assistant_text, messages, fence)
+
+                # 3) persist calls, then execute allowed ones
+                plan_rev = self.store.run(run_id)["planRev"]
+                call_ids: List[str] = []
+                for raw in tool_calls:
+                    try:
+                        tool_id = self.tools.resolve_model_name(raw.get("name") or raw.get("toolId") or "")
+                    except Invalid as exc:
+                        messages.append({"role": "tool", "tool_call_id": raw.get("id", ""),
+                                         "content": json.dumps({"error": str(exc)}, ensure_ascii=False)})
+                        continue
+                    tool = self.tools.get(tool_id)
+                    args = raw.get("arguments") or {}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args or "{}")
+                        except json.JSONDecodeError:
+                            args = None
+                    if not isinstance(args, dict):
+                        self.journal.append("tool.invalid_args", {"runId": run_id, "toolId": tool_id},
+                                            session_id=current["sessionId"], book_id=current["bookId"])
+                        messages.append({"role": "tool", "tool_call_id": raw.get("id", ""),
+                                         "content": json.dumps({"error": "arguments must be a JSON object"},
+                                                               ensure_ascii=False)})
+                        continue
+                    signature = json.dumps({"tool": tool_id, "args": args}, sort_keys=True, ensure_ascii=False)
+                    if signature == last_signature:
+                        no_progress += 1
+                    else:
+                        no_progress = 0
+                        last_signature = signature
+                    if no_progress >= self.limits.no_progress_limit:
+                        self.store.transition(run_id, "completed")
+                        self.journal.append("run.stalled", {"runId": run_id},
+                                            session_id=current["sessionId"], book_id=current["bookId"])
+                        return self._finish(run_id, "completed",
+                                            "连续两次相同调用没有进展，已停下等待作者确认。", messages, fence)
+                    if len(call_ids) + calls_used >= self.limits.max_calls:
+                        break
+                    step = self.store.add_step(run_id, ordinal=self.store.next_ordinal(run_id), kind="tool",
+                                               plan_rev=plan_rev, payload={"toolId": tool_id})
+                    record = self.store.add_call(run_id, step_id=step, tool_id=tool_id,
+                                                 tool_version=tool.spec.version, op_id=new_id("op"),
+                                                 args=args, plan_rev=plan_rev)
+                    call_ids.append(record["callId"])
+
+                for call_id in call_ids:
+                    call = self.store.call(call_id)
+                    outcome = self._execute_call(run_id, call, scope, run_mode, fence,
+                                                 approved=(approved_calls or set()))
+                    calls_used += 1
+                    if outcome == "awaiting":
+                        return {"run": self.store.run(run_id), "events": [], "awaiting": True}
+                    if outcome == "cancelled":
+                        self.store.transition(run_id, "cancelled")
+                        return self._finish(run_id, "cancelled", "已取消", messages, fence)
+                    if outcome == "unknown":
+                        state = self.store.transition(run_id, "needs_reconciliation")
+                        return {"run": state, "events": [], "needsReconciliation": True}
+                    updated = self.store.call(call_id)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": call["toolId"].replace(".", "__"),
+                        "content": json.dumps(
+                            updated["result"] if updated["status"] == "succeeded" else (updated["error"] or {}),
+                            ensure_ascii=False,
+                        )[:20000],
+                    })
+            self.store.transition(run_id, "completed")
+            return self._finish(run_id, "completed", "达到本轮决策上限，已保存当前进度。", messages, fence)
+        finally:
+            self.store.release_lease(run_id, owner)
+            self.current_fence.pop(run_id, None)
+
+    def _client_message_id(self, run_id: str) -> str:
+        row = self.store.db.one(
+            "SELECT client_message_id FROM messages WHERE response_json IS NULL AND role='user'"
+            " ORDER BY created_utc DESC LIMIT 1"
+        )
+        return row["client_message_id"] if row else ""
+
+    def _route(self, scene: str) -> Tuple[Binding, str, str]:
+        if self.router is not None:
+            return self.router(scene)
+        return self.default_binding, "medium", scene
+
+    def _execute_call(self, run_id: str, call: Dict[str, Any], scope: Dict[str, Any],
+                      run_mode: str, fence: int, approved: set[str]) -> str:
+        tool = self.tools.get(call["toolId"])
+        spec = tool.spec
+        call_scope = dict(scope)
+        for field in spec.scope_fields:
+            if field in call["args"]:
+                call_scope[field] = call["args"][field]
+        policy_scope = {"workspaceId": scope.get("workspaceId", "")}
+        if scope.get("bookId"):
+            policy_scope["bookId"] = scope["bookId"]
+        for field in spec.scope_fields:
+            if field in call_scope:
+                policy_scope[field] = call_scope[field]
+        decision = self.policy.decide(subject=self.store.run(run_id)["subject"], tool=spec,
+                                      scope=policy_scope, constraints={"bytes": len(json.dumps(call["args"]))},
+                                      run_mode=run_mode, run_id=run_id)
+        run = self.store.run(run_id)
+        if decision.outcome == "ask" and call["callId"] not in approved:
+            step = self.store.add_step(run_id, ordinal=self.store.next_ordinal(run_id), kind="approval",
+                status="waiting", plan_rev=run["planRev"], payload={"callId": call["callId"], "toolId": spec.id})
+            self.store.transition(run_id, "awaiting_approval")
+            self.journal.append("approval.required",
+                                {"runId": run_id, "callId": call["callId"], "toolId": spec.id,
+                                 "approval": decision.approval},
+                                session_id=run["sessionId"], book_id=run["bookId"])
+            return "awaiting"
+        if decision.outcome == "deny":
+            self.store.mark_error(call["callId"], {"code": "forbidden", "message": decision.reason})
+            self.journal.append("tool.denied", {"runId": run_id, "callId": call["callId"],
+                                                "reason": decision.reason},
+                                session_id=run["sessionId"], book_id=run["bookId"])
+            return "denied"
+        if tool.spec.idempotency == "pure" and call["status"] == "dispatching":
+            self.store.reset_for_replay(call["callId"])
+        self.store.assert_fence(run_id, fence)
+        self.store.mark_dispatching(call["callId"])
+        self.journal.append("tool.call", {"runId": run_id, "callId": call["callId"], "toolId": spec.id,
+                                          "args": call["args"]},
+                            session_id=run["sessionId"], book_id=run["bookId"])
+        ctx = ToolContext(workspace_id=run.get("workspaceId") or "", book_id=run["bookId"],
+                          session_id=run["sessionId"], run_id=run_id, scope=call_scope,
+                          clock=self.clock, services=self.services,
+                          call_id=call["callId"], op_id=call["opId"])
+        try:
+            result = tool(call["args"], ctx)
+        except CwError as exc:
+            if tool.spec.idempotency == "reconcile_required" and call["dispatchStarted"]:
+                self.store.mark_unknown(call["callId"], {"code": "needs_reconciliation", "message": exc.message})
+                return "unknown"
+            self.store.mark_error(call["callId"], exc.to_dict())
+            self.journal.append("tool.error", {"runId": run_id, "callId": call["callId"], "error": exc.to_dict()},
+                                session_id=run["sessionId"], book_id=run["bookId"])
+            return "error"
+        self.store.mark_result(call["callId"], result)
+        self.journal.append("tool.result", {"runId": run_id, "callId": call["callId"], "toolId": spec.id},
+                            session_id=run["sessionId"], book_id=run["bookId"])
+        return "done"
+
+    def _finish(self, run_id: str, state: str, text: str, messages: List[Dict[str, Any]], fence: int) -> Dict[str, Any]:
+        return {"run": self.store.run(run_id), "finalText": text, "events": []}
+
+    def recover(self, run_id: str) -> Dict[str, Any]:
+        """Inspect an interrupted run and decide play / reconcile / wait."""
+        run = self.store.run(run_id)
+        actions = []
+        for call in self.store.calls(run_id):
+            if call["status"] == "dispatching":
+                tool = self.tools.get(call["toolId"])
+                if tool.spec.idempotency == "pure":
+                    self.store.reset_for_replay(call["callId"])
+                    actions.append({"callId": call["callId"], "action": "replay"})
+                elif tool.spec.idempotency == "operation_key":
+                    self.store.mark_unknown(call["callId"], {"code": "needs_reconciliation",
+                                                             "message": "operation may have applied"})
+                    actions.append({"callId": call["callId"], "action": "reconcile"})
+                else:
+                    self.store.mark_unknown(call["callId"], {"code": "needs_reconciliation",
+                                                             "message": "external effect unknown"})
+                    actions.append({"callId": call["callId"], "action": "reconcile"})
+        if run["state"] == "running":
+            self.store.transition(run_id, "queued")
+        return {"run": self.store.run(run_id), "actions": actions}

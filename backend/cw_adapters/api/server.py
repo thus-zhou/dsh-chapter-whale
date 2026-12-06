@@ -1,0 +1,212 @@
+"""FastAPI v1 surface.  The author channel token is required for approvals."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+from typing import Any, Dict, Optional
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from cw_core.errors import CwError
+
+AUTHOR_HEADER = "x-author-channel"
+
+
+class SessionBody(BaseModel):
+    bookId: Optional[str] = None
+    label: str = ""
+
+
+class TurnBody(BaseModel):
+    clientMessageId: str = Field(min_length=1)
+    text: str = Field(min_length=1)
+    attachmentRefs: list = Field(default_factory=list)
+    expectedSessionRev: Optional[int] = None
+
+
+class DecisionBody(BaseModel):
+    decision: str
+    nonce: str
+    scopeChoice: str = "once"
+    expectedPolicyRev: Optional[int] = None
+
+
+class ControlBody(BaseModel):
+    opId: str
+    action: str
+    expectedRev: Optional[int] = None
+    amendment: Optional[Dict[str, Any]] = None
+
+
+class PriceBody(BaseModel):
+    opId: str = ""
+    modelId: str
+    expectedRev: int
+    currency: str = "CNY"
+    effectiveFromUtc: Optional[str] = None
+    input: str
+    output: str
+    cacheRead: Optional[str] = None
+    cacheWrite: Optional[str] = None
+    reasoning: Optional[str] = None
+
+
+class CommitBody(BaseModel):
+    opId: str
+    expectedVersionId: Optional[str] = None
+    draftEpoch: int = 0
+    text: Optional[str] = None
+    patch: Optional[Dict[str, Any]] = None
+
+
+def _error(exc: CwError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status, content=exc.to_dict())
+
+
+def create_app(application, author_token: Optional[str] = None) -> FastAPI:
+    app = FastAPI(title="ChapterWhale Agent v1", version="1.0.0")
+    token = author_token or secrets.token_urlsafe(24)
+    app.state.application = application
+    app.state.author_token = token
+
+    @app.exception_handler(CwError)
+    async def _cw_error(request: Request, exc: CwError):
+        return _error(exc)
+
+    def _require_author(channel: Optional[str]) -> None:
+        if not channel or not secrets.compare_digest(channel, token):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+
+    @app.get("/api/v1/capabilities")
+    def capabilities():
+        return application.capabilities()
+
+    @app.get("/api/v1/books")
+    def books():
+        return {"books": application.list_titles()}
+
+    @app.post("/api/v1/books")
+    def create_book(body: Dict[str, Any]):
+        return application.create_book(body.get("title") or "未命名")
+
+    @app.get("/api/v1/models")
+    def models():
+        return {"models": application.model.list_models()}
+
+    @app.post("/api/v1/sessions")
+    def create_session(body: SessionBody):
+        return application.create_session(book_id=body.bookId, label=body.label)
+
+    @app.post("/api/v1/books/{book_id}/sessions")
+    def create_book_session(book_id: str, body: SessionBody):
+        return application.create_session(book_id=book_id, label=body.label)
+
+    @app.get("/api/v1/sessions/{session_id}/snapshot")
+    def snapshot(session_id: str):
+        return application.journal.snapshot(session_id)
+
+    @app.post("/api/v1/sessions/{session_id}/turns", status_code=202)
+    def submit_turn(session_id: str, body: TurnBody):
+        return application.submit_turn(session_id, body.text, client_message_id=body.clientMessageId,
+                                       attachments=body.attachmentRefs)
+
+    @app.get("/api/v1/sessions/{session_id}/events")
+    async def events(session_id: str, after: int = Query(0, ge=0),
+                     last_event_id: Optional[str] = Header(None, alias="Last-Event-ID")):
+        cursor = int(last_event_id) if last_event_id and last_event_id.isdigit() else after
+
+        async def stream():
+            nonlocal cursor
+            idle = 0
+            while idle < 60:
+                batch = application.events(session_id, cursor, limit=200)
+                if batch:
+                    idle = 0
+                    for event in batch:
+                        cursor = event["seq"]
+                        payload = json.dumps(event, ensure_ascii=False)
+                        yield f"id: {event['seq']}\ndata: {payload}\n\n"
+                else:
+                    idle += 1
+                await asyncio.sleep(0.5)
+            yield "event: heartbeat\ndata: {}\n\n"
+
+        return StreamingResponse(stream(), media_type="text/event-stream")
+
+    @app.post("/api/v1/runs/{run_id}/controls")
+    def controls(run_id: str, body: ControlBody, channel: Optional[str] = Header(None, alias="X-Author-Channel")):
+        _require_author(channel)
+        from cw_core.agent.controls import RunControls
+
+        return RunControls(application.store).apply(run_id, action=body.action, op_id=body.opId,
+                                                    expected_rev=body.expectedRev, amendment=body.amendment)
+
+    @app.post("/api/v1/approvals/{approval_id}/decision")
+    def decide(approval_id: str, body: DecisionBody,
+               channel: Optional[str] = Header(None, alias="X-Author-Channel")):
+        _require_author(channel)
+        return application.decide_approval(approval_id, decision=body.decision, nonce=body.nonce,
+                                           scope_choice=body.scopeChoice,
+                                           expected_policy_rev=body.expectedPolicyRev)
+
+    @app.get("/api/v1/costs")
+    def costs(bookId: Optional[str] = None, chapterId: Optional[str] = None,
+              fromUtc: Optional[str] = None, toUtc: Optional[str] = None,
+              groupBy: str = "day"):
+        return application.costs(book_id=bookId, chapter_id=chapterId,
+                                 from_utc=fromUtc, to_utc=toUtc, group_by=groupBy)
+
+    @app.put("/api/v1/providers/{provider_id}/prices")
+    def price(provider_id: str, body: PriceBody):
+        return application.prices.upsert(
+            provider_id, body.modelId, expected_rev=body.expectedRev,
+            rate={"currency": body.currency, "input": body.input, "output": body.output,
+                  "cacheRead": body.cacheRead, "cacheWrite": body.cacheWrite,
+                  "reasoning": body.reasoning, "effectiveFromUtc": body.effectiveFromUtc},
+            op_id=body.opId,
+        )
+
+    @app.post("/api/v1/books/{book_id}/chapters/{chapter_id}/commits")
+    def commit(book_id: str, chapter_id: str, body: CommitBody):
+        store = application.open_book(book_id)
+        patch = body.patch
+        if patch is not None:
+            from cw_domain.books.patches import Patch
+
+            patch = Patch(base_version_id=patch.get("baseVersionId"), hunks=patch.get("hunks") or [],
+                          anchor=patch.get("anchor"), op_id=body.opId)
+        return store.commit(chapter_id, expected_version_id=body.expectedVersionId, draft_epoch=body.draftEpoch,
+                            text=body.text, patch=patch, op_id=body.opId)
+
+    @app.post("/api/v1/books/{book_id}/jobs")
+    def create_job(book_id: str, body: Dict[str, Any]):
+        spec = dict(body)
+        spec["bookId"] = book_id
+        return application.jobs.create(spec)
+
+    @app.get("/api/v1/books/{book_id}/briefs")
+    def briefs(book_id: str):
+        rows = application.db.query("SELECT brief_id FROM briefs WHERE book_id=? ORDER BY created_utc DESC",
+                                    (book_id,))
+        return {"briefs": [application.readers.brief(row["brief_id"]) for row in rows]}
+
+    @app.post("/api/v1/briefs/{brief_id}/adoptions")
+    def adopt(brief_id: str, body: Dict[str, Any]):
+        return application.readers.adopt(body["suggestionId"], op_id=body["opId"],
+                                         expected_version_id=body.get("expectedVersionId"))
+
+    @app.get("/api/v1/grants")
+    def grants(subject: str = "author:local"):
+        return {"grants": application.grants.for_subject(subject)}
+
+    @app.post("/api/v1/grants/{grant_id}/revoke")
+    def revoke(grant_id: str, channel: Optional[str] = Header(None, alias="X-Author-Channel")):
+        _require_author(channel)
+        application.grants.revoke(grant_id)
+        return {"grantId": grant_id, "revoked": True}
+
+    return app

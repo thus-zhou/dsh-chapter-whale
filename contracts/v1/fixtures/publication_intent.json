@@ -1,0 +1,13 @@
+{
+  "intentId": "pi_01",
+  "bookId": "bk_01",
+  "accountId": "ac_01",
+  "remoteBookId": "700001",
+  "remoteChapterSlot": "18",
+  "versionId": "ver_18",
+  "bodySha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "policyRev": 3,
+  "mode": "now",
+  "opId": "op_01",
+  "state": "prepared"
+}
