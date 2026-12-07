@@ -208,8 +208,10 @@ class ProviderClient:
                 settle(db,reservation)
     async def chat(self,messages,temperature=0.7,max_tokens=4000,response_format=None):
         return await self._call('chat',messages,temperature=temperature,max_tokens=max_tokens,response_format=response_format)
-    async def chat_with_tools(self,messages,tools,temperature=0.3,max_tokens=2000):
-        return await self._call('chat_with_tools',messages,tools=tools,temperature=temperature,max_tokens=max_tokens)
+    async def chat_with_tools(self, messages, tools, temperature=0.3, max_tokens=2000, effort=None):
+        options = {} if effort is None else {"effort": effort}
+        return await self._call('chat_with_tools', messages, tools=tools, temperature=temperature,
+                               max_tokens=max_tokens, **options)
     async def _call(self,method,messages,*args,**kwargs):
         from .failure_info import details
         for index,binding in self._candidates():

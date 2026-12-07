@@ -281,7 +281,8 @@ class AgentLoop:
                             source=usage.get("source", "reported"),
                         )
                     try:
-                        self.ledger.settle(attempt_id, usage=parts, status="failed" if error else "success",
+                        status = "unknown_charge" if parts is None else ("failed" if error else "success")
+                        self.ledger.settle(attempt_id, usage=parts, status=status,
                                            error=error)
                     except Exception as exc:  # noqa: BLE001 - bad provider usage must not wedge the run
                         error = f"usage settlement failed: {type(exc).__name__}: {exc}"

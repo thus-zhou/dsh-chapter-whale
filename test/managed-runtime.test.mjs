@@ -55,7 +55,7 @@ const CODE = {
 };
 
 async function manifestFor(files, buildId, includeRuntime) {
-  const entries = {};
+  const entries = { "packages/host-dsh/dist/index.js": sha256("fixture bridge") };
   for (const [relative, content] of Object.entries(files)) {
     entries[`backend/${relative}`] = sha256(Buffer.from(content));
   }
@@ -70,6 +70,7 @@ async function manifestFor(files, buildId, includeRuntime) {
 async function makePackage({ buildId = 'cand-a', bundled = true, code = CODE, extra = {} } = {}) {
   const root = await freshDir('pkg');
   await writeTree(join(root, 'backend'), code);
+  await writeTree(root, { 'packages/host-dsh/dist/index.js': 'fixture bridge' });
   for (const [relative, content] of Object.entries(extra)) {
     await writeFile(join(root, ...relative.split('/')), content);
   }
@@ -418,4 +419,20 @@ test('P0 回归：死进程遗留的 .install-lock 被自动回收，环境正�
   assert.ok(existsSync(join(workspace, 'manager', 'app.py')));
   await rm(pkg.root, { recursive: true, force: true });
   await rm(workspace, { recursive: true, force: true });
+});
+
+test('installed package bridge must be present and match its manifest digest', async () => {
+  const pkg = await makePackage();
+  try {
+    const mod = await loadModule(pkg.root);
+    const name = 'packages/host-dsh/dist/index.js';
+    const verify = () => mod.verifyInstalled(pkg.root, pkg.manifest, []);
+    assert.deepEqual((await verify()).mismatched, []);
+    await writeFile(join(pkg.root, name), 'changed');
+    assert.deepEqual((await verify()).mismatched, [name]);
+    await rm(join(pkg.root, name));
+    assert.deepEqual((await verify()).missing, [name]);
+  } finally {
+    await rm(pkg.root, { recursive: true, force: true });
+  }
 });

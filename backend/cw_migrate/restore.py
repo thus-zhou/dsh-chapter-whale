@@ -223,7 +223,8 @@ def run_restore(
         migration_id=str(manifest.get("migrationId") or ""),
         manifest_hash=str(manifest.get("manifestHash") or ""),
     )
-    result["state"] = "restore-verified" if not differences else "restore-failed"
+    issues = backup.completeness_issues(manifest)
+    result["state"] = "restore-failed" if differences or issues else "restore-verified"
     result["bookResults"] = [
         {
             "bookId": book.get("bookId"),
@@ -232,11 +233,11 @@ def run_restore(
             "source": book.get("source"),
             "external": book.get("external"),
             "title": book.get("title"),
-            "status": "restored" if not differences else "differences",
+            "status": "differences" if differences or issues else "restored",
         }
         for book in manifest.get("books") or []
     ]
-    result["unresolved"] = [
+    result["unresolved"] = issues + [
         {"code": "restore_difference", "path": item.get("archivePath"), "detail": item.get("kind")}
         for item in differences
     ]

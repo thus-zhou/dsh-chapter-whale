@@ -351,14 +351,9 @@ def _read_user_version(path: Path) -> int:
 
 
 def _fsync_file(path: Path) -> None:
-    try:
-        fd = os.open(str(path), os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    # Windows FlushFileBuffers requires a writable handle.
+    with path.open("r+b") as handle:
+        os.fsync(handle.fileno())
 
 
 def _copy_regular(entry: inventory.PlannedFile, backup_dir: Path, key: BackupKey) -> None:
@@ -421,6 +416,8 @@ def build_manifest(
     *,
     key: BackupKey,
     migration_id: str,
+    unresolved: List[Dict[str, Any]],
+    hard_problems: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
     entries: List[Dict[str, Any]] = []
     for entry in plan.entries():
@@ -439,6 +436,8 @@ def build_manifest(
     manifest: Dict[str, Any] = {
         "schema": 1,
         "kind": "backup",
+        "unresolved": unresolved,
+        "hardProblems": hard_problems,
         "createdAt": utc_stamp(),
         "migrationId": migration_id,
         "fromFingerprint": str(plan.fingerprint),
@@ -464,6 +463,21 @@ def manifest_hash(manifest: Dict[str, Any]) -> str:
         if key not in {"createdAt", "manifestHash"}
     }
     return sha256_text(canonical_json(stable))
+
+
+def completeness_issues(manifest: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Retain recoverable bytes while distinguishing unproven inventory coverage."""
+    issues = []
+    for field in ("hardProblems", "unresolved"):
+        if not isinstance(manifest.get(field), list):
+            issues.append({"code": "backup_coverage_unknown", "detail": field})
+        else:
+            issues.extend(manifest[field])
+    for entry in manifest.get("files", []):
+        if entry.get("error"):
+            issues.append({"code": "backup_entry_error", "path": entry["archivePath"],
+                           "detail": entry["error"]})
+    return issues
 
 
 def write_manifest(backup_dir: Path, manifest: Dict[str, Any]) -> str:
@@ -563,7 +577,8 @@ def run_backup(
                 )
                 entry.error = str(exc)
 
-        manifest = build_manifest(plan, key=key, migration_id=migration_id)
+        manifest = build_manifest(plan, key=key, migration_id=migration_id,
+                                  unresolved=unresolved, hard_problems=problems)
         digest = write_manifest(staging, manifest)
         verify_manifest(staging, manifest)
         if (problems or unresolved) and (destination_path / MANIFEST_NAME).is_file():

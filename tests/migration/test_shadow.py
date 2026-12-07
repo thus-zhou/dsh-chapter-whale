@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.migration.support import assert_owner_only
 from tests.migration.support import confirm_external_roots, fixture, shadow_counts, shadow_generation
 
 from cw_migrate import inventory, shadow
@@ -290,7 +291,7 @@ class ShadowGuardTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 destination = Path(tmp) / "shadow"
                 result, _detail = run_shadow(built.workspace, destination)
-                self.assertEqual("shadow-complete", result["state"], result["unresolved"])
+                self.assertEqual("shadow-partial", result["state"], result["unresolved"])
                 conn = _workspace_db(destination)
                 try:
                     codes = {row[0] for row in conn.execute("SELECT code FROM unresolved")}
@@ -303,7 +304,7 @@ class ShadowGuardTests(unittest.TestCase):
                 )
                 # A retry must still be idempotent, not stuck in 'running'.
                 second, _ = run_shadow(built.workspace, destination)
-                self.assertEqual("shadow-complete", second["state"], second["unresolved"])
+                self.assertEqual("shadow-partial", second["state"], second["unresolved"])
 
     def test_account_object_is_owner_only(self):
         with fixture("0.8.0") as built:
@@ -317,7 +318,7 @@ class ShadowGuardTests(unittest.TestCase):
                     conn.close()
                 self.assertIsNotNone(row)
                 object_path = shadow_generation(destination) / row[1]
-                self.assertEqual(0o600, stat.S_IMODE(object_path.stat().st_mode))
+                assert_owner_only(self, object_path)
 
 
 class ShadowInterruptionTests(unittest.TestCase):

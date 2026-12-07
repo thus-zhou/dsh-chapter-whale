@@ -15,6 +15,7 @@ from cw_core.ports.clock import FixedClock  # noqa: E402
 class ConfigTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "ws.sqlite3"
         self.db = WorkspaceDatabase(self.path)
         self.service = ConfigService(self.db, FixedClock())
@@ -22,7 +23,6 @@ class ConfigTests(unittest.TestCase):
 
     def tearDown(self):
         self.db.close()
-        self.tmp.cleanup()
 
     def test_propose_then_apply_cas(self):
         proposal = self.service.propose(diff={"scenes": {"draft": {"effort": "high"}}}, expected_rev=1)

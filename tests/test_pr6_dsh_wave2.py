@@ -72,8 +72,10 @@ class DshWave2Tests(unittest.TestCase):
         service = ToolService()
         gateway = ModelGateway(config={
             "default_binding": {"provider_id": "p", "model_id": "model-a"},
-            "providers": {"p": {"protocol": "openai", "base_url": "https://api.example.invalid"}},
+            "providers": {"p": {"id": "p", "name": "fixture", "protocol": "openai", "base_url": "https://api.example.invalid"}},
         }, service_factory=lambda role, config: service, db_path=None)
+        from integration.provider_client import ProviderClient
+        gateway._service_factory = lambda role, config: ProviderClient(role, config, service, lambda binding: service)
         result = gateway.invoke_with_tools_sync(
             "B", [{"role": "user", "content": "read"}], op_id="lc-native",
             tools=[{"type": "function", "function": {"name": "fs__read"}}],
@@ -84,6 +86,26 @@ class DshWave2Tests(unittest.TestCase):
         self.assertEqual("high", service.calls[0]["effort"])
         self.assertEqual(123, service.calls[0]["max_tokens"])
         self.assertEqual("ma-native", gateway.diagnostics[-1]["attemptId"])
+
+    def test_text_calls_report_normalized_usage_without_inventing_counts(self):
+        from unittest.mock import Mock
+        gateway = Mock()
+        port = agent_v1.GatewayModelPort(gateway)
+        request = ModelRequest(binding=Binding("dsh", "default"), messages=[], logical_call_id="lc")
+        gateway.invoke_sync.return_value = {"content": "ok", "usage": {"prompt_tokens": 12, "completion_tokens": 4}}
+        events = list(port.stream(request))
+        usage = next(e.usage for e in events if e.type == "usage")
+        self.assertEqual((12, 4), (usage["uncachedInput"], usage["outputTotal"]))
+        self.assertTrue(gateway.invoke_sync.call_args.kwargs["return_response"])
+        gateway.invoke_sync.return_value = {"content": "ok", "usage": None}
+        self.assertFalse(any(e.type == "usage" for e in port.stream(request)))
+
+    def test_gateway_and_token_are_required_before_opening_a_workspace(self):
+        from cw_core.errors import CapabilityUnavailable
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"CW_AUTHOR_TOKEN": "fixture"}):
+            with self.assertRaises(CapabilityUnavailable):
+                agent_v1.mount(None, workspace=Path(tmp), gateway=None)
+            self.assertEqual([], list(Path(tmp).iterdir()))
 
     def test_enabled_is_case_insensitive(self):
         with patch.dict(os.environ, {"CW_AGENT_V1": "TrUe"}, clear=False):

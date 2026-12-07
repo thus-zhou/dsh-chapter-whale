@@ -343,11 +343,12 @@ try {
 }
 
 for (const required of ['backend/manager/app.py', 'backend/integration/writer_runner.py',
-  'backend/fanqie_auto_publish/publication_safety.py', 'runtime/python/python.exe']) {
+  'backend/fanqie_auto_publish/publication_safety.py', 'packages/host-dsh/dist/index.js', 'runtime/python/python.exe']) {
   if (!Object.hasOwn(manifest.files || {}, required)) errors.push(`发行清单缺少关键文件：${required}`);
 }
 // 代码永远来自本包 backend：清单里必须同时有五棵子树，避免某次构建把其中一棵漏掉。
-for (const tree of ['manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish', 'vendor']) {
+for (const tree of ['manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish', 'vendor',
+  'cw_core', 'cw_app', 'cw_domain', 'cw_adapters', 'cw_migrate']) {
   if (!Object.keys(manifest.files || {}).some((name) => name.startsWith(`backend/${tree}/`))) {
     errors.push(`发行清单缺少后端目录：backend/${tree}/`);
   }

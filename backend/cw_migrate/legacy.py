@@ -215,9 +215,8 @@ def read_json(path: os.PathLike[str] | str) -> Dict[str, Any]:
         raw = target.read_bytes()
     except OSError as exc:
         raise LegacyReadError("json_unreadable", str(exc), path=target) from exc
-    text = raw.decode("utf-8-sig", errors="strict") if raw.startswith(b"\xef\xbb\xbf") else raw.decode("utf-8", errors="strict")
     try:
-        data = json.loads(text)
+        data = json.loads(raw.decode("utf-8-sig"))
     except ValueError as exc:
         raise LegacyReadError("json_invalid", str(exc), path=target) from exc
     if not isinstance(data, dict):

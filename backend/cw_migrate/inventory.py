@@ -115,6 +115,7 @@ class PlannedFile:
             "symlinkTarget": self.symlink_target,
             "encrypted": self.encrypted,
             "excludedReason": self.excluded_reason,
+            "error": self.error,
         }
 
 

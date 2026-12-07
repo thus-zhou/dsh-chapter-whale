@@ -53,7 +53,7 @@ def write_manifest(runtime_version=None, source_only=False):
     roots = [ROOT / 'backend' / name for name in
              ('manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish', 'vendor',
               'cw_core', 'cw_domain', 'cw_adapters', 'cw_migrate', 'cw_app')]
-    roots += [ROOT / 'contracts' / 'v1', ROOT / 'packages' / 'workbench' / 'dist']
+    roots += [ROOT / 'contracts' / 'v1', ROOT / 'packages' / 'workbench' / 'dist', ROOT / 'packages' / 'host-dsh' / 'dist']
     runtime_roots = [runtime / 'python', runtime / 'browsers']
     have_runtime = all(base.is_dir() for base in runtime_roots)
     for base in roots:

@@ -117,6 +117,26 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(diag["model"], "fake-model")
         self.assertNotIn("x", str(diag))
 
+    def test_guarded_response_without_usage_keeps_charge_unknown(self):
+        for reply in ("", "done"):
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as tmp:
+                db = Path(tmp) / "costs.sqlite3"
+                gateway = mg.ModelGateway(config=config(), db_path=db, service_factory=lambda *_: FakeService(reply))
+                def invoke():
+                    return gateway.invoke_sync("C", [{"role": "user", "content": "ping"}], op_id="ping",
+                                               directive_id="test", directive_guard={"max_calls": 2})
+                if reply:
+                    self.assertEqual(reply, invoke())
+                else:
+                    with self.assertRaises(mg.GatewayError):
+                        invoke()
+                conn = sqlite3.connect(db)
+                try:
+                    self.assertEqual([("unknown_charge",)], conn.execute("SELECT state FROM request_budget").fetchall())
+                finally:
+                    conn.close()
+                self.assertIsNone(gateway.diagnostics[-1].get("tokens"))
+
     def test_empty_output_is_error_not_silent_success(self):
         gateway = mg.ModelGateway(config=config(),
                                   service_factory=lambda role, cfg: FakeService("   "))

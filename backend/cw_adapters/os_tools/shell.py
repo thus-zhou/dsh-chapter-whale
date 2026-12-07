@@ -139,7 +139,7 @@ def _size(handle: Any) -> int:
         return 0
 
 
-def _run(command: List[str], cwd: str, timeout_ms: Any, ctx: ToolContext, cap_ms: int) -> Dict[str, Any]:
+def _run(command: List[str] | str, cwd: str, timeout_ms: Any, ctx: ToolContext, cap_ms: int) -> Dict[str, Any]:
     timeout = _timeout_seconds(timeout_ms, cap_ms)
     if _cancel_requested(ctx):
         return {"exitCode": 130, "timedOut": False, "cancelled": True, "stdout": "", "stderr": "",
@@ -155,7 +155,7 @@ def _run(command: List[str], cwd: str, timeout_ms: Any, ctx: ToolContext, cap_ms
                 stdout=out, stderr=err, **kwargs,
             )
         except FileNotFoundError as exc:
-            raise Invalid(f"executable not found: {command[0]}") from exc
+            raise Invalid("executable not found") from exc
         deadline = time.monotonic() + timeout
         timed_out = cancelled = overflow = False
         while True:
@@ -272,9 +272,13 @@ def _shell(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
         if not isinstance(argv, list) or not argv:
             raise Invalid("argv must be a non-empty list")
         command = [str(part) for part in argv]
+    elif os.name == "nt":
+        # CreateProcess takes a command line. Splitting and then re-quoting it
+        # with POSIX shlex rules changes literal quotes in native arguments.
+        command = command_text.strip()
     else:
         try:
-            command = shlex.split(command_text, posix=os.name != "nt")
+            command = shlex.split(command_text)
         except ValueError as exc:
             raise Invalid(f"cannot parse command: {exc}") from exc
     if not command:

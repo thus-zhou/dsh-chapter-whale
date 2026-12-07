@@ -279,20 +279,19 @@ class ModelGateway:
                                                          elapsed_ms=elapsed, tokens=None,
                                                          stage=stage) | identity | {"error": "call_failed"})
             raise
-        if not text.strip() and not tool_calls:
-            self._settle(token, state="settled", tokens=0)
-            self.diagnostics.append(redacted_diagnostics(role, str(getattr(service, "model", "")),
-                                                         elapsed_ms=(time.perf_counter() - started) * 1000,
-                                                         tokens=0, stage=stage) | identity | {"error": "empty_output"})
-            raise GatewayError("empty_model_output", detail={"message": "模型返回空内容"})
         # The service does not expose provider usage consistently; store tokens only
         # when the provider reports them, never invent an exact number.
-        usage = (reply.get("usage") if isinstance(reply, Mapping) else None) or getattr(service, "last_usage", None)
+        usage = reply.get("usage") if isinstance(reply, Mapping) else getattr(service, "last_usage", None)
         tokens = None
         if isinstance(usage, Mapping):
-            value = usage.get("completion_tokens") or usage.get("output_tokens")
-            tokens = int(value) if isinstance(value, (int, float)) else None
-        self._settle(token, state="settled", tokens=tokens)
+            value = usage.get("completion_tokens", usage.get("output_tokens"))
+            tokens = value if type(value) is int and value >= 0 else None
+        self._settle(token, state="settled" if tokens is not None else "unknown_charge", tokens=tokens)
+        if not text.strip() and not tool_calls:
+            self.diagnostics.append(redacted_diagnostics(role, str(getattr(service, "model", "")),
+                                                         elapsed_ms=(time.perf_counter() - started) * 1000,
+                                                         tokens=tokens, stage=stage) | identity | {"error": "empty_output"})
+            raise GatewayError("empty_model_output", detail={"message": "模型返回空内容"})
         elapsed = (time.perf_counter() - started) * 1000
         self.diagnostics.append(redacted_diagnostics(role, str(getattr(service, "model", "")),
                                                      elapsed_ms=elapsed, tokens=tokens,

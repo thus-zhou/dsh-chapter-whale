@@ -99,7 +99,7 @@
 | 版本：元包 2.5.5 / standalone 2.5.4 | `backend/vendor/our-free-model-source/package.json:3`；`packages/standalone/package.json:3` |
 | 内嵌 channel-pack：MIT，`Copyright (c) 2026 Jet` | `backend/vendor/our-free-model-source/vendor/channel-pack/LICENSE:1-3` |
 | 内嵌 dsh-std：MIT，`Copyright (c) 2026 DSH Standard contributors` | `backend/vendor/our-free-model-source/vendor/dsh-std/LICENSE:1-3` |
-| 文件级完整性清单（92 个文件 sha256） | `backend/vendor/ofm-source-lock.json` 的 `files` 字段 |
+| 文件级完整性清单（96 项 sha256，含三份 LICENSE） | `backend/vendor/ofm-source-lock.json` 的 `files` 字段 |
 
 ### 2.4 发布适配（D1）
 

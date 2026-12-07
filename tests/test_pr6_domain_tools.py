@@ -132,6 +132,7 @@ class DomainToolTests(unittest.TestCase):
             self.call("model.test", {**args, "modelId": "unavailable"})
         self.assertEqual(2, len(self.model.calls))
         costs = self.call("cost.query", {"groupBy": "book"})
+        self.assertNotIn("pendingAttribution", costs)
         self.assertEqual([self.book], [g["group"] for g in costs["groups"]])
         with self.assertRaises(Forbidden):
             self.call("cost.query", {"bookId": other})

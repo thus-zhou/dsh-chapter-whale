@@ -227,8 +227,10 @@ class FreePoolClient:
     async def chat(self,messages,temperature=.7,max_tokens=4000,response_format=None):
         return await self._run('chat',messages,temperature=temperature,max_tokens=max_tokens,response_format=response_format)
 
-    async def chat_with_tools(self,messages,tools,temperature=.3,max_tokens=2000):
-        return await self._run('chat_with_tools',messages,tools=tools,temperature=temperature,max_tokens=max_tokens)
+    async def chat_with_tools(self, messages, tools, temperature=.3, max_tokens=2000, effort=None):
+        options = {} if effort is None else {"effort": effort}
+        return await self._run('chat_with_tools', messages, tools=tools, temperature=temperature,
+                               max_tokens=max_tokens, **options)
 
     async def chat_stream(self,messages,temperature=.7,max_tokens=16000):
         from .failure_info import details

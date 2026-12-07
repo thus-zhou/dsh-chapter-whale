@@ -18,6 +18,9 @@ const pyBuildId = (files) => sha(Buffer.from('{' + Object.keys(files).sort()
   .map((name) => `${JSON.stringify(name)}: ${JSON.stringify(files[name])}`).join(', ') + '}'));
 
 const SOURCES = {
+  'packages/host-dsh/dist/index.js': 'export {};\n',
+  ...Object.fromEntries(['cw_core', 'cw_domain', 'cw_app', 'cw_adapters', 'cw_migrate']
+    .map(name => [`backend/${name}/__init__.py`, '\n'])),
   'backend/manager/app.py': 'print("manager")\n',
   'backend/integration/writer_runner.py': 'print("writer")\n',
   'backend/integration/__init__.py': '\n',

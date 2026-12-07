@@ -32,7 +32,7 @@ class DPAPICodec:
     def __init__(self) -> None:
         if not sys.platform.startswith("win"):
             raise CapabilityUnavailable("DPAPI is only available on Windows")
-        self._crypt32 = ctypes.windll.crypt32
+        self._crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
         self._kernel32 = ctypes.windll.kernel32
         self._crypt32.CryptProtectData.argtypes = [
             ctypes.POINTER(_DATA_BLOB), wintypes.LPCWSTR, ctypes.POINTER(_DATA_BLOB),
@@ -54,7 +54,7 @@ class DPAPICodec:
             ctypes.byref(blob_out),
         )
         if not ok:
-            raise CapabilityUnavailable("DPAPI failed to protect the secret")
+            raise CapabilityUnavailable(f"DPAPI protect failed (Windows error 0x{ctypes.get_last_error() & 0xffffffff:08x})")
         try:
             payload = ctypes.string_at(blob_out.pbData, blob_out.cbData)
         finally:
@@ -69,7 +69,7 @@ class DPAPICodec:
             ctypes.byref(blob_out),
         )
         if not ok:
-            raise CapabilityUnavailable("DPAPI failed to unprotect the secret")
+            raise CapabilityUnavailable(f"DPAPI unprotect failed (Windows error 0x{ctypes.get_last_error() & 0xffffffff:08x})")
         try:
             return ctypes.string_at(blob_out.pbData, blob_out.cbData)
         finally:

@@ -144,6 +144,9 @@ def verify_source():
     source=ROOT/'vendor/our-free-model-source'
     doc=strict(ROOT/'vendor/ofm-source-lock.json')
     if doc.get('revision')!=SOURCE_REVISION or not doc.get('files'):raise ValueError('独立服务来源锁定信息不完整')
+    licenses = {"LICENSE", "vendor/channel-pack/LICENSE", "vendor/dsh-std/LICENSE"}
+    if not licenses.issubset(doc["files"]):
+        raise ValueError("独立服务来源锁缺少许可文件")
     for name,digest in doc['files'].items():
         target=source/name
         if not target.resolve().is_relative_to(source.resolve()) or target.is_symlink():raise ValueError('独立服务源文件路径异常')

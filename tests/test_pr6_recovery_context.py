@@ -22,8 +22,7 @@ class RecoveryContextTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
 
-    def tearDown(self):
-        self.tmp.cleanup()
+        self.addCleanup(self.tmp.cleanup)
 
     def app(self, model=None, clock=None):
         app = Application(self.tmp.name, model=model, clock=clock)

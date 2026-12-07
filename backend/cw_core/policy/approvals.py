@@ -57,7 +57,6 @@ class ApprovalService:
             )
         return {
             "approvalId": approval_id,
-            "nonce": nonce,
             "toolId": tool.id,
             "risk": tool.risk,
             "scope": scope,
@@ -173,7 +172,6 @@ class ApprovalService:
             "scope": json.loads(row["scope_json"]),
             "risk": int(row["risk"]),
             "expiresAt": row["expires_at"],
-            "nonce": row["nonce"],
             "operation": self._operation_for(row),
             "digest": row["args_digest"],
             "runId": row["run_id"],

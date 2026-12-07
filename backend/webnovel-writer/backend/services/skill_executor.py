@@ -54,6 +54,17 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 _LOCKS_GUARD = threading.Lock()
 
 
+def _matches_status_row(line: str, name: str) -> bool:
+    """Match the row's identifier cell, including Markdown bold names."""
+    cells = line.lstrip().split("|", 2)
+    if len(cells) < 3 or cells[0]:
+        return False
+    label = cells[1].strip()
+    if label.startswith("**") and label.endswith("**"):
+        label = label[2:-2].strip()
+    return bool(label) and label == name.strip()
+
+
 def _atomic_write_json(path: Path, data: Any) -> None:
     """原子写 JSON（tmp+fsync+os.replace），避免崩溃留下半截 state.json。"""
     import tempfile
@@ -7006,7 +7017,7 @@ class SkillExecutor:
                             if not char_name:
                                 continue
                             for i, line in enumerate(lines):
-                                if f"**{char_name}**" in line and line.startswith("|"):
+                                if _matches_status_row(line, char_name):
                                     parts = [p.strip() for p in line.split("|")]
                                     if len(parts) >= 6:
                                         new_status = char_update.get("current_status", "")
@@ -7061,7 +7072,7 @@ class SkillExecutor:
                             reason = res.get("reason", "")
                             if res_name and new_value:
                                 for i, line in enumerate(lines):
-                                    if res_name in line and line.startswith("|"):
+                                    if _matches_status_row(line, res_name):
                                         parts = [p.strip() for p in line.split("|")]
                                         if len(parts) >= 4:
                                             parts[2] = f"**{new_value}**"
@@ -7080,7 +7091,7 @@ class SkillExecutor:
                             casualty_updated = False
 
                             for i, line in enumerate(lines):
-                                if unit_name in line and line.startswith("|"):
+                                if _matches_status_row(line, unit_name):
                                     parts = [p.strip() for p in line.split("|")]
                                     if len(parts) >= 4:
                                         if surviving_count:

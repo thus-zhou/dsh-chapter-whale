@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -151,13 +152,14 @@ def start_server() -> tuple[subprocess.Popen, str]:
     raise RuntimeError("静态服务器未就绪")
 
 
-def start_api_server() -> tuple[subprocess.Popen, str]:
+def start_api_server(author_token: str) -> tuple[subprocess.Popen, str]:
     """用真实 FastAPI create_app 起一个临时工作区，供跨 HTTP 验收使用。"""
     port = free_port()
     env = dict(
         os.environ,
         PORT=str(port),
         HOST="127.0.0.1",
+        CW_FIXTURE_AUTHOR_TOKEN=author_token,
         PYTHONPATH=str(ROOT / "backend") + os.pathsep + os.environ.get("PYTHONPATH", ""),
     )
     proc = subprocess.Popen(
@@ -1089,11 +1091,12 @@ def brief_adopt_preserves_draft(report: Report, browser: Browser, url: str) -> N
     context.close()
 
 
-def cross_http(report: Report, browser: Browser, url: str, api_url: str) -> None:
+def cross_http(report: Report, browser: Browser, url: str, api_url: str, author_token: str) -> None:
     """真实 FastAPI create_app + HttpTransport：books/snapshot/价格/成本。"""
     context = browser.new_context(viewport=VIEWPORT, device_scale_factor=1)
     page = context.new_page()
     page.on("pageerror", lambda error: report.page_errors.append(str(error)))
+    page.add_init_script("window.__fixtureAuthorToken = " + json.dumps(author_token))
     page.goto(f"{url}?api={quote(api_url, safe='')}", wait_until="load")
     wait_ready(page)
     state_now = state(page)
@@ -1214,13 +1217,11 @@ def node_tests(report: Report) -> dict:
     failed = int(fail_match.group(1)) if fail_match else 0
     if not passed and completed.returncode == 0:
         passed = len(re.findall(r"^ok \d+", output, re.M))
-    # CI runs the same node tests in a dedicated workflow step; a zero count here
-    # only means this interpreter could not parse the reporter output.
-    ok = completed.returncode == 0 and failed == 0 and (passed >= 24 or passed == 0)
+    ok = completed.returncode == 0 and failed == 0 and passed > 0
     report.record(
         "node-unit-tests",
         "unit",
-        "reducer、宿主通道与 HTTP 契约 25 项通过",
+        "reducer、宿主通道与 HTTP 契约测试实际执行且全部通过",
         {"passed": passed, "failed": failed, "exit": completed.returncode},
         ok,
         f"pass {passed} · fail {failed} · exit {completed.returncode}",
@@ -1239,8 +1240,9 @@ def main() -> int:
     server, url = start_server()
     api_server = None
     api_url = None
+    author_token = secrets.token_urlsafe(32)
     try:
-        api_server, api_url = start_api_server()
+        api_server, api_url = start_api_server(author_token)
     except Exception:
         report.record("api-fixture", "runner", "真实 FastAPI 夹具可启动", traceback.format_exc(), False, "api fixture failed")
         traceback.print_exc()
@@ -1266,7 +1268,7 @@ def main() -> int:
             book_switch_guard(report, browser, url)
             brief_adopt_preserves_draft(report, browser, url)
             if api_url:
-                cross_http(report, browser, url, api_url)
+                cross_http(report, browser, url, api_url, author_token)
             browser.close()
     except Exception:
         report.record("runner", "runner", "无异常", traceback.format_exc(), False, "runner exception")

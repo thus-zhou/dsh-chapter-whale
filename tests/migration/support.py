@@ -158,3 +158,16 @@ def assert_contract_keys(testcase: unittest.TestCase, payload: Dict[str, Any]) -
     testcase.assertIsInstance(payload["bookResults"], list)
     testcase.assertIsInstance(payload["unresolved"], list)
     testcase.assertIsInstance(payload["excludedByReason"], dict)
+
+
+def assert_owner_only(case: unittest.TestCase, path: Path) -> None:
+    if os.name != "nt":
+        import stat
+        case.assertEqual(0o600, stat.S_IMODE(path.stat().st_mode))
+        return
+    # Inspect the actual NTFS ACL, including inheritance and explicit ACEs.
+    command = ("$acl = [System.IO.File]::GetAccessControl($env:CW_TEST_ACL_FILE); "
+               "$acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)")
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                            capture_output=True, text=True, check=True, env={**os.environ, "CW_TEST_ACL_FILE": str(path)})
+    case.assertRegex(result.stdout.strip(), r"^D:P(?:AI)?\(A;;FA;;;OW\)$")

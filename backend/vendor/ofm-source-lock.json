@@ -8,6 +8,7 @@
     "remove embedded Gemini OAuth default client credentials; users must configure their own OAuth client"
   ],
   "files": {
+    "LICENSE": "4d5f97c83545b2159926df06d3210a266d2b7f900e27f7b3e8e576caf753e828",
     "package.json": "a749c87b783ecd8adf28d788ae11c61e0d6550d2aa8d8fe817d2dd08c54109c7",
     "packages/standalone/channels/business.mjs": "beebc27b26fe66ae372ad9653833f006d2b4454ca60a21c71a5ac5f7d76634c1",
     "packages/standalone/channels/contracts.mjs": "999c203ac49b2d77a4dcff750476f3977615ef208ffc3d4d073caea39c72dd33",
@@ -100,6 +101,8 @@
     "src/vault-anchor.js": "0ac4dfb79cc037af8a0c568eaa067bfac0402ac84030cb3ad709a7feaafae7f6",
     "src/vault-data.js": "c5d33a4607a8834615da00c32daa81899bb73f6096bc0a2b0b74f45ba4232f57",
     "src/vault.js": "9ee2cd231f9642883485787832ea82c6411c062ba276e70cc770cff3a464f186",
-    "vendor/channel-pack/qoder-auth-wasm.wasm": "6419471effa631519def7797d76d7ede38b9fcfa9a83c2148c8ef5d43355b43d"
+    "vendor/channel-pack/LICENSE": "0f62f49c7c75f82fe6d88eebfbdd1b647a89e42ab765ee470d0496af40ec0b25",
+    "vendor/channel-pack/qoder-auth-wasm.wasm": "6419471effa631519def7797d76d7ede38b9fcfa9a83c2148c8ef5d43355b43d",
+    "vendor/dsh-std/LICENSE": "196f323817adf2e74a6b2134221d3ef3ed96c1c29a7453fcf199d83313cb98fc"
   }
 }

@@ -1377,13 +1377,13 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
                 app.state.agent_v1_health = {"status": "degraded", "protocol": "model-gateway-v1",
                                              "reason": "model_gateway_unavailable"}
                 logging.getLogger(__name__).warning(
-                    "ModelGateway construction failed; Agent v1 uses the disconnected fallback",
+                    "ModelGateway construction failed; Agent v1 will stay unavailable",
                     exc_info=True,
                 )
-            app.state.agent_v1 = agent_v1.mount(
-                app, workspace=Path(db_path or DB_PATH).resolve().parent.parent, gateway=gateway,
-            )
             if gateway is not None:
+                app.state.agent_v1 = agent_v1.mount(
+                    app, workspace=Path(db_path or DB_PATH).resolve().parent.parent, gateway=gateway,
+                )
                 app.state.agent_v1_health = {"status": "ready", "protocol": "model-gateway-v1"}
         except Exception:  # noqa: BLE001 - the candidate switch must never break startup
             app.state.agent_v1_health = {"status": "unavailable", "protocol": "model-gateway-v1",

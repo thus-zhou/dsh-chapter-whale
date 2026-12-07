@@ -16,6 +16,7 @@ audit report).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -267,6 +268,66 @@ def _chapter_rows_by_key(gen_root: Path) -> Dict[Tuple[str, str], _ChapterRow]:
         if existing is None or existing.sha256 != visible.sha256:
             merged[key] = visible
     return merged
+
+
+def _table_signatures(database: Path, tables: Tuple[str, ...]) -> Dict[str, str]:
+    if not database.exists():
+        return {}
+    conn = legacy.connect_ro(database)
+    signatures = {}
+    try:
+        existing = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in sorted(existing.intersection(tables)):
+            digest = hashlib.sha256()
+            # Import timestamps and migration ownership vary between equivalent generations.
+            cols = [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')
+                    if row[1] not in ("created_at", "migration_id")]
+            columns = ", ".join('"' + col.replace('"', '""') + '"' for col in cols)
+            for row in conn.execute(f'SELECT {columns} FROM "{table}" ORDER BY {columns}'):
+                digest.update(json.dumps(list(row), ensure_ascii=True).encode() + b"\n")
+            signatures[table] = digest.hexdigest()
+    finally:
+        conn.close()
+    return signatures
+
+
+def _changed_nonchapter_state(current: Path, target: Path) -> List[str]:
+    changed = []
+    book_dbs = {path.relative_to(root) for root in (current, target)
+                for path in (root / "books").glob("*/book.sqlite3")}
+    for rel in [Path("workspace.sqlite3"), *sorted(book_dbs)]:
+        a, b = current / rel, target / rel
+        if (a.is_file() and b.is_file() and not any(Path(str(p) + "-wal").exists() for p in (a, b))
+                and sha256_file(a) == sha256_file(b)):
+            continue
+        tables = (("books", "book_aliases", "book_paths", "jobs", "accounts", "costs", "publication_receipts")
+                  if rel.name == "workspace.sqlite3"
+                  else ("resources", "facts", "drafts", "annotations", "legacy_databases"))
+        try:
+            left, right = _table_signatures(a, tables), _table_signatures(b, tables)
+        except (sqlite3.Error, legacy.LegacyReadError, ValueError, OSError, TypeError) as exc:
+            raise Conflict("cannot verify rollback database", details={"path": rel.as_posix()}) from exc
+        changed.extend(f"{rel.as_posix()}:{t}" for t in sorted(left.keys() | right.keys())
+                       if left.get(t) != right.get(t))
+
+    def resources(root: Path):
+        files = {}
+        for base in [root, *(root / "books").glob("*")]:
+            if base.is_symlink():
+                raise Conflict("cannot verify linked rollback book")
+            for folder in ("大纲", "设定", "设定集", ".webnovel"):
+                directory = base / folder
+                if directory.is_symlink():
+                    raise Conflict("cannot verify linked rollback resource")
+                for item in legacy.walk_files(directory):
+                    if item.is_symlink:
+                        raise Conflict("cannot verify linked rollback resource")
+                    files[item.path.relative_to(root).as_posix()] = sha256_file(item.path)
+        return files
+
+    left, right = resources(current), resources(target)
+    changed.extend(k for k in sorted(left.keys() | right.keys()) if left.get(k) != right.get(k))
+    return changed
 
 
 def _unmerged_chapters(current_root: Path, target_root: Path) -> List[Dict[str, Any]]:
@@ -544,6 +605,10 @@ class GenerationManager:
         target_generation = self._rollback_target(str(target))
         current_generation = validate_generation_id(str(current["generation"]))
         current_root = self.generations / current_generation
+        state_changes = _changed_nonchapter_state(current_root, target_generation.root)
+        if state_changes:
+            raise Conflict("rollback needs an explicit merge of changed data",
+                           details={"target": target_generation.generation_id, "unmergedState": state_changes})
         unmerged = _unmerged_chapters(current_root, target_generation.root)
         export_receipt: Optional[Dict[str, Any]] = None
         if unmerged:

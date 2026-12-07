@@ -70,7 +70,12 @@ class LoopTests(unittest.TestCase):
         self.assertFalse(target.exists())
         pending = self.approvals.pending("author:local")
         self.assertIsNotNone(pending)
-        decision = self.approvals.decide(pending["approvalId"], decision="allow", nonce=pending["nonce"])
+        self.assertNotIn("nonce", pending)
+        events = self.journal.events_after(self.session["sessionId"], 0, 500)
+        card = next(e["payload"]["approval"] for e in events if e["type"] == "approval.required")
+        self.assertNotIn("nonce", card)
+        nonce = self.approvals.get(pending["approvalId"])["nonce"]
+        decision = self.approvals.decide(pending["approvalId"], decision="allow", nonce=nonce)
         self.assertEqual("allow", decision["decision"])
         self.grants.add(subject="author:local", tool_pattern="fs.write", risk_ceiling=1,
                         scope={"workspaceId": "ws_1", "bookId": "bk_1", "rootIds": [str(self.book_dir)]},

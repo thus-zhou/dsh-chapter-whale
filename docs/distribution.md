@@ -64,12 +64,12 @@
 0.6.0 起按路线 A 定案，细节见 `docs/license-decision.md` 与 `docs/license-inventory.md`：
 
 1. **已定**：发行包整体按 GPL-3.0-only 声明（`package.json` 的 `license`、`market/losebird-entry.json`），自有代码的 MIT 通过 `LICENSES/MIT-chapter-whale.txt` 与 README「许可证与第三方组件」一节说明；`THIRD_PARTY_NOTICES.md` 文首写明组合分发范围。
-2. **已定**：对应源码随包提供全量 `backend/webnovel-writer/` 与可复现的重建命令（见 `LICENSES/README.md`、`docs/license-decision.md` §9），不再依赖 Release 页单独归档。
-3. **未定**：`backend/vendor/our-free-model-source` 的上游仓库 URL 与版本号仍只有维护者说明，需补书面来源后才能对外声称已核实。
+2. **已定**：对应源码随包提供全量 `backend/webnovel-writer/` 与可复现的重建命令（见 `LICENSES/README.md`、`docs/license-decision.md` §6），不再依赖 Release 页单独归档。
+3. **已记录来源**：`backend/vendor/ofm-source-lock.json` 记录上游 URL、revision 和本地文件哈希。上游构建闭环另见 PR6 的 F19。
 4. **未定**：`fanqie_auto_publish` 的版权行（是否补「Copyright (c) 2026 novel-helper contributors」）。
 5. **已定**：市场条目许可字段统一为 `GPL-3.0-only`，与第 1 条一致。
 
-在 3、4 有结论前，发行仍按现状：不删除任何许可文本，不声称「许可已全部核实」。
+权属与发行门禁仍待核验：不删除任何许可文本，不声称「许可已全部核实」。
 
 ## 7. 组装完整发行包
 

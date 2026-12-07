@@ -120,7 +120,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual("needs_author_grant", slot["state"])
         # The author approves; the resumed run completes and the next tick
         # must close the waiting slot instead of leaving it failed forever.
-        self.app.decide_approval(pending["approvalId"], decision="allow", nonce=pending["nonce"])
+        self.app.decide_approval(pending["approvalId"], decision="allow", author_channel=True)
         JobRunner(self.app).tick()
         self.assertEqual("done", self.app.jobs.slot(slot["slot_id"])["state"])
 

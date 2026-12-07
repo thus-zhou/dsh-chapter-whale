@@ -78,9 +78,9 @@ class PolicyTests(unittest.TestCase):
 
     def test_approval_nonce_is_one_time(self):
         card = self.approvals.request(subject="author:local", tool=tool(), scope=self.scope, constraints={})
-        self.approvals.decide(card["approvalId"], decision="allow", nonce=card["nonce"])
+        self.approvals.decide(card["approvalId"], decision="allow", nonce=self.approvals.get(card["approvalId"])["nonce"])
         with self.assertRaises(Exception):
-            self.approvals.decide(card["approvalId"], decision="allow", nonce=card["nonce"])
+            self.approvals.decide(card["approvalId"], decision="allow", nonce=self.approvals.get(card["approvalId"])["nonce"])
 
 
 if __name__ == "__main__":

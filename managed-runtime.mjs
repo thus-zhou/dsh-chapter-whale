@@ -25,6 +25,7 @@ export function expectedManagerRelease() {
     files.filter(n => /^backend\/integration\/[^/]+\.mjs$/.test(n)).sort(),
     ['backend/vendor/ofm-source-lock.json'],
     ['ai_service.py', 'skill_executor.py'].map(n => `backend/webnovel-writer/backend/services/${n}`),
+    files.filter(n => /^backend\/cw_[^/]+\/.*\.py$/.test(n)).sort(),
   ];
   const digest = createHash('sha256');
   for (const name of groups.flat()) {
@@ -159,6 +160,15 @@ export async function extractPackage(archive, destination) {
 export async function verifyInstalled(rootDir, manifest, names) {
   const { readFile: read } = await import('node:fs/promises');
   const result = { checked: 0, missing: [], mismatched: [] };
+  // The host imports the bridge from the installed npm package.
+  const bridge = 'packages/host-dsh/dist/index.js';
+  try {
+    const actual = createHash('sha256').update(await read(join(PACKAGE_ROOT, bridge))).digest('hex');
+    result.checked += 1;
+    if (actual !== manifest.files?.[bridge]) result.mismatched.push(bridge);
+  } catch {
+    result.missing.push(bridge);
+  }
   for (const [name, hash] of Object.entries(manifest.files || {})) {
     if (!names.some((prefix) => name.startsWith(`backend/${prefix}/`))) continue;
     const path = join(rootDir, name.slice('backend/'.length));
@@ -365,7 +375,7 @@ async function prepareDarwinManaged(config, manifest, codeRoot, codeFiles) {
     && existsSync(config.python)
     && existsSync(config.entry);
   if (sameCandidate) {
-    const spot = await verifyInstalled(config.rootDir, manifest, ['manager', 'integration']);
+    const spot = await verifyInstalled(config.rootDir, manifest, ['manager', 'integration', ...CODE_TREES.filter(n => n.startsWith('cw_'))]);
     if (spot.missing.length || spot.mismatched.length) {
       config.entryExists = false;
       throw new Error('已安装的后端与发行清单不一致，请重新安装完整发行包。');
@@ -458,7 +468,7 @@ export async function prepareManaged(config) {
     const sameCandidate = installed?.buildId === manifest.buildId
       && (installed?.runtimeBuildId ?? installed?.buildId) === expectedRuntimeBuildId;
     if (sameCandidate && existsSync(config.python) && existsSync(config.entry)) {
-      const spot = await verifyInstalled(config.rootDir, manifest, ['manager', 'integration']);
+      const spot = await verifyInstalled(config.rootDir, manifest, ['manager', 'integration', ...CODE_TREES.filter(n => n.startsWith('cw_'))]);
       if (spot.missing.length || spot.mismatched.length) {
         config.entryExists = false;
         throw new Error('已安装的后端与发行清单不一致，请重新安装完整发行包。');

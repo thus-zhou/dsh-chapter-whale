@@ -444,6 +444,7 @@ class AIService:
                         return {
                             "content": message.get("content") or "",
                             "tool_calls": tool_calls,
+                            "usage": data.get("usage"),
                         }
             except ToolsUnsupportedError:
                 raise

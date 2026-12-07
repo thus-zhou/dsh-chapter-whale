@@ -67,6 +67,8 @@ class ScryptFileCodec(_KeyedStreamCodec):
     """
 
     def __init__(self, path: str | Path) -> None:
+        if os.name == "nt":
+            raise CapabilityUnavailable("ScryptFileCodec requires POSIX file permissions")
         self.path = Path(path)
         state = self._load_or_create()
         try:

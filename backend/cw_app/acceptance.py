@@ -98,7 +98,8 @@ def phase1(tmp: str) -> List[Dict[str, Any]]:
             expected="state=inventory")
     backup = _migrate_cli("backup", "--workspace", str(ws), "--destination", str(backup_dir))
     _record(checks, "backup completes with manifest",
-            lambda: backup["exit"] == 0 and (backup_dir / "backup-manifest.json").exists(),
+            lambda: backup["exit"] == 0 and backup["result"]["state"] == "backup-complete"
+                    and (backup_dir / "backup-manifest.json").exists(),
             expected="backup-manifest.json")
     shadow = _migrate_cli("shadow", "--workspace", str(ws), "--destination", str(shadow_dir))
     _record(checks, "shadow migration completes",
@@ -170,9 +171,10 @@ def phase3(tmp: str) -> List[Dict[str, Any]]:
         _record(checks, "write without grant asks the author",
                 lambda: result["state"] == "awaiting_approval", expected="awaiting_approval")
         pending = app.approvals.pending("author:local")
-        _record(checks, "approval card carries nonce", lambda: bool(pending and pending["nonce"]))
+        _record(checks, "approval card keeps the server nonce private",
+                lambda: bool(result.get("approval")) and "nonce" not in result["approval"])
         if pending:
-            app.decide_approval(pending["approvalId"], decision="allow", nonce=pending["nonce"])
+            app.decide_approval(pending["approvalId"], decision="allow", author_channel=True)
         run = app.store.run(result["runId"])
         _record(checks, "approved run completes", lambda: run["state"] == "completed")
         _record(checks, "tool effect really happened", lambda: target.exists())

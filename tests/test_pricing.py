@@ -23,6 +23,7 @@ from cw_core.sessions.journal import SessionJournal  # noqa: E402
 class PricingTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "workspace.sqlite3"
         self.db = WorkspaceDatabase(self.path)
         self.clock = FixedClock()
@@ -32,7 +33,6 @@ class PricingTests(unittest.TestCase):
 
     def tearDown(self):
         self.db.close()
-        self.tmp.cleanup()
 
     def _price(self, **overrides):
         rate = {"currency": "CNY", "input": "2", "output": "8", "cacheRead": "0.5", "cacheWrite": "4"}

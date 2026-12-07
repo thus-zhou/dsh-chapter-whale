@@ -108,7 +108,7 @@ GNU 的判定标准（引文来自 https://www.gnu.org/licenses/gpl-faq.en.html#
 
 | 对应源码组成 | 位置 | 作用 |
 | --- | --- | --- |
-| 插件与后端源码（含 GPL 写作器全量源码） | 仓库 `https://github.com/thus-zhou/dsh-chapter-whale`，tag `v0.6.0` | 运行时包内 `backend/` 的全部字节来源 |
+| 插件与后端源码（含 GPL 写作器全量源码） | 仓库 `https://github.com/thus-zhou/dsh-chapter-whale`，与目标发行包对应的 Release tag | 运行时包内 `backend/` 的全部字节来源 |
 | 运行时组装脚本 | `scripts/build-runtime.py`（`:69-102` 主流程；`:107-109` `--manifest-only`） | 下载并校验 CPython、按锁装依赖、装 Chromium、生成清单 |
 | 发行包组装脚本 | `scripts/pack-bundle.py` | 按清单复制 + `npm pack`，产物即完整包 |
 | Python 依赖锁定 | `requirements-runtime.lock`（35 行 `name==version --hash=sha256:…`） | `build-runtime.py:85-88` 以 `--require-hashes` 安装，保证与发行包一致 |
@@ -122,7 +122,8 @@ GNU 的判定标准（引文来自 https://www.gnu.org/licenses/gpl-faq.en.html#
 # 1. 取对应源码（与发行包同 tag）
 git clone https://github.com/thus-zhou/dsh-chapter-whale.git
 Set-Location dsh-chapter-whale
-git checkout v0.6.0
+$releaseTag = Read-Host "输入目标发行包的 GitHub Release tag"
+git checkout --detach "refs/tags/$releaseTag"
 
 # 2. 复现 Node 侧（安装器依赖，与 package-lock.json 一致）
 npm ci
@@ -135,7 +136,7 @@ python scripts/build-runtime.py           # 下载 CPython 3.13.17 + 按 require
 python scripts/pack-bundle.py             # 产物：.tmp/bundle/dsh-chapter-whale-runtime-win32-x64-<version>.tgz
 ```
 
-校验：重建后 `runtime-manifest.json` 的 `buildId` 应与发行包一致（当前 0.4.2 运行时为 `79a1db4ee1f940169ef80b58c7b3a4f6317947939caf8955575f85c70bef0e0f`）；不一致说明依赖或浏览器版本漂移，不得对外发布。
+对照目标发行包内清单，逐项校验文件哈希及 buildId。PR #7 尚在修复，仓内旧清单只记录历史基线（runtime 0.7.0，buildId `cfcbcfc17156a69d80a7b40f71eef407ca95e503812b60c27f645ea460ac4076`）。冻结后的候选需要独立重建与验证。GPL 写作器随包提供 Python 源码。OFM 的本地校验依据 revision 与分发字节的哈希锁，可复现构建及上游验收仍待取证。
 
 ## 7. 修改说明（GPLv3 §4/§5）
 
@@ -172,27 +173,27 @@ python scripts/pack-bundle.py             # 产物：.tmp/bundle/dsh-chapter-wha
 | 场景 | 放行条件 | 当前状态 |
 | --- | --- | --- |
 | 本地修复、内部候选验证 | 无需额外条件（不对外分发） | **放行** |
-| 内测分发（受控对象、非公开） | 随包带 `LICENSES/`、`THIRD_PARTY_NOTICES.md`；告知 GPLv3 与源码位置 | **放行**（需先完成 §10 的必做项 1–2） |
-| npm 发布插件包（源码形态） | `package.json` 的 `license` 改为 `GPL-3.0-only`；`files` 增加 `LICENSES/`；README 许可章节就位 | **未放行**（等字段变更，见 §11） |
+| 内测分发（受控对象、非公开） | 随包带 `LICENSES/`、`THIRD_PARTY_NOTICES.md`；告知 GPLv3 与源码位置 | 需核对候选包实物及源码指针 |
+| npm 发布插件包（源码形态） | `package.json` 的 `license` 改为 `GPL-3.0-only`；`files` 增加 `LICENSES/`；README 许可章节就位 | 许可字段及白名单已就位。候选发行仍待冻结与验证。 |
 | GitHub Release 完整运行包（公开二进制） | 上述 + 发行 tag 与源码可获取 + `runtime-manifest.json` buildId 与包一致 + 待核验项（H1–H4）在 notices 中有明确披露 | **未放行** |
 | 插件市场分发（losebird 等） | 上述 + 市场条款允许 GPLv3 组件 + 市场元数据 license 与实际一致（`market/losebird-entry.json:24`） | **未放行**（市场条款需人工确认） |
 | 二次开发/下游再分发 | 下游自动获得上游 GPLv3 授权（§10），须保留 `LICENSES/` 与修改说明 | 放行（由下游自行承担合规） |
 
-阻塞项只有三类：①`package.json` 字段与 `files` 白名单（主 agent 统一改）；②市场条款确认；③H1–H4 的浏览器/FFmpeg 声明披露。功能与源码侧没有阻塞。
+发行前仍需核对候选包字节、平台门禁、市场条款与 H1–H4 的证据。
 
 ## 10. 必做项与待核验
 
 必做（发布前）：
 
-1. `package.json` 增加 `files` 项 `"LICENSES/"`，否则 npm 包不含 GPLv3 全文（GPLv3 §5(a) 不满足）。
+1. 当前 `package.json` 已声明 GPL-3.0-only 并包含 `LICENSES/`。发行时检查打包产物中确有许可全文。
 2. 发行说明与 README 指向 `docs/license-decision.md` 的源码获取段（§6）。
 3. 每个公开 Release 的 tag 必须与发行包 `runtime-manifest.json` 的版本一致，且 tag 内包含本文件。
 
 待核验（详见 `docs/license-inventory.md` §3）：D1 `backend/fanqie_auto_publish` 的权利归属；H1 Chromium 第三方许可文本；H2 FFmpeg 构建是否含 GPL 组件；H3 WinLDD；H4 Playwright 内嵌 `node.exe`。前四项未闭环前，发行说明只能按“已知信息 + 明确披露”表述，不得声称已核对全部第三方条款。
 
-## 11. package.json 变更建议
+## 11. package.json 历史决策（字段已落实）
 
-| 字段 | 现值 | 建议值 | 理由 |
+| 字段 | 调整前 | 已采纳值 | 理由 |
 | --- | --- | --- | --- |
 | `license` | `SEE LICENSE IN THIRD_PARTY_NOTICES.md`（`package.json:7`） | `GPL-3.0-only` | 发行包按 §4 构成 GPLv3 组合作品，SPDX 标识是唯一能被 npm、市场与合规扫描器正确解析的写法；`SEE LICENSE IN …` 不是 SPDX 表达式，工具链会当作未知许可，市场审核也常直接拒绝 |
 | `files` | 无 `LICENSES/`（`package.json:44-63`） | 追加 `"LICENSES/"` | 保证 GPLv3 全文与 MIT 文本随 npm 包分发（GPLv3 §5(a)） |

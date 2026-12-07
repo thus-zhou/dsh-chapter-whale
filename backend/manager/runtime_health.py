@@ -15,6 +15,8 @@ def release_id():
         *sorted((root/'manager/static').glob('*.*')),root/'fanqie_auto_publish/publish.py',root/'fanqie_auto_publish/publication_safety.py',
         *sorted((root/'integration').glob('*.mjs')),root/'vendor/ofm-source-lock.json',
         *(root/'webnovel-writer/backend/services'/name for name in ('ai_service.py','skill_executor.py'))]
+    for tree in sorted(root.glob("cw_*")):
+        paths.extend(sorted(tree.rglob("*.py"), key=lambda p: p.as_posix()))
     digest=hashlib.sha256()
     for path in paths:
         if path.is_file() and not path.name.startswith('test_'):

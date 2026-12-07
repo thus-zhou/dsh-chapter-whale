@@ -195,6 +195,11 @@ class AdapterTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         path = Path(tmp.name) / "secrets.key"
+        if os.name == "nt":
+            with self.assertRaises(CapabilityUnavailable):
+                ScryptFileCodec(path)
+            self.assertFalse(path.exists())
+            return
         codec = ScryptFileCodec(path)
         self.assertEqual(0o600, stat.S_IMODE(path.stat().st_mode))
         cipher, nonce = codec.protect(b"payload")

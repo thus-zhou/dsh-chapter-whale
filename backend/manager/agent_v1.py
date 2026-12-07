@@ -11,12 +11,13 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from cw_adapters.models.usage_normalize import dsh_split_usage, openai_usage
 from cw_core.errors import CapabilityUnavailable
 from cw_core.ports.model import ModelEvent, ModelRequest
 
 
 class GatewayModelPort:
-    """ModelPort over the existing ModelGateway (text-only, usage unknown)."""
+    """Adapt gateway responses to native tool and normalized usage events."""
 
     def __init__(self, gateway, role: str = "B") -> None:
         self.gateway = gateway
@@ -52,7 +53,7 @@ class GatewayModelPort:
                 response = self.gateway.invoke_with_tools_sync(
                     self.role, request.messages, tools=request.tools, **params)
             else:
-                response = self.gateway.invoke_sync(self.role, request.messages, **params)
+                response = self.gateway.invoke_sync(self.role, request.messages, return_response=True, **params)
         except Exception as exc:  # noqa: BLE001 - mapped to a typed event
             yield ModelEvent("error", error=str(exc))
             return
@@ -78,11 +79,15 @@ class GatewayModelPort:
                 "name": call.get("name") or call.get("toolId") or "",
                 "arguments": arguments,
             })
-        yield ModelEvent("usage", usage=reported_usage or {
-            "uncachedInput": None, "cacheRead": None, "cacheWrite": None,
-            "outputTotal": None, "reasoning": None, "reasoningIncludedInOutput": None,
-            "source": "unknown",
-        })
+        if isinstance(reported_usage, dict):
+            if "prompt_tokens" in reported_usage or "completion_tokens" in reported_usage:
+                usage = openai_usage(reported_usage)
+            elif "uncachedInput" in reported_usage or "outputTotal" in reported_usage:
+                usage = reported_usage
+            else:
+                usage = dsh_split_usage(reported_usage)
+            if usage.get("source") != "unknown":
+                yield ModelEvent("usage", usage=usage)
         yield ModelEvent("final", finish_reason="tool_calls" if raw_calls else "stop")
 
 
@@ -94,11 +99,12 @@ def mount(app, *, workspace: Path, db_path: Optional[Path] = None, gateway=None)
     from cw_adapters.api.server import create_app
     from cw_app.bootstrap import Application
 
-    model = GatewayModelPort(gateway) if gateway is not None else None
-    application = Application(workspace, model=model)
     token = os.environ.get("CW_AUTHOR_TOKEN") or None
     if not token:
         raise RuntimeError("CW_AUTHOR_TOKEN is required when CW_AGENT_V1 is enabled")
+    if gateway is None:
+        raise CapabilityUnavailable("Agent v1 requires a connected model gateway")
+    application = Application(workspace, model=GatewayModelPort(gateway))
     sub = create_app(application, author_token=token, prefix="")
     app.mount("/api/v1", sub)
     try:

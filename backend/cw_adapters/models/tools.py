@@ -75,10 +75,13 @@ def _costs(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
         raise Forbidden("cost.query requires a book-bound session")
     if args.get("bookId") and args["bookId"] != book_id:
         raise Forbidden("cost.query cannot read another book's ledger")
-    return ledger.costs(book_id=book_id, chapter_id=args.get("chapterId"),
-                        from_utc=args.get("fromUtc"), to_utc=args.get("toUtc"),
-                        group_by=args.get("groupBy") or "day", limit=int(args.get("limit") or 500),
-                        cursor=args.get("cursor"))
+    report = ledger.costs(book_id=book_id, chapter_id=args.get("chapterId"),
+                          from_utc=args.get("fromUtc"), to_utc=args.get("toUtc"),
+                          group_by=args.get("groupBy") or "day", limit=int(args.get("limit") or 500),
+                          cursor=args.get("cursor"))
+    # Unmatched invoice lines belong to the author's workspace-level report.
+    report.pop("pendingAttribution", None)
+    return report
 
 
 def _config(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:

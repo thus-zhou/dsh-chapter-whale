@@ -25,8 +25,7 @@ class RuntimeWave2Tests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
 
-    def tearDown(self):
-        self.tmp.cleanup()
+        self.addCleanup(self.tmp.cleanup)
 
     def app(self, model=None):
         application = Application(self.tmp.name, model=model)

@@ -461,6 +461,9 @@ class Application:
             kind = event.get("type")
             if kind == "approval.required":
                 approval = payload.get("approval") or {}
+                # Old journal rows may contain the server challenge. Redact even
+                # if the approval record can no longer be resolved.
+                event = {**event, "payload": {**payload, "approval": {k: v for k, v in approval.items() if k != "nonce"}}}
                 approval_id = approval.get("approvalId")
                 if approval_id:
                     try:

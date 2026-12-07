@@ -60,7 +60,7 @@ class CutoverTests(unittest.TestCase):
         gen = self.manager.prepare(name)
         (gen.root / "workspace.sqlite3").write_bytes(b"sqlite-placeholder")
         (gen.root / "books" / "bk_1" / "正文").mkdir(parents=True)
-        (gen.root / "books" / "bk_1" / "正文" / "0001.md").write_text(chapter, encoding="utf-8")
+        (gen.root / "books" / "bk_1" / "正文" / "0001.md").write_bytes(chapter.encode("utf-8"))
         _write_verify_marker(gen.root)
         return gen
 
@@ -191,6 +191,33 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual("G1", resolved.generation_id)
         self.assertEqual(generations / "G1", resolved.root)
         self.assertEqual("G1", self.manager.resolve().generation_id)
+
+    def test_rollback_preserves_changed_outline_facts_and_workspace_rows(self):
+        self._generation("G1")
+        gen = self._generation("G2")
+        for name in ("G1", "G2"):
+            root = resolve_generation(self.ws, name).root
+            dbpath = root / "workspace.sqlite3"
+            dbpath.unlink()  # replace the fixture's placeholder with a real database
+            for path, table in [(dbpath, "jobs"), (root / "books/bk_1/book.sqlite3", "facts")]:
+                conn = sqlite3.connect(path)
+                try:
+                    conn.execute(f"CREATE TABLE {table}(value TEXT)")
+                    conn.execute(f"INSERT INTO {table} VALUES (?)", (name,))
+                    conn.commit()
+                finally:
+                    conn.close()
+            _write_verify_marker(root)
+        self.manager.switch("G1")
+        self.manager.switch("G2")
+        outline = gen.root / "books/bk_1/大纲/outline.md"
+        outline.parent.mkdir()
+        outline.write_text("changed", encoding="utf-8")
+        with self.assertRaises(Conflict) as caught:
+            self.manager.rollback(export_unmerged=True)
+        self.assertCountEqual(["workspace.sqlite3:jobs", "books/bk_1/book.sqlite3:facts",
+                               "books/bk_1/大纲/outline.md"], caught.exception.details["unmergedState"])
+        self.assertEqual("G2", self.manager.require_current()["generation"])
 
     def test_rollback_returns_previous_generation(self):
         self._generation("G1")

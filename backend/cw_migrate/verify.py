@@ -126,6 +126,7 @@ def _verify_backup(
     except backup.BackupError as exc:
         failures.append(_failure("manifest_invalid", backup_dir / backup.MANIFEST_NAME, str(exc)))
         return failures, book_rows, detail
+    failures.extend(backup.completeness_issues(manifest))
     detail["manifestHash"] = manifest.get("manifestHash")
     detail["fromFingerprint"] = manifest.get("fromFingerprint")
     detail["migrationId"] = manifest.get("migrationId")
@@ -287,7 +288,17 @@ def _verify_shadow(workspace: Path, destination: Path) -> Tuple[List[Dict[str, A
     except legacy.LegacyReadError as exc:
         failures.append(_failure("shadow_workspace_database_unreadable", workspace_db, exc.message))
         return failures, book_rows, detail
+    plan = inventory.build_plan(workspace)
     try:
+        for key, _, path, payload, _ in shadow._receipt_sources(plan):
+            if not isinstance(payload, dict):
+                failures.append(_failure("invalid_publication_receipt", path, key))
+                continue
+            row = wdb.execute("SELECT payload_json, source_digest FROM publication_receipts WHERE receipt_key=?",
+                              (key,)).fetchone()
+            expected = shadow.canonical_json(payload)
+            if row is None or row[0] != expected or row[1] != shadow.sha256_text(expected):
+                failures.append(_failure("receipt_not_migrated", path, key))
         books = [dict(row) for row in wdb.execute("SELECT book_id, legacy_project_id, root, source FROM books ORDER BY book_id")]
         integrity = legacy.integrity(wdb)
         if integrity.get("integrity") != "ok":
@@ -306,7 +317,6 @@ def _verify_shadow(workspace: Path, destination: Path) -> Tuple[List[Dict[str, A
     finally:
         wdb.close()
 
-    plan = inventory.build_plan(workspace)
     if manifest_path.is_file():
         manifest_doc = legacy.try_read_json(manifest_path) or {}
         manifest_generation = str(manifest_doc.get("generation") or "")

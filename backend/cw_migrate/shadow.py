@@ -253,12 +253,7 @@ def _put_object(objects_root: Path, data: bytes, *, sensitive: bool = False) -> 
     rel = f"objects/{digest[:2]}/{digest}"
     target = objects_root.parent / rel
     mode = 0o600 if sensitive else 0o644
-    if target.is_file() and target.stat().st_size == len(data):
-        if sensitive:
-            try:
-                os.chmod(target, mode)
-            except OSError:
-                pass
+    if not sensitive and target.is_file() and target.stat().st_size == len(data):
         return digest, rel
     atomic_write_bytes(target, data, mode=mode)
     if sensitive:
@@ -683,98 +678,48 @@ def _import_costs(wdb: Database, plan: inventory.Plan) -> Dict[str, Any]:
     return {"imported": imported, "unattributed": unattributed}
 
 
+def _receipt_sources(plan: inventory.Plan):
+    """Enumerate source keys independently of which rows made it into SQLite."""
+    for report in legacy.read_publication(plan.workspace)["receipts"]:
+        payload = report["payload"]
+        yield "report:" + report["name"], "report", Path(report["path"]), payload, None
+
+    manifest_path = plan.workspace / legacy.MANIFEST_RELATIVE
+    if manifest_path.is_file():
+        manifest = legacy.try_read_json(manifest_path)
+        books = manifest.get("books", {}) if manifest is not None else None
+        if not isinstance(books, dict):
+            yield "manifest:", "manifest", manifest_path, None, None
+        else:
+            for key, payload in books.items():
+                yield "manifest:" + key, "manifest", manifest_path, payload, None
+
+    for book in plan.books:
+        for kind in ("writer_receipts", "platform_binding"):
+            path = book.path / ".webnovel" / (kind + ".json")
+            if path.is_file():
+                yield kind + ":" + book.book_id, kind, path, legacy.try_read_json(path), book
+
+
 def _import_receipts(wdb: Database, plan: inventory.Plan) -> Dict[str, Any]:
     imported = 0
     with wdb.tx():
-        publication = legacy.read_publication(plan.workspace)
-        for receipt in publication.get("receipts") or []:
-            payload = receipt.get("payload")
+        for key, kind, path, payload, book in _receipt_sources(plan):
             if not isinstance(payload, dict):
+                code = "manifest_books_not_object" if key == "manifest:" else "invalid_publication_receipt"
+                wdb.execute("INSERT OR IGNORE INTO unresolved(code, path, detail) VALUES (?,?,?)",
+                            (code, str(path), key))
                 continue
-            book = _match_book(plan, payload.get("project"))
-            account = payload.get("account")
+            book = book or _match_book(plan, payload.get("project"))
             body = canonical_json(payload)
-            digest = sha256_text(body)
             wdb.execute(
                 "INSERT INTO publication_receipts(receipt_key, book_id, account, kind, payload_json, source_digest) "
                 "VALUES (?,?,?,?,?,?) ON CONFLICT(receipt_key) DO UPDATE SET book_id=excluded.book_id, "
                 "account=excluded.account, payload_json=excluded.payload_json, source_digest=excluded.source_digest",
-                (
-                    f"report:{receipt.get('name')}",
-                    book.book_id if book else None,
-                    str(account) if account else None,
-                    "report",
-                    body,
-                    digest,
-                ),
+                (key, book.book_id if book else None, str(payload.get("account") or "") or None,
+                 kind, body, sha256_text(body)),
             )
             imported += 1
-        manifest = legacy.try_read_json(plan.workspace / legacy.MANIFEST_RELATIVE) or {}
-        books_doc = manifest.get("books") if isinstance(manifest, dict) else None
-        if books_doc is None:
-            books_doc = {}
-        if not isinstance(books_doc, dict):
-            # A corrupt or malicious manifest.json must not abort the whole
-            # generation after other steps were journalled done: record the
-            # shape problem and keep importing everything else.
-            wdb.execute(
-                "INSERT OR IGNORE INTO unresolved(code, path, detail) VALUES (?,?,?)",
-                (
-                    "manifest_books_not_object",
-                    str(plan.workspace / legacy.MANIFEST_RELATIVE),
-                    type(books_doc).__name__,
-                ),
-            )
-            books_doc = {}
-        for key, record in books_doc.items():
-            body = canonical_json(record)
-            digest = sha256_text(body)
-            project = record.get("project") if isinstance(record, dict) else None
-            book = _match_book(plan, project)
-            wdb.execute(
-                "INSERT INTO publication_receipts(receipt_key, book_id, account, kind, payload_json, source_digest) "
-                "VALUES (?,?,?,?,?,?) ON CONFLICT(receipt_key) DO UPDATE SET book_id=excluded.book_id, "
-                "payload_json=excluded.payload_json, source_digest=excluded.source_digest",
-                (
-                    f"manifest:{key}",
-                    book.book_id if book else None,
-                    (record.get("account") if isinstance(record, dict) else None),
-                    "manifest",
-                    body,
-                    digest,
-                ),
-            )
-            imported += 1
-        for book in plan.books:
-            receipts_path = book.path / ".webnovel" / "writer_receipts.json"
-            doc = legacy.try_read_json(receipts_path)
-            if not doc:
-                continue
-            body = canonical_json(doc)
-            wdb.execute(
-                "INSERT INTO publication_receipts(receipt_key, book_id, account, kind, payload_json, source_digest) "
-                "VALUES (?,?,?,?,?,?) ON CONFLICT(receipt_key) DO UPDATE SET payload_json=excluded.payload_json, "
-                "source_digest=excluded.source_digest",
-                (f"writer_receipts:{book.book_id}", book.book_id, None, "writer_receipts", body, sha256_text(body)),
-            )
-            imported += 1
-            binding = legacy.try_read_json(book.path / ".webnovel" / "platform_binding.json")
-            if binding:
-                bound = canonical_json(binding)
-                wdb.execute(
-                    "INSERT INTO publication_receipts(receipt_key, book_id, account, kind, payload_json, source_digest) "
-                    "VALUES (?,?,?,?,?,?) ON CONFLICT(receipt_key) DO UPDATE SET payload_json=excluded.payload_json, "
-                    "source_digest=excluded.source_digest",
-                    (
-                        f"platform_binding:{book.book_id}",
-                        book.book_id,
-                        str(binding.get("account") or "") or None,
-                        "platform_binding",
-                        bound,
-                        sha256_text(bound),
-                    ),
-                )
-                imported += 1
     return {"imported": imported}
 
 
@@ -1042,6 +987,12 @@ def run_shadow(
             detail = _import_receipts(wdb, plan)
             with wdb.tx():
                 _journal(wdb, migration_id, "receipts", "done", "receipts", detail)
+
+        if wdb.scalar("SELECT COUNT(*) FROM unresolved WHERE code IN (?,?)",
+                      ("invalid_publication_receipt", "manifest_books_not_object")):
+            atomic_write_json(gen_root / "generation.json", {"generationId": generation, "state": "shadow-partial"})
+            result = _result_from_db(plan, gen_root, migration_id, "shadow-partial", generation=generation)
+            return normalize_result(result), {"shadow": result["shadow"]}
 
         if not _step_done(wdb, migration_id, "pointer"):
             fresh = inventory.build_plan(workspace_path)

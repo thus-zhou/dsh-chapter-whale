@@ -18,6 +18,7 @@ if (widthInput instanceof HTMLInputElement) widthInput.value = String(initialWid
 const transport = apiBase
   ? new HttpTransport({
       baseUrl: apiBase,
+      tokenProvider: () => window.__fixtureAuthorToken,
       reconnectBaseMs: 100,
       reconnectMaxMs: 800,
     })

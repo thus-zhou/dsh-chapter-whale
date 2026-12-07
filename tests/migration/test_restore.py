@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.migration.support import assert_owner_only
 from tests.migration.support import database_counts, fixture, find_entry
 
 from cw_migrate import backup
@@ -128,7 +129,7 @@ class RestoreDrillTests(unittest.TestCase):
                 result, _map = run_restore(backup_dir, Path(tmp) / "restore")
                 self.assertEqual("restore-verified", result["state"])
                 account = next((Path(tmp) / "restore").rglob("accounts/acc-main/state.json"))
-                self.assertEqual(0o600, stat.S_IMODE(account.stat().st_mode))
+                assert_owner_only(self, account)
                 self.assertEqual(
                     (built.workspace / "accounts" / "acc-main" / "state.json").read_bytes(),
                     account.read_bytes(),

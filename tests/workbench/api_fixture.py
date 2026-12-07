@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -16,9 +17,6 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from cw_adapters.api.server import create_app
 from cw_app.bootstrap import Application
-
-AUTHOR_TOKEN = "workbench-http-fixture-author-token"
-
 
 def build_app() -> tuple[Application, object, Path]:
     root = Path(tempfile.mkdtemp(prefix="cw-workbench-http-"))
@@ -76,7 +74,7 @@ def build_app() -> tuple[Application, object, Path]:
         },
     }
 
-    app = create_app(application, author_token=AUTHOR_TOKEN)
+    app = create_app(application, author_token=os.environ["CW_FIXTURE_AUTHOR_TOKEN"])
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
