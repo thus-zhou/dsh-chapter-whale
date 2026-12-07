@@ -36,32 +36,32 @@ def tree_hashes(root: os.PathLike[str] | str) -> Dict[str, str]:
 def fixture(tag: str) -> Iterator[Any]:
     from tests.fixtures.make_legacy import build_fixture
 
+    previous = os.environ.get("CHAPTERWHALE_EXTERNAL_ROOTS")
     with tempfile.TemporaryDirectory() as tmp:
         built = build_fixture(tag, Path(tmp) / "fixture")
         try:
             confirm_external_roots(built)
             yield built
         finally:
+            if previous is None:
+                os.environ.pop("CHAPTERWHALE_EXTERNAL_ROOTS", None)
+            else:
+                os.environ["CHAPTERWHALE_EXTERNAL_ROOTS"] = previous
             built.close()
 
 
 def confirm_external_roots(built: Any) -> None:
     """Register the fixture's external book root the way an author would.
 
-    The workspace locator treats registry rows outside the workspace as data,
-    not authorization, so migration fixtures must carry the explicit
-    ``.chapterwhale/external-roots.json`` confirmation.
+    Explicit environment confirmation is a local process decision; a file
+    inside the workspace is untrusted input and is deliberately ignored by the
+    locator.
     """
 
     external = getattr(built, "external_book", None)
     if external is None:
         return
-    path = Path(built.workspace) / ".chapterwhale" / "external-roots.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"externalRoots": [str(Path(external.path).parent)]}, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    os.environ["CHAPTERWHALE_EXTERNAL_ROOTS"] = str(Path(external.path).parent)
 
 
 def run_cli(args: Sequence[str], *, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:

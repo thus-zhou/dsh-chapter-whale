@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+import sqlite3
+
 from cw_core.agent.registry import Tool, ToolContext, ToolRegistry
-from cw_core.errors import Forbidden, Invalid
+from cw_core.errors import Conflict, Forbidden, Invalid
 from cw_core.policy.engine import ToolSpec
 
 
@@ -19,6 +21,23 @@ def _book(ctx: ToolContext):
 
 def _list_chapters(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     return {"chapters": _book(ctx).chapters()}
+
+
+def _create_chapter(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
+    store = _book(ctx)
+    try:
+        number = int(args["number"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise Invalid("number must be an integer") from exc
+    title = str(args.get("title") or f"第{number}章")
+    text = args.get("text") or ""
+    if not isinstance(text, str):
+        raise Invalid("text must be a string")
+    try:
+        chapter = store.add_chapter(number=number, title=title, text=text)
+    except sqlite3.IntegrityError as exc:
+        raise Conflict(f"chapter {number} already exists") from exc
+    return {"chapter": chapter}
 
 
 def _read_chapter(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
@@ -151,6 +170,11 @@ def _spec(tool_id: str, risk: int, effect: str, description: str, schema: Dict[s
 def register_book_tools(registry: ToolRegistry) -> None:
     registry.register(Tool(_spec("book.list_chapters", 0, "read", "列出章节",
                                  {"type": "object"}), _list_chapters))
+    registry.register(Tool(_spec("chapter.create", 1, "write_local", "新建章节（可同时写入初稿）",
+                                 {"type": "object", "properties": {"number": {"type": "integer"},
+                                                                    "title": {"type": "string"},
+                                                                    "text": {"type": "string"}},
+                                  "required": ["number"]}, idempotency="operation_key"), _create_chapter))
     registry.register(Tool(_spec("chapter.read", 0, "read", "读取章节正文",
                                  {"type": "object", "properties": {"chapterId": {"type": "string"},
                                                                     "number": {"type": "integer"}}}), _read_chapter))

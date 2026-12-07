@@ -309,6 +309,7 @@ for (const name of ['accounts', 'books', 'integration_data', 'playwright-browser
 const residue = [/\/__pycache__\//, /\.py[co]$/, /(^|\/)\.webnovel\//, /(^|\/)正文\//,
   /integration_data\//, /(^|\/)accounts\//, /^backend\/books\//, /\.dpapi(\.bak)?$/, /\.publish\.json$/,
   /scheduler\.json/, /(^|\/)\.install-lock\//, /(^|\/)\.chapter-whale-release\.json$/,
+  /(^|\/)\.chapterwhale\//, /(^|\/)secrets\.key$/, /(^|\/)workspace\.sqlite3$/, /(^|\/)book\.sqlite3$/,
   /(^|\/)test_[^/]*\.py$/];
 for (const name of Object.keys(manifest.files || {})) {
   if (residue.some((pattern) => pattern.test(name))) errors.push(`发行清单包含不应分发的文件：${name}`);
@@ -332,6 +333,9 @@ try {
     const name = String(file.path || '');
     if (/\/__pycache__\//.test(name) || /\.py[co]$/.test(name)) {
       errors.push(`实际打包清单包含字节码缓存：${name}`);
+    }
+    if (/(^|\/)\.chapterwhale\//.test(name) || /(^|\/)(secrets\.key|workspace\.sqlite3|book\.sqlite3)$/.test(name)) {
+      errors.push(`实际打包清单包含本地状态/凭据：${name}`);
     }
   }
 } catch (error) {

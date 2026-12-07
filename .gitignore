@@ -9,6 +9,8 @@ backend/accounts/
 backend/books/
 backend/integration_data/
 backend/playwright-browsers/
+.chapterwhale/
+**/.chapterwhale/
 .env
 .v0*/
 test/release-cache/

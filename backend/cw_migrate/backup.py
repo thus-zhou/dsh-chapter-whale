@@ -566,6 +566,11 @@ def run_backup(
         manifest = build_manifest(plan, key=key, migration_id=migration_id)
         digest = write_manifest(staging, manifest)
         verify_manifest(staging, manifest)
+        if (problems or unresolved) and (destination_path / MANIFEST_NAME).is_file():
+            # Never replace a verified snapshot with a partial one: a refresh
+            # that loses a directory must fail loudly and leave the last good
+            # backup intact.
+            raise BackupError("backup incomplete; the previous verified snapshot was preserved")
         _publish_snapshot(staging, destination_path)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)

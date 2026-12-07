@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import secrets
+import sqlite3
 from typing import Any, Dict, Literal, Optional
 from urllib.parse import urlsplit
 
@@ -20,6 +21,12 @@ AUTHOR_HEADER = "x-author-channel"
 
 class BookBody(BaseModel):
     title: str = Field(min_length=1, max_length=200)
+
+
+class ChapterBody(BaseModel):
+    number: int = Field(ge=1, le=100000)
+    title: Optional[str] = Field(default=None, max_length=200)
+    text: str = ""
 
 
 class SessionBody(BaseModel):
@@ -158,6 +165,20 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
     @app.post(PREFIX + "/books")
     def create_book(body: BookBody):
         return application.create_book(body.title)
+
+    @app.get(PREFIX + "/books/{book_id}/chapters")
+    def list_chapters(book_id: str):
+        return {"chapters": application.open_book(book_id).chapters()}
+
+    @app.post(PREFIX + "/books/{book_id}/chapters")
+    def create_chapter(book_id: str, body: ChapterBody):
+        store = application.open_book(book_id)
+        try:
+            return store.add_chapter(number=body.number, title=body.title or f"第{body.number}章",
+                                     text=body.text)
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail={"code": "conflict",
+                                                          "message": f"chapter {body.number} already exists"}) from exc
 
     @app.get(PREFIX + "/models")
     def models():

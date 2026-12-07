@@ -39,6 +39,28 @@ class ApiTests(unittest.TestCase):
         books = self.client.get("/api/v1/books").json()["books"]
         self.assertEqual("测试书", books[0]["title"])
 
+    def test_tampered_book_root_is_rejected(self):
+        book = self.client.post("/api/v1/books", json={"title": "被篡改的书"}).json()
+        self.app._books.pop(book["bookId"], None)
+        self.app.db.execute("UPDATE books SET root_path=? WHERE book_id=?",
+                            ("/tmp/not-the-book", book["bookId"]))
+        response = self.client.get(f"/api/v1/books/{book['bookId']}/chapters")
+        self.assertEqual(403, response.status_code, response.text)
+
+    def test_create_chapter_unblocks_the_writing_chain(self):
+        created = self.client.post(f"/api/v1/books/{self.book_id}/chapters",
+                                   json={"number": 1, "title": "第一章", "text": "开篇正文。"})
+        self.assertEqual(200, created.status_code, created.text)
+        chapter = created.json()
+        self.assertEqual(1, chapter["number"])
+        self.assertEqual("第一章", chapter["title"])
+        self.assertTrue(chapter["currentVersionId"])
+        listed = self.client.get(f"/api/v1/books/{self.book_id}/chapters").json()["chapters"]
+        self.assertEqual([1], [item["number"] for item in listed])
+        duplicate = self.client.post(f"/api/v1/books/{self.book_id}/chapters",
+                                     json={"number": 1, "title": "重复"})
+        self.assertEqual(409, duplicate.status_code, duplicate.text)
+
     def test_turn_is_idempotent(self):
         body = {"clientMessageId": "m1", "text": "你好"}
         first = self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json=body)

@@ -13,7 +13,7 @@ from typing import Any, Dict, List
 from xml.etree import ElementTree as ET
 
 from cw_core.agent.registry import Tool, ToolContext, ToolRegistry
-from cw_core.errors import Invalid
+from cw_core.errors import Forbidden, Invalid
 from cw_core.paths import is_within, real
 from cw_core.policy.engine import ToolSpec
 
@@ -34,6 +34,10 @@ def _guard(ctx: ToolContext, raw: Any) -> Path:
     roots = [real(root) for root in ctx.scope.get("rootIds") or []]
     if not roots or not any(is_within(target, root) or target == root for root in roots):
         raise Invalid("path is outside the authorized roots")
+    internal = {".chapterwhale", "book.sqlite3", "workspace.sqlite3", "secrets.key"}
+    if any(part in internal for part in target.parts) or target.name.startswith(".cwtmp-"):
+        raise Forbidden("internal state files cannot be overwritten by doc.export",
+                        details={"path": str(target)})
     return target
 
 

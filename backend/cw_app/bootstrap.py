@@ -26,6 +26,7 @@ from cw_core.models.ledger import UsageLedger
 from cw_core.models.metered import MeteredModel
 from cw_core.models.pricing import PriceBook
 from cw_core.models.routing import resolve_effort
+from cw_core.paths import is_within, real
 from cw_core.policy.approvals import ApprovalService
 from cw_core.policy.engine import PolicyEngine
 from cw_core.policy.grants import GrantStore
@@ -142,7 +143,15 @@ class Application:
         row = self.db.one("SELECT * FROM books WHERE book_id=?", (book_id,))
         if row is None:
             raise NotFound(f"book {book_id} not found")
-        store = BookStore(Path(row["root_path"]), self.clock, book_id=book_id, title=row["title"])
+        root = Path(row["root_path"])
+        # books.root_path is persisted data.  A tampered row must not turn an
+        # R0 read into arbitrary host file access (or let a model write outside
+        # the workspace); every book must live under <workspace>/books/<id>.
+        allowed_root = real(self.root / "books")
+        if not is_within(real(root), allowed_root):
+            raise Forbidden("book root is outside the workspace books directory",
+                            details={"bookId": book_id, "root": str(root)})
+        store = BookStore(root, self.clock, book_id=book_id, title=row["title"])
         self._books[book_id] = store
         return store
 

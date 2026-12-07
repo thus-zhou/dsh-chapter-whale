@@ -30,7 +30,6 @@ from cw_core.paths import is_within, real
 
 WORKSPACE_ENV = "CHAPTERWHALE_WORKSPACE"
 EXTERNAL_ROOTS_ENV = "CHAPTERWHALE_EXTERNAL_ROOTS"
-EXTERNAL_CONFIRMATION_FILE = Path(".chapterwhale") / "external-roots.json"
 
 _ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
 
@@ -201,10 +200,11 @@ class WorkspaceLocator:
         Registry rows are data, not authorization: a workspace received from
         someone else can point a row at ``/etc`` or any host directory.  A row
         outside the workspace is honoured only when the author explicitly
-        confirmed the containing root through ``external_roots=``, the
+        confirmed the containing root through ``external_roots=`` or the
         ``CHAPTERWHALE_EXTERNAL_ROOTS`` environment variable (``os.pathsep``
-        separated), or ``<workspace>/.chapterwhale/external-roots.json``
-        (``{"externalRoots": [...]}``).
+        separated).  A file inside the workspace is never treated as consent:
+        a received workspace could ship one and make the locator copy host
+        files.
         """
 
         if self._confirmations is not None:
@@ -213,12 +213,8 @@ class WorkspaceLocator:
         env = self._environ.get(EXTERNAL_ROOTS_ENV)
         if env:
             candidates.extend(part for part in str(env).split(os.pathsep) if part.strip())
-        state = _read_json(self.root / EXTERNAL_CONFIRMATION_FILE)
-        declared = state.get("externalRoots", state.get("roots"))
-        if isinstance(declared, str):
-            candidates.append(declared)
-        elif isinstance(declared, list):
-            candidates.extend(str(item) for item in declared if isinstance(item, str))
+        # Deliberately do not read EXTERNAL_CONFIRMATION_FILE: workspace files
+        # are untrusted input, not an author signature.
         confirmed: List[Path] = []
         for entry in candidates:
             text = os.path.expanduser(str(entry).strip())

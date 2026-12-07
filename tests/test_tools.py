@@ -256,6 +256,15 @@ class FileToolHardeningTests(unittest.TestCase):
                 self.registry.get("doc.import")({"path": str(big)}, self.ctx)
         self.assertEqual("file_too_large", caught.exception.code)
 
+    def test_export_never_overwrites_internal_state(self):
+        internal = self.root / ".chapterwhale"
+        internal.mkdir()
+        target = internal / "secrets.key"
+        target.write_bytes(b"ORIGINAL-KEY")
+        with self.assertRaises(Forbidden):
+            self.registry.get("doc.export")({"path": str(target), "text": "覆盖"}, self.ctx)
+        self.assertEqual(b"ORIGINAL-KEY", target.read_bytes())
+
     @unittest.skipUnless(POSIX, "posix symlink semantics")
     def test_export_does_not_follow_planted_temp_symlink(self):
         victim = self.outside / "export.txt"
@@ -548,15 +557,17 @@ class WorkspaceLocatorTests(unittest.TestCase):
         self.assertEqual("OUTSIDE-BOOK", books[0].title)
         self.assertEqual([], locator.unresolved())
 
-    def test_confirmation_file_is_read_from_the_workspace(self):
+    def test_confirmation_file_inside_the_workspace_is_not_author_consent(self):
         base, workspace, outside, missing = self._workspace_with_registry(lambda ws, out, miss: [
             ("p1", str(out)),
         ])
         confirmation = workspace / ".chapterwhale" / "external-roots.json"
         confirmation.parent.mkdir()
         confirmation.write_text(json.dumps({"externalRoots": [str(base)]}), encoding="utf-8")
-        books = WorkspaceLocator(workspace, environ={}).books()
-        self.assertEqual(["OUTSIDE-BOOK"], [book.title for book in books])
+        locator = WorkspaceLocator(workspace, environ={})
+        self.assertEqual([], locator.books())
+        self.assertEqual(["registry_path_outside_workspace"],
+                         [item["code"] for item in locator.unresolved()])
 
 
 if __name__ == "__main__":

@@ -223,6 +223,19 @@ class BackupTests(unittest.TestCase):
                 ]
                 self.assertEqual([], leftovers)
 
+    def test_partial_refresh_does_not_replace_the_last_known_good_snapshot(self):
+        with fixture("0.7.2") as built:
+            with tempfile.TemporaryDirectory() as tmp:
+                backup_dir = Path(tmp) / "backup"
+                run_backup(built.workspace, backup_dir)
+                original = backup.load_manifest(backup_dir)
+                with mock.patch("cw_migrate.backup._copy_regular", side_effect=OSError("unreadable")):
+                    with self.assertRaises(BackupError):
+                        run_backup(built.workspace, backup_dir)
+                after = backup.load_manifest(backup_dir)
+                self.assertEqual(original["manifestHash"], after["manifestHash"])
+                self.assertEqual("verified", verify.run_verify(built.workspace, backup_dir)["state"])
+
     def test_keyfile_must_be_a_safe_single_component(self):
         with fixture("0.8.0") as built:
             with tempfile.TemporaryDirectory() as tmp:
