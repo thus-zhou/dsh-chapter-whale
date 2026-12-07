@@ -11,6 +11,11 @@
 系统环境不可用，此时调用方必须保持旧密文原样，不得把凭据重置为空。
 """
 import base64
+import csv
+import re
+import subprocess
+from functools import lru_cache
+from pathlib import Path
 import ctypes
 import os
 import sys
@@ -21,6 +26,21 @@ MAX_INPUT = 8 * 1024 * 1024
 # metadata and base64 expansion without increasing the plaintext limit.
 MAX_PROTECTED = 16 * 1024 * 1024
 PROBE_SIZE = 32
+
+
+@lru_cache(maxsize=1)
+def windows_acl_principal() -> str:
+    """Use the process token identity even under a service or restricted account."""
+    whoami = Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe"
+    output = subprocess.check_output(
+        [str(whoami), "/user", "/fo", "csv", "/nh"], timeout=8,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    # The account name may use the Windows OEM code page. The SID is ASCII.
+    fields = next(csv.reader(output.decode("ascii", errors="replace").splitlines()), [])
+    if len(fields) != 2 or not re.fullmatch(r"S-1-(?:[0-9]+-)+[0-9]+", fields[1]):
+        raise OSError("Cannot determine the Windows process SID")
+    return "*" + fields[1]
 
 
 class Blob(ctypes.Structure):

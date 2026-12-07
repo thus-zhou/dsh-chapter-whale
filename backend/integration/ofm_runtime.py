@@ -16,7 +16,6 @@
 ``credential_codec.py`` 必须完成一次当前用户 DPAPI 的加解密往返。失败时 Node 侧凭据仓库
 根本拿不到控制权，旧密文保持原样——Node 的保存路径同样是“先加密成功，才原子落盘”。
 """
-import getpass
 import json
 import hashlib
 import os
@@ -31,6 +30,7 @@ from urllib.parse import urlsplit
 from urllib.error import HTTPError
 from urllib.request import Request,build_opener,ProxyHandler
 from . import bridge,writer_runner
+from .credential_codec import windows_acl_principal
 from .free_channels import NoRedirect
 
 ROOT=bridge.COMBINED_ROOT
@@ -342,25 +342,6 @@ def _detect_proxy_env() -> dict:
     return env
 
 
-def _icacls_principal() -> str:
-    """Resolve SID or qualified account name so Microsoft/AzureAD accounts don't fail icacls."""
-    if os.name == 'nt':
-        try:
-            res = subprocess.run(['whoami', '/user', '/fo', 'csv', '/nh'], capture_output=True, text=True, timeout=8, creationflags=_NO_WINDOW)
-            if res.returncode == 0 and res.stdout.strip():
-                cols = [c.strip().strip('"') for c in res.stdout.strip().splitlines()[0].split(',')]
-                if len(cols) >= 2 and cols[1].startswith('S-1-'):
-                    return '*' + cols[1]
-        except Exception:
-            pass
-        domain = os.environ.get('USERDOMAIN', '').strip()
-        user = (os.environ.get('USERNAME') or getpass.getuser()).strip()
-        if domain and user and '\\' not in user:
-            return f'{domain}\\{user}'
-        return user
-    return getpass.getuser()
-
-
 def _verify_windows_listener(pid: int, port: int) -> None:
     if type(pid) is not int or pid <= 0:
         raise ValueError("服务进程标识无效")
@@ -451,13 +432,10 @@ def ensure_started(start=False):
         python,codec=credential_runtime()
         # New independent directory only. Do not touch the user's dsh directory.
         if HOME.resolve()!=HOME.absolute() or HOME.is_symlink():raise ValueError('凭据目录不可为链接')
-        principal=_icacls_principal()
+        principal=windows_acl_principal()
         result=subprocess.run(['icacls',str(HOME),'/inheritance:r','/grant:r',f'{principal}:(OI)(CI)F'],capture_output=True,timeout=15,creationflags=_NO_WINDOW)
         if result.returncode:
-            fallback_user = os.environ.get('USERNAME') or getpass.getuser()
-            if fallback_user != principal:
-                result=subprocess.run(['icacls',str(HOME),'/inheritance:r','/grant:r',f'{fallback_user}:(OI)(CI)F'],capture_output=True,timeout=15,creationflags=_NO_WINDOW)
-            if result.returncode:raise ValueError('无法限制独立凭据目录权限，尚未启动')
+            raise ValueError('无法限制独立凭据目录权限，尚未启动')
         # Fail before the upstream JsonStore can replace a damaged file.
         for name in ('settings.json','stats.json','catalog.json','availability.json','channel-credentials.json'):
             if (HOME/name).exists():strict(HOME/name)

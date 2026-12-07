@@ -20,13 +20,20 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm test
+      - name: Workbench contracts
+        run: node --test tests/workbench/node/*.test.mjs
       # 必须在任何清单重算之前运行：它逐字节核对清单与干净检出，
       # 一旦有人在 CRLF 工作树上重建过清单，这一步会立刻失败而不是等到发版。
       - name: Release manifest matches checked-out bytes
         run: node scripts/check-release.mjs --local
-      - run: npm test
-      - name: Workbench contracts
-        run: node --test tests/workbench/node/*.test.mjs
+  baseline-index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 scripts/check-baseline-index.py
   backend:
     strategy:
       fail-fast: false

@@ -751,10 +751,9 @@ def harden_secret_file(path: Path) -> None:
         except OSError:
             pass
         return
-    import getpass
-    import subprocess
+    from integration.credential_codec import windows_acl_principal
     try:
-        user = getpass.getuser()
+        user = windows_acl_principal()
         subprocess.run(
             ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(F)"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False,
