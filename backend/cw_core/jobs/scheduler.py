@@ -126,6 +126,14 @@ class JobStore:
                 raise Invalid("job grants must stay inside the book workflow")
         now = iso_utc(self.clock.now())
         principal = spec.get("principalId") or f"job:{job_id}"
+        budget_group = spec.get("budgetGroup")
+        if budget_group is None:
+            budget_group = f"job:{job_id}"
+        if not isinstance(budget_group, str) or not budget_group.strip():
+            raise Invalid("budgetGroup must be a non-empty author-configured name")
+        budget_group = budget_group.strip()
+        if len(budget_group) > 128 or budget_group.startswith(("{", "[")):
+            raise Invalid("budgetGroup must be a name, not a budget object")
         if not str(principal).startswith("job:"):
             raise Invalid("job principalId must be a job-scoped principal")
         with self.db.tx():
@@ -135,7 +143,7 @@ class JobStore:
                 (job_id, spec["bookId"], principal, spec["kind"],
                  json.dumps(spec["schedule"], ensure_ascii=False), spec["tz"],
                  spec.get("misfirePolicy", "coalesce"), json.dumps(grants),
-                 spec.get("budgetGroup", "default"), 1 if spec.get("enabled", True) else 0,
+                 budget_group, 1 if spec.get("enabled", True) else 0,
                  int(spec.get("revision") or 1), now),
             )
             self.db.execute(
@@ -158,9 +166,16 @@ class JobStore:
         }
 
     def set_enabled(self, job_id: str, enabled: bool) -> Dict[str, Any]:
+        job = self.job(job_id)
         with self.db.tx():
             self.db.execute("UPDATE jobs SET enabled=?, revision=revision+1 WHERE job_id=?",
                             (1 if enabled else 0, job_id))
+            if not enabled:
+                self.db.execute(
+                    "UPDATE grants SET revoked_at=COALESCE(revoked_at, ?)"
+                    " WHERE subject=? AND family='job'",
+                    (iso_utc(self.clock.now()), job["principalId"]),
+                )
         return self.job(job_id)
 
     def materialize(self, job_id: str, *, lookback_minutes: int = 120,

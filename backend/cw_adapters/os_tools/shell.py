@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -30,7 +31,7 @@ HOST_WIDE_MARKER = {"hostWide": True, "scopeEnforced": False}
 # interpreters and inert flags are accepted: a model-chosen ``-c``/``-e`` turns
 # an approved script path into arbitrary code execution.
 _INTERPRETER = re.compile(
-    r"^(python|pypy|node|nodejs|deno|bun|ruby|perl|php|bash|sh|dash|zsh|rscript)(\d+(\.\d+)*)?$"
+    r"^(python|pypy|py|node|nodejs|deno|bun|ruby|perl|php|bash|sh|dash|zsh|rscript)(\d+(\.\d+)*)?$"
 )
 _SAFE_ARGV_FLAGS = frozenset({
     "-B", "-E", "-I", "-O", "-OO", "-S", "-s", "-u", "--no-site-packages", "--no-warnings",
@@ -110,7 +111,16 @@ def _cancel_requested(ctx: ToolContext) -> bool:
 def _kill_group(process: subprocess.Popen) -> None:
     if process.poll() is not None:
         return
-    if os.name != "nt":
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
         try:
             os.killpg(os.getpgid(process.pid), signal.SIGKILL)
             return
@@ -189,19 +199,29 @@ def _run(command: List[str], cwd: str, timeout_ms: Any, ctx: ToolContext, cap_ms
     }
 
 
+def _interpreter_name(path: Path) -> str:
+    """Normalize Windows launcher suffixes before applying the allowlist."""
+
+    return re.sub(r"\.(exe|cmd|bat|com)$", "", path.name.lower())
+
+
 def _interpreter(argv: Any, roots: List[Path]) -> List[str]:
     if not isinstance(argv, list) or not argv:
         raise Invalid("argv must be a non-empty list")
     parts = [str(part) for part in argv]
     executable = parts[0]
     if not os.path.isabs(executable):
-        raise Invalid("argv[0] must be an absolute interpreter path")
+        if os.name != "nt":
+            raise Invalid("argv[0] must be an absolute interpreter path")
+        executable = shutil.which(executable) or ""
+        if not executable:
+            raise Invalid(f"interpreter not found: {parts[0]}")
     resolved = real(executable)
     if not resolved.is_file():
         raise Invalid(f"interpreter not found: {executable}")
     if any(is_within(resolved, root) or resolved == root for root in roots):
         raise Forbidden("interpreter inside the authorized roots is not allowed for script tools")
-    if not _INTERPRETER.match(resolved.name.lower()):
+    if not _INTERPRETER.match(_interpreter_name(resolved)):
         raise Invalid(f"interpreter {resolved.name!r} is not in the script allowlist")
     for flag in parts[1:]:
         if flag not in _SAFE_ARGV_FLAGS:

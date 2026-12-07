@@ -16,7 +16,7 @@ from cw_core.errors import IdempotencyConflict, Invalid, NotFound, RevisionConfl
 from cw_core.ids import new_id
 from cw_core.timeutil import iso_utc
 
-SCHEMA = 1
+SCHEMA = 2
 MIGRATIONS = {
     1: """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -96,6 +96,9 @@ CREATE TABLE outbox (
   created_utc TEXT NOT NULL,
   delivered_utc TEXT
 );
+""",
+    2: """
+ALTER TABLE chapters ADD COLUMN draft_epoch INTEGER NOT NULL DEFAULT 0;
 """,
 }
 
@@ -227,6 +230,7 @@ class BookStore:
             "title": row["title"],
             "currentVersionId": row["current_version_id"],
             "revision": int(row["revision"]),
+            "draftEpoch": int(row["draft_epoch"]),
             "createdUtc": row["created_utc"],
             "currentVersion": version,
         }
@@ -333,6 +337,12 @@ class BookStore:
                     details={"currentVersionId": current_version_id,
                              "expectedVersionId": expected_version_id},
                 )
+            current_draft_epoch = int(chapter_row["draft_epoch"])
+            if int(draft_epoch) != current_draft_epoch:
+                raise RevisionConflict(
+                    "draft epoch is stale",
+                    details={"currentDraftEpoch": current_draft_epoch, "expectedDraftEpoch": int(draft_epoch)},
+                )
             base_text = ""
             if current_version_id:
                 base_text = self.read_version(current_version_id)
@@ -373,9 +383,9 @@ class BookStore:
                     raise RevisionConflict("chapter revision changed while committing") from exc
                 raise
             cursor = self._execute(
-                "UPDATE chapters SET current_version_id=?, revision=revision+1,"
-                " title=COALESCE(?, title) WHERE chapter_id=? AND current_version_id IS ?",
-                (version_id, title, chapter_id, current_version_id),
+                "UPDATE chapters SET current_version_id=?, revision=revision+1, draft_epoch=draft_epoch+1,"
+                " title=COALESCE(?, title) WHERE chapter_id=? AND current_version_id IS ? AND draft_epoch=?",
+                (version_id, title, chapter_id, current_version_id, current_draft_epoch),
             )
             if cursor.rowcount != 1:
                 raise RevisionConflict("chapter changed while committing",
@@ -504,10 +514,11 @@ class BookStore:
 
     # -- resources --------------------------------------------------------
     def put_resource(self, kind: str, path: str, content: str,
-                     op_id: Optional[str] = None) -> Dict[str, Any]:
+                     op_id: Optional[str] = None, expected_revision: Optional[int] = None) -> Dict[str, Any]:
         sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
         now = iso_utc(self.clock.now())
-        request_digest = _digest({"kind": kind, "path": path, "sha256": sha})
+        request_digest = _digest({"kind": kind, "path": path, "sha256": sha,
+                                  "expectedRevision": expected_revision})
         with self.tx():
             if op_id:
                 existing = self._execute("SELECT * FROM operations WHERE op_id=?", (op_id,)).fetchone()
@@ -519,11 +530,25 @@ class BookStore:
                                   (kind, path)).fetchone()
             if row:
                 resource_id, revision = row["resource_id"], int(row["revision"])
+                if expected_revision is not None and int(expected_revision) != revision:
+                    raise RevisionConflict("resource revision changed", details={
+                        "currentRevision": revision, "expectedRevision": int(expected_revision),
+                    })
                 if row["sha256"] != sha:
+                    previous_revision = revision
                     revision += 1
-                    self._execute("UPDATE resources SET content=?, revision=?, sha256=?, updated_utc=?"
-                                    " WHERE resource_id=?", (content, revision, sha, now, resource_id))
+                    cursor = self._execute(
+                        "UPDATE resources SET content=?, revision=?, sha256=?, updated_utc=?"
+                        " WHERE resource_id=? AND revision=?",
+                        (content, revision, sha, now, resource_id, previous_revision),
+                    )
+                    if cursor.rowcount != 1:
+                        raise RevisionConflict("resource changed while committing")
             else:
+                if expected_revision not in (None, 0):
+                    raise RevisionConflict("resource does not exist", details={
+                        "currentRevision": 0, "expectedRevision": int(expected_revision),
+                    })
                 resource_id, revision = new_id("res"), 1
                 self._execute("INSERT INTO resources (resource_id, kind, path, content, revision, sha256,"
                                 " updated_utc) VALUES (?,?,?,?,?,?,?)",

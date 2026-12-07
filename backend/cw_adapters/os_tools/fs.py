@@ -179,6 +179,9 @@ def _stat(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     if not target.exists():
         raise NotFound(f"no such path {target}")
     info = target.stat()
+    if target.is_file() and info.st_size > MAX_READ_BYTES:
+        raise Invalid(f"file is {info.st_size} bytes, above the {MAX_READ_BYTES} byte hash limit",
+                      code="file_too_large")
     return {"path": str(target), "size": info.st_size, "isDir": target.is_dir(),
             "sha256": _sha256(target) if target.is_file() else None}
 
@@ -220,7 +223,11 @@ def _write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     if (target.exists() or target.is_symlink()) and not args.get("overwrite"):
         raise Invalid("file exists; pass overwrite=true to replace", code="file_exists")
     encoding = args.get("encoding") or "utf-8"
-    _atomic_write(target, text.encode(encoding))
+    payload = text.encode(encoding)
+    if len(payload) > MAX_READ_BYTES:
+        raise Invalid(f"file is {len(payload)} bytes, above the {MAX_READ_BYTES} byte write limit",
+                      code="file_too_large")
+    _atomic_write(target, payload)
     return {"path": str(target), "sha256": _sha256(target), "bytes": target.stat().st_size}
 
 

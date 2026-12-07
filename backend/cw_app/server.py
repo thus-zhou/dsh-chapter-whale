@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import threading
 import time
@@ -56,13 +57,15 @@ def main(argv=None) -> int:
 
     app_services = Application(args.workspace, model=build_model(args))
     token = os.environ.get(args.author_token_env) or None
+    if not token:
+        raise SystemExit(f"set {args.author_token_env}; generated author tokens are never printed to stdout")
     web = create_app(app_services, author_token=token)
     dist = Path(__file__).resolve().parents[2] / "packages" / "workbench" / "dist"
     if dist.is_dir():
         web.mount("/workbench", StaticFiles(directory=str(dist), html=True), name="workbench")
     print(json.dumps({"authorChannelHeader": AUTHOR_HEADER,
-                      "authorToken": None if token else web.state.author_token,
-                      "tokenSource": "env" if token else "generated",
+                      "authorToken": None,
+                      "tokenSource": "env",
                       "workbench": dist.is_dir(),
                       "jobs": not args.no_jobs}, ensure_ascii=False))
     if not args.no_jobs:
@@ -75,7 +78,7 @@ def main(argv=None) -> int:
                     app_services.run_queued(limit=1)
                     runner.tick(owner=f"server:{os.getpid()}", limit=2)
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).exception("background jobs iteration failed")
                 time.sleep(max(1.0, args.job_interval))
 
         threading.Thread(target=jobs_loop, name="chapterwhale-jobs", daemon=True).start()

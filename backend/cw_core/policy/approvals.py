@@ -129,6 +129,7 @@ class ApprovalService:
             "operation": self._operation_for(row),
             "digest": row["args_digest"],
             "constraints": pending.get("constraints") or {},
+            "scopeChoice": pending.get("scopeChoice"),
             "nonce": row["nonce"],
         }
 

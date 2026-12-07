@@ -1,0 +1,353 @@
+# PR6 修复交接
+
+> 交接时间：2026-12-07
+> 当前状态：**修复中途交接，以 Draft PR 共享；未完成、不可合并、不可发行**。
+> 本文以 PR 分支源码和实际测试输出为准。审计文档中的路径、行号或旧摘要若与源码冲突，以源码为准。
+
+## 0. 接手后先做什么
+
+1. 克隆 `https://github.com/thus-zhou/dsh-chapter-whale.git`，切换到此 Draft PR 的 head 分支 `fix/pr6-security-wave1`。审计基线为 `317fa2115412317950fc2f0144ed0a5751387e4c`；后续修改以 PR head 为准。
+2. 先阅读本文件、`docs/pr6/PR6-可执行修复计划.md` 和 `docs/pr6/audit/` 中的原始审计材料。
+3. 先处理当前已知的 `test_journey.py` 两项失败，再补 B09 专项测试；不要先跑发行门禁或生成 manifest。
+4. 完成 `publish.reconcile` schema 中遗漏的 `platformAbsentProof`。
+5. 跑 B09/领域/旅程/API 聚焦回归，再跑完整 Python、Node、Workbench、acceptance 和对抗集成。
+6. 继续 B08、F18、B10/B11/B12；真实 DSH、Windows/macOS、kill -9、上游和外部凭据事项不得用本地测试冒充关闭。
+
+## 1. 任务目标与边界
+
+用户已明确要求按 PR6 审计计划实际修复代码。总范围是 53 条 finding、跨批次集成测试、发行门禁和文档闭环。
+
+不可放宽的口径：
+
+- 本地候选修复不等于真实宿主或真实平台验收通过。
+- F19/F101/F102 等上游事项必须在上游源码/PR 闭环；本仓扫描、文档说明或签名不能代替。
+- 外部凭据轮换、吊销和泄漏检查未执行，不得标为完成。
+- 未知费用不能记成 0；预算释放不等于费用已对账。
+- 当前旧 manifest/buildId 不能覆盖这些源码变更；代码冻结后才可重建。
+- 接手后在同一 PR 分支追加提交；不要 reset、clean 或覆盖他人新增修改。
+
+既有执行计划：`docs/pr6/PR6-可执行修复计划.md`。
+
+审计依据：
+
+- `docs/pr6/audit/PR6-完整审计报告.md`
+- `docs/pr6/audit/` 下 `PR6-修复批次-00-总索引.md` 及 B01–B12 共 12 份批次文档。
+
+## 2. 源码与工作区事实
+
+- 仓库：`https://github.com/thus-zhou/dsh-chapter-whale`
+- PR head 分支：`fix/pr6-security-wave1`
+- 审计基线：`317fa2115412317950fc2f0144ed0a5751387e4c`（短号 `317fa21`）
+- main 基线：`f029f58`
+- 交接提交/PR：以 GitHub Draft PR 页面为准。
+- 交接内容：30 个已跟踪产品/测试文件修改、7 个新测试文件，以及 `docs/pr6/` 下的计划、交接和 14 份原始审计文档。
+- 已跟踪源码 diff 在打包前约为 1067 行新增、223 行删除；该数字不含新测试和交接材料。
+- `packages/workbench/dist/workbench.js` 已随构建变化；Workbench 的锁定依赖已通过 `npm ci --ignore-scripts` 安装，包锁文件未改。
+- 打包前发现的 HTTP 合同测试末尾多余空行已清理。
+
+### 当前修改文件
+
+```text
+backend/cw_adapters/api/server.py
+backend/cw_adapters/models/tools.py
+backend/cw_adapters/os_tools/fs.py
+backend/cw_adapters/os_tools/shell.py
+backend/cw_adapters/tools_books.py
+backend/cw_app/bootstrap.py
+backend/cw_app/server.py
+backend/cw_app/worker.py
+backend/cw_core/agent/context.py
+backend/cw_core/agent/loop.py
+backend/cw_core/jobs/scheduler.py
+backend/cw_core/models/budget.py
+backend/cw_core/models/ledger.py
+backend/cw_core/models/metered.py
+backend/cw_core/policy/approvals.py
+backend/cw_core/ports/host.py
+backend/cw_domain/books/store.py
+backend/integration/model_gateway.py
+backend/manager/agent_v1.py
+backend/manager/app.py
+backend/webnovel-writer/backend/services/ai_service.py
+index.js
+packages/workbench/dist/workbench.js
+packages/workbench/src/store.ts
+packages/workbench/src/transport.ts
+packages/workbench/src/types.ts
+test/agent-tool.test.mjs
+test/gate.test.mjs
+tests/test_api.py
+tests/workbench/node/http-contract.test.mjs
+```
+
+### 新测试文件（未跟踪）
+
+```text
+test/pr6-security-wave1.test.mjs
+tests/test_pr6_async_api.py
+tests/test_pr6_dsh_wave2.py
+tests/test_pr6_recovery_context.py
+tests/test_pr6_runtime_wave2.py
+tests/test_pr6_security_wave1.py
+tests/test_pr6_worker_wave2.py
+```
+
+## 3. 已实施的主要修复
+
+### 3.1 第一阶段：安全止损
+
+已落地：
+
+- R3 审批只产生 once 授权；R2 持久授权默认 24 小时、20 次，once/session 使用审批过期时间。
+- once 授权保留参数摘要和脚本哈希约束；审批 DTO 与 pending approval 不再携带 nonce。
+- HostPolicy 默认 `maxRisk=2`；空 `allowedRoots` 失败关闭；Application 默认只开放当前 workspace root。
+- `auth/session` 不再匿名开放，生产默认 Host 集合移除 `testserver`。
+- `create_app` 要求显式作者令牌；standalone 要求 `CW_AUTHOR_TOKEN`，不再向 stdout 打印生成令牌。
+- agentV1 缺少令牌时挂载失败关闭；宿主生成独立高熵令牌并通过子进程环境注入 manager。
+- 通用工具拒绝全部 `/api/v1` 与 `/api/v1/**`；agentV1 只注册 `chapter_whale_run`，legacy 只注册旧通用工具。
+- 修复 `resolveConfig` 原先丢弃 `agentV1` 的配置解析问题；403 会清除缓存并重新获取令牌。
+- Workbench 不再发送审批 nonce。
+- OS 工具补 Windows 裸解释器、`.exe/.cmd/.bat/.com` 规范化、`py` 启动器、`taskkill /T /F` 进程树清理。
+- `fs.stat`/`fs.write` 增加 2 MiB 门禁。
+
+注意：`auth/session` 当前只是“作者凭据 + loopback”的简化封堵，不是一次性 bootstrap；已授权调用者仍可取得令牌。真实 standalone/前端启动链路仍需端到端验证。
+
+### 3.2 第二阶段：AgentLoop、恢复、成本、DSH、Worker
+
+已落地：
+
+- AgentLoop 同一次主模型调用复用同一 `logical_call_id`；真实 routing revision/scene 写入 attempt 与 ModelRequest。
+- turn 可声明 scene；未知 scene 在 Application 入口拒绝，未声明时回退 `general`。
+- MeteredModel 对“正常完成但无 usage”记为 `unknown_charge`，不再记 failed。
+- `AgentLoop.recover()` 接入 `ledger.recover_interrupted()`；Application 在 resume/run_queued 前恢复，新 Application 打开 workspace 时执行一次全量恢复。
+- `needs_reconciliation` 会停止自动重放。
+- run 级 CancelToken 同时传入模型流和 ToolContext；API cancel 持久化后触发 loop.cancel；真实阻塞工具测试证明取消可达工具。
+- 成本接口保留 groups 分页兼容，新增全量 `totals`、`totalsComplete`、`truncated`、`unknownCount`、`pageUnknownCount`。
+- 当前全量 totals 由 Python `_cost_aggregates()` 聚合，不是 SQL 下推；大数据量性能未测。
+- unknown 预算预留 15 分钟后可由后续检查释放；已有失败保守占用语义仍保留。
+- ContextBuilder 默认回放上限 200，采用“最早作者约束 + 最近消息 + 书内资源”分层选择；来源标记、不可信资源、截断说明和 `<` 转义已接入。
+- DSH 真实路径是 `GatewayModelPort -> ModelGateway.invoke_sync`，不存在所谓 AgentV1Bridge；修复均基于磁盘真实实现。
+- 底层已有 `AIService.chat_with_tools`，因此接通原生 function calling，没有另造 JSON action 协议。
+- ModelGateway 新增 tools、logical/attempt/config/scene/effort/book/chapter/metadata 参数和结构化响应；复用 op_id、预算 scope 和结算路径。
+- GatewayModelPort 将原生 tool call 映射为 `tool_call_delta`；无 usage 时保留 unknown。
+- manager 的 ModelGateway 构造失败记录 traceback，并在 `/api/health` 暴露 `model_gateway`/`agent_v1` 降级状态。
+- `agent_v1.enabled()` 大小写不敏感。
+- Worker/JobStore 默认授权改为 R1；grant 使用确定性 job id 和 `family="job"`；停用吊销、启用恢复对应 grant。
+- `budgetGroup` 只接受非空字符串，默认 `job:<jobId>`；模型不能提交预算数字，服务端固定 CNY 50、100 次。
+- `tick(limit=N)` 原子领取多个不同 slot，再用有界 ThreadPoolExecutor 并发执行，避免长 slot 饥饿短 slot。
+
+限制：
+
+- Worker tick 仍等待本轮 futures，不是完整异步 worker 架构；未做真实模型/数据库并发压测。
+- 作者自定义 Worker 数值预算档位未实现。
+- F18 双账本统一未完成；op_id 关联不等于金额、预算、旧记录和恢复语义已统一。
+- 本地 `ai_service.py` 的 effort 修改属于本仓第三方/集成源码补丁，不代表上游接受。
+- F17 目前主要是日志和健康降级可见；不能据此宣称假回复路径已彻底消失。
+
+### 3.3 第三阶段：异步 202、前端、宿主重试
+
+本轮新增并完成本地验证：
+
+- Application 新增 `submit_turn_async()`；HTTP `POST /sessions/{id}/turns` 只持久化受理并快速返回 202/queued。
+- 后台由 Application 自有 ThreadPoolExecutor（4 workers）执行；异常会写 failed run、run.error 和去重回执。
+- 内部 `submit_turn()` 默认仍同步执行，保持既有内部调用；HTTP 不再走同步路径。
+- 最终 run 状态会覆盖 clientMessageId 对应的持久回执；同 clientMessageId 重试不会创建第二个 run。
+- 新增同步预算 preflight：不可能满足的预算在 202 前返回错误，真正预留仍在模型调用前原子执行。
+- API 审批测试迁移为 202 后轮询 snapshot，不再假设同步响应内嵌 approval。
+- TurnBody/API 已接 scene。
+- Workbench HttpTransport 新增默认 30 秒请求超时，覆盖普通请求和 token bootstrap；SSE 不使用该超时。
+- 成本 DTO 能把 grouped/byCurrency totals 展开成前端列表；truncated 且没有完整 totals 的旧响应会明确失败，不再把当前页冒充总额。
+- `loadGrants` 对服务端结果再做当前 bookId 防御性过滤。
+- 宿主 agent 工具支持可选 clientMessageId；缺省时优先使用宿主调用 ID，再按 session/book/text 派生稳定键。
+- agent 工具在 202/queued 后每 50ms 轮询 snapshot，直到终态、审批或客户端超时，并提取最终助手文本。
+
+设计注意：无宿主调用 ID 且未显式传 clientMessageId 时，内容派生键会使“同 session/book/text 的有意重复发送”也被去重。这是当前兼容取舍，后续如需支持相同文本的新回合，应要求显式回合键或引入明确的宿主 turn id，不能重新使用随机键破坏重试幂等。
+
+### 3.4 交接前正在实施的 B09（未完成）
+
+已写入但尚未完成专项验收：
+
+- `BookStore` schema 升为 v2，`chapters` 新增 `draft_epoch`；chapter DTO 返回 `draftEpoch`。
+- commit 校验 draftEpoch，并在章节更新时 CAS 递增。
+- `put_resource` 新增 expectedRevision CAS、rowcount 检查和工具路径 opId 传递；请求摘要纳入 expectedRevision。
+- `memory.add` 工具只允许 `extracted`，不再允许模型写 `confirmed`。
+- `publish.reconcile` handler 已传 `platformAbsentProof`，但 **input schema 仍只有 intentId**，这是最后一处未完成编辑。
+- `model.test` 新增 `LocalModelTester` 回退，使用 model_catalog + usage_ledger，校验 provider/model 并计量。
+- `cost.query` 从会话 scope 取 bookId，模型指定他书时 Forbidden。
+- `price.upsert` 和 `config.propose` 提升为 R3，结合 R3 单次授权规则避免持久授权无限改价。
+- 审批 DTO 增加真实 scopeChoice；once 映射 `approve_once`，持久范围映射 `approve_always`。
+- Worker/jobs_loop 异常补 traceback 日志，requeue 失败不再静默。
+
+B09 尚缺专门的 stale epoch、resource CAS/opId、发布 absent proof、model.test 计量、跨书成本、R3 和 memory authority 测试。现有 `test_domain.py` 通过不能替代这些新增攻击面测试。
+
+## 4. 验证证据与当前失败
+
+### 4.1 历史阶段结果（不是当前工作区的全量新结果）
+
+第一阶段：
+
+- 独立 Python 安全回归 11 项通过。
+- Node 安全回归 4 项通过。
+- 完整 Python：342 项通过。
+- 完整 npm：231 项中 215 通过、0 失败、16 个环境跳过。
+- Workbench Node：25 项通过。
+
+第二阶段聚焦：
+
+- runtime 4、recovery/context 5、DSH 4、Worker 3、pricing 31、ModelGateway 29、manager 12、旧 jobs 14，均曾通过。
+
+这些结果早于后续异步/API/B09 修改，不能当作当前全量通过证明。
+
+### 4.2 本轮新增且通过的结果
+
+- 异步 API 测试先用旧实现复现 5.02 秒同步阻塞；修复后 1 项通过，证明模型阻塞时快速 202、重试去重、后台完成、最终回执更新。
+- API 当前 15 项通过，包括同步预算拒绝和真实授权范围。
+- Worker 新测试 3 项、旧 jobs 14 项通过。
+- Workbench HTTP/Store 合同 13 项通过，覆盖 totals、truncated 拒绝、真实 abort、跨书 grants 过滤。
+- Workbench TypeScript 当前类型检查通过。
+- agent-tool 2 项通过，覆盖稳定 clientMessageId 和 queued 轮询最终文本。
+- 最新 B09 修改后，`test_domain.py` 43 项通过。
+
+### 4.3 当前明确失败
+
+`test_journey.py`：2 项中 1 failure + 1 error。
+
+- `test_full_author_journey`：章节 `currentVersionId` 仍为 None。
+- `test_unknown_publish_is_not_resent`：后续以 `version_id=None` 调用 QualityGate，触发 NotFound。
+- 根因线索：`tests/test_journey.py:76` 对新建空章仍提交 `draftEpoch: 1`；新空章实际 draftEpoch 为 0，新的真实校验拒绝了这次提交。
+- 建议修测试/调用方为当前 chapter 的 draftEpoch（此处首次空章提交应为 0），不要为了旧测试放宽 CAS。
+- 修复后需确认完整旅程和未知发布不被重发两项都恢复。
+
+### 4.4 从未取得或仍未更新的证据
+
+- 第二阶段以后完整 Python/npm/Workbench/acceptance/对抗集成未重跑。
+- 无真实 DSH 宿主端到端。
+- 无真实 Windows/macOS 平台验证。
+- 无 kill -9 崩溃注入与真实外部副作用 reconcile。
+- 无最终验收 harness 全通过。
+- 无发行重建、冻结后 manifest/buildId、安装/升级/回滚演练。
+- 无上游 PR/发布或外部凭据轮换证据。
+
+曾出现两条 unittest 因测试文件名错误显示 `Ran 0 tests`，另有一次模块参数误用；这些均未计入通过证据。后续不要用 `Ran 0 tests` 作为成功。
+
+## 5. Finding 状态看板（保守口径）
+
+| 范围 | 当前判断 |
+|---|---|
+| F1/F2/F4/F5/F15 | 主要安全边界已落地并有本地测试；F4 的一次性 bootstrap、standalone/真实宿主兼容仍未闭环。 |
+| F3/F7 | 恢复、取消、上下文已接线并有聚焦测试；缺 kill -9、真实外部副作用和全平台证据。 |
+| F6 | turn scene/configRev 已接通；需在全量回归中确认所有主调用与工具内模型调用口径。 |
+| F8 | 后端真实异步 202、前端超时/成本/授权过滤和宿主轮询已做本地候选；需 acceptance 验证。 |
+| F9/F16/F350 | 原生工具与身份/诊断字段已接通；真实 DSH 未运行。 |
+| F10 | 后端 totals 和前端转换已做；Python 全量聚合性能未验证。 |
+| F11 | unknown 15 分钟 TTL 解除永久阻塞；费用 reconcile 未完成。 |
+| F12/F13 | Worker R1、停用吊销、服务端预算和有界并发已做；长期授权策略、自定义预算和真实压力仍待确认。 |
+| F14 | scopeChoice、日志、前端过滤已修；完整宿主身份/启动链路仍需端到端验收。 |
+| F17/F410 | 健康降级和日志已可见；不能宣称所有假回复或失败关闭路径已关闭。 |
+| F18 | **未完成**：两套账本、恢复、金额、预算、旧记录迁移仍需统一设计与验证。 |
+| F20/F21 | 默认风险、job budgetGroup 和停用生命周期已有本地修复与测试。 |
+| P3-1 | 代码已加真实 draftEpoch，但当前 journey 失败；专项 stale-epoch 测试未写。 |
+| P3-2 | 资源 opId/CAS 代码已写；专项并发/重试测试未写。 |
+| P3-3 | **部分编辑**：handler 已传 platformAbsentProof，schema 未补，分支测试未写。 |
+| P3-4 | LocalModelTester 已写；可用性、usage 入账和异常测试未写。 |
+| P3-5/P3-6 | 成本隔离、R3 和 extracted-only 已写；专项负向测试未写。 |
+| P3-7/P3-8/P3-9/P3-10/P3-11 | 本地补丁和聚焦测试已见；真实平台/宿主/压力验收未完成。 |
+| B08 F30/F31/F32 | 未进入实际迁移修复；schema 演进、共享表、原子恢复、影子库/回滚均待做。 |
+| B10 F470/F480/F481/P3-12 | 未完成；当前源码变化使旧发行产物失效，冻结前不要生成最终 manifest。 |
+| B11 F460 等 | 文档/合规指针未系统落地。 |
+| B12 F19/F100/F101/F102/F200/F201/F202/F220/F221/F222/F420/F440 等 | 大部分未处理；上游/外部事项保持开放。 |
+
+如需逐条精确状态，回到原审计 53 条和已交付计划矩阵逐项勾选；不要把上表中的“本地候选”改成“已发行关闭”。
+
+## 6. 建议的续接顺序
+
+### 第一步：恢复当前可回归状态
+
+1. 修 `test_journey.py` 的空章 draftEpoch 调用，并确认不是产品 CAS 缺陷。
+2. 增加“draftEpoch 陈旧但 expectedVersionId 正确”专项测试；必要时用受控数据库状态构造，确保测试确实区分两道守卫。
+3. 补 book schema v1 -> v2 升级测试，确认已有 chapters 默认 draft_epoch=0 且数据不丢。
+4. 给 `publish.reconcile` schema 补 `platformAbsentProof: boolean`，增加 absent-proof 分支测试，并审查模型自报证明是否还需作者确认。
+5. 删除 HTTP 合同测试末尾多余空行，使 `git diff --check` 通过。
+
+### 第二步：补齐 B09 专项测试
+
+- resource：相同 opId 重试返回原回执；不同内容复用冲突；expectedRevision 陈旧时拒绝；并发后者不能覆盖。
+- model.test：可用模型不再 CapabilityUnavailable；不可用 provider/model 明确拒绝；工具内 usage 进入 UsageLedger；无 usage 进入 unknown 语义。
+- cost.query：他书 bookId 被拒绝；当前书过滤生效。
+- price/config：R3 且持久授权不能绕过逐次作者审批；设单价 0 必须产生作者审批。
+- memory.add：confirmed/author 等被工具拒绝，extracted 正常。
+- publish.reconcile：只有显式 absent proof 才进入 rejected，普通 unknown 仍 needs_reconciliation。
+
+### 第三步：全量回归并处理连带破坏
+
+先跑 Python 全套和 Node/Workbench，再跑 acceptance 与对抗集成。所有测试选择必须确认实际数量大于 0。
+
+### 第四步：继续未完成批次
+
+- B08 迁移/遗留数据：先做影子库、备份和故障注入，再改 schema/共享表。
+- F18：设计统一账本端口、恢复与迁移证明，不只关联 op_id。
+- B10/B11：代码冻结后再做 manifest、发行说明、文档与合规。
+- B12：只改本仓最小 seam；上游源码、CI 和外部凭据分别留真实证据。
+
+### 第五步：真实验收与发行
+
+真实 DSH、Windows/macOS、kill -9、外部 reconcile、升级/回滚全部完成后，才冻结代码、重建 buildId/manifest 并跑 release gate。
+
+## 7. 常用验证命令
+
+```bash
+cd /home/user/Doubao/chats/38458752761202946/dsh-chapter-whale
+
+git status --short
+git diff --check
+
+PYTHONPATH=backend python3 -B -X utf8 -m unittest discover -s tests -p 'test_domain.py' -t .
+PYTHONPATH=backend python3 -B -X utf8 -m unittest discover -s tests -p 'test_journey.py' -t .
+PYTHONPATH=backend python3 -B -X utf8 -m unittest discover -s tests -p 'test_api.py' -t .
+PYTHONPATH=backend python3 -B -X utf8 -m unittest discover -s tests -p 'test_pr6_async_api.py' -t .
+PYTHONPATH=backend python3 -B -X utf8 -m unittest discover -s tests -p 'test_pr6_*wave*.py' -t .
+PYTHONPATH=backend python3 -B -X utf8 -m unittest discover -s tests -p 'test_*.py' -t .
+
+npm --prefix packages/workbench run typecheck
+npm --prefix packages/workbench run build
+node --test test/agent-tool.test.mjs
+node --test tests/workbench/node/http-contract.test.mjs
+npm test
+
+PYTHONPATH=backend python3 -B -X utf8 -m cw_app.acceptance --phase all
+PYTHONPATH=backend python3 -B -X utf8 -m unittest integration.test_workbench_db_adversarial
+```
+
+注意：`test_pr6_*wave*.py` 的 glob 是否覆盖所有目标要在输出中核对；必要时逐文件运行，不要把 0 tests 当通过。acceptance 命令的准确参数若与本仓 CLI 不一致，以 `cw_app.acceptance --help` 和磁盘源码为准。
+
+## 8. 风险与操作约束
+
+- 全部劳动成果由 Draft PR 分支承载；接手时保留 7 个新测试和 `docs/pr6/` 材料，不要只挑产品代码。
+- 不要为了让旧测试通过而恢复匿名 auth/session、R3 持久授权、默认 R3 HostPolicy、通用 `/api/v1` 写入或随机 clientMessageId。
+- 不要把异步 202 改回同步 HTTP 来迎合旧审批测试；应通过 snapshot/SSE 观察审批。
+- 不要把 unknown 费用清零，也不要把 TTL 释放描述成已结算。
+- 不要修改/重排作者现有消息内容或发送 nonce。
+- `submit_turn_async` 的 4-worker executor 和 `close(wait=True)` 需要关注 shutdown/积压语义；高并发和进程崩溃时尚未形成持久分布式队列保证。
+- 成本 totals 当前 Python 全量聚合可能在大数据量下产生性能问题；优化时必须保持 totalsComplete/truncated 语义。
+- 本地第三方源码补丁要记录为 local delta，上游事项仍需独立闭环。
+- 在任何 commit 前查看完整 diff，确认没有环境产物、令牌、临时数据库或个人信息进入提交。
+
+## 9. 可直接给下一位 Agent 的续接指令
+
+```text
+克隆 https://github.com/thus-zhou/dsh-chapter-whale.git，并切换到 Draft PR 的
+fix/pr6-security-wave1 分支，在同一分支追加提交继续修复 PR6。
+
+先读 docs/pr6/PR6-修复交接.md、docs/pr6/PR6-可执行修复计划.md 和
+docs/pr6/audit/ 原始材料。当前 test_journey.py 两项失败，优先处理空章 draftEpoch=1
+与新真实 CAS 的冲突，不放宽安全校验。补 publish.reconcile schema 的
+platformAbsentProof 和 B09 专项测试。
+
+之后按交接文档顺序跑全量回归，再继续 B08、F18、B10/B11/B12。
+真实 DSH、Windows/macOS、kill -9、外部 reconcile、上游 PR 和凭据轮换没有证据，
+不得标为完成。最终 manifest/buildId 只能在代码冻结后生成。
+```
+
+---
+
+交接结论：当前已经有较大范围的真实代码修复和多层本地测试，但仍处于中间态。最紧迫的是 journey 回归和 B09 未完成编辑；最重大的后续缺口是迁移/双账本、真实平台验收、上游闭环与发行冻结。

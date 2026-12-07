@@ -77,7 +77,7 @@ class MeteredModel:
             raise
         try:
             self.ledger.settle(attempt_id, usage=_usage(usage),
-                               status="success" if usage is not None else "failed",
+                               status="success" if usage is not None else "unknown_charge",
                                error=None if usage is not None else "no usage reported")
         except Exception:
             # A bad provider counter must not turn a completed draft into a tool

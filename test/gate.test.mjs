@@ -633,7 +633,7 @@ test('工具：模型不能提交审批/控制/授权/配置应用路径', async
     '/api/v1/config/proposals/cfg_1/apply',
     '/api/v1/providers/compat/prices',
   ]) {
-    assert.throws(() => assertToolPath(path, 'POST'), /作者审批|控制面/);
+    assert.throws(() => assertToolPath(path, 'POST'), /作者审批|控制面|agent v1/);
   }
 });
 

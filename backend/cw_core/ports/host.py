@@ -62,7 +62,7 @@ class HostPolicy:
     """Host-side deny rules that intersect with workspace grants."""
 
     deniedTools: tuple[str, ...] = ()
-    maxRisk: int = 3
+    maxRisk: int = 2
     allowedRoots: tuple[str, ...] = ()
 
     def denies(self, tool_id: str, risk: int) -> Optional[str]:
@@ -74,8 +74,11 @@ class HostPolicy:
         return None
 
     def allows_root(self, path: str) -> bool:
+        # An omitted root allowlist is a configuration error, not permission to
+        # access the whole host.  Composition roots must explicitly declare the
+        # workspace/book roots they intend to expose.
         if not self.allowedRoots:
-            return True
+            return False
         from pathlib import Path as _Path
 
         target = _Path(path).resolve()

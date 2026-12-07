@@ -40,6 +40,7 @@ class TurnBody(BaseModel):
     attachmentRefs: list = Field(default_factory=list)
     expectedSessionRev: Optional[int] = None
     budget: Optional[Dict[str, Any]] = None
+    scene: Optional[str] = None
 
 
 class DecisionBody(BaseModel):
@@ -95,12 +96,14 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
     app = FastAPI(title="ChapterWhale Agent v1", version="1.0.0",
                   docs_url=None, redoc_url=None, openapi_url=None)
     PREFIX = prefix.rstrip("/")
-    token = author_token or secrets.token_urlsafe(24)
+    if not author_token:
+        raise ValueError("an explicit author_token is required; implicit token bootstrap is disabled")
+    token = author_token
     app.state.application = application
     app.state.author_token = token
     allowed_hosts = {
         item.strip().lower()
-        for item in os.environ.get("CW_ALLOWED_HOSTS", "127.0.0.1,localhost,::1,testserver").split(",")
+        for item in os.environ.get("CW_ALLOWED_HOSTS", "127.0.0.1,localhost,::1").split(",")
         if item.strip()
     }
 
@@ -121,8 +124,7 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
                                                           "message": "host is not allowed", "retryable": False,
                                                           "details": {}, "opId": None})
         path = request.url.path.rstrip("/") or "/"
-        public = (path.endswith("/capabilities") or path.endswith("/health")
-                  or path.endswith("/auth/session"))
+        public = path.endswith("/capabilities") or path.endswith("/health")
         if path.startswith(PREFIX or "/") and not public and not _authorized(request):
             return JSONResponse(status_code=403, content={"code": "forbidden",
                                                           "message": "author channel required", "retryable": False,
@@ -149,9 +151,11 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
 
     @app.get(PREFIX + "/auth/session")
     def auth_session(request: Request):
-        # Loopback-only bootstrap for the hosted workbench.  A real remote
-        # client must not be able to mint the author token just by spoofing
-        # Host: localhost.  TestClient uses the synthetic "testclient" peer.
+        # Loopback and X-Novel-Helper are not identities: model-driven local
+        # requests can set both.  The explicit author credential is mandatory.
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden",
+                                                         "message": "author channel required"})
         peer = request.client.host if request.client is not None else ""
         if peer not in ("127.0.0.1", "::1", "testclient"):
             raise HTTPException(status_code=403, detail={"code": "forbidden",
@@ -198,10 +202,10 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
 
     @app.post(PREFIX + "/sessions/{session_id}/turns", status_code=202)
     def submit_turn(session_id: str, body: TurnBody):
-        return application.submit_turn(session_id, body.text, client_message_id=body.clientMessageId,
-                                       attachments=body.attachmentRefs,
-                                       expected_session_rev=body.expectedSessionRev,
-                                       budget=body.budget)
+        return application.submit_turn_async(session_id, body.text, client_message_id=body.clientMessageId,
+                                             attachments=body.attachmentRefs,
+                                             expected_session_rev=body.expectedSessionRev,
+                                             budget=body.budget, scene=body.scene)
 
     @app.get(PREFIX + "/sessions/{session_id}/events")
     async def events(session_id: str, after: int = Query(0, ge=0),
@@ -243,8 +247,11 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
             raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
         from cw_core.agent.controls import RunControls
 
-        return RunControls(application.store).apply(run_id, action=body.action, op_id=body.opId,
+        result = RunControls(application.store).apply(run_id, action=body.action, op_id=body.opId,
                                                     expected_rev=body.expectedRev, amendment=body.amendment)
+        if body.action == "cancel":
+            application.loop.cancel(run_id)
+        return result
 
     @app.post(PREFIX + "/runs/{run_id}/recover")
     def recover(run_id: str, request: Request):

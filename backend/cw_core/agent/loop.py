@@ -60,6 +60,7 @@ class AgentLoop:
         self.default_binding = default_binding or Binding("fake", "fake-1")
         self.services = services or {}
         self.current_fence: Dict[str, int] = {}
+        self.cancel_tokens: Dict[str, CancelToken] = {}
 
     # -- public API -------------------------------------------------------
     def start_run(
@@ -121,6 +122,14 @@ class AgentLoop:
                 (json.dumps(response, ensure_ascii=False), session_id, client_message_id),
             )
 
+    def cancel(self, run_id: str) -> bool:
+        """Interrupt the live model/tool wait after RunControls persists cancellation."""
+        token = self.cancel_tokens.get(run_id)
+        if token is None:
+            return False
+        token.cancel()
+        return True
+
     def execute(
         self,
         run_id: str,
@@ -143,9 +152,11 @@ class AgentLoop:
         except Conflict as exc:
             return {"run": run, "events": [], "blocked": exc.message}
         self.current_fence[run_id] = fence
+        cancel = CancelToken()
+        self.cancel_tokens[run_id] = cancel
         self.store.transition(run_id, "running")
         self.journal.append("run.started", {"runId": run_id}, session_id=run["sessionId"], book_id=run["bookId"])
-        history = ContextBuilder(self.journal).build(run["sessionId"], book_id=run["bookId"])
+        history = ContextBuilder(self.journal, books=self.services.get("book_store")).build(run["sessionId"], book_id=run["bookId"])
         if history and history[-1]["role"] == "user" and history[-1]["content"].strip() == user_text.strip():
             history = history[:-1]
         messages: List[Dict[str, Any]] = [
@@ -204,14 +215,20 @@ class AgentLoop:
                 rounds += 1
                 step_id = self.store.add_step(run_id, ordinal=self.store.next_ordinal(run_id), kind="model",
                                               plan_rev=self.store.run(run_id)["planRev"])
-                binding, effort, scene = self._route("general")
+                scene_candidate = str(run.get("purpose") or "general")
+                from ..models.routing import SCENE_DEFAULTS
+                binding, effort, scene = self._route(
+                    scene_candidate if scene_candidate in SCENE_DEFAULTS else "general")
+                config_service = self.services.get("config_service")
+                config_rev = int(config_service.snapshot().get("revision", 0)) if config_service else 0
                 attempt_id = None
+                logical_call_id = new_id("lc")
                 if self.ledger is not None:
                     try:
                         attempt = self.ledger.reserve(
-                            logical_call_id=new_id("lc"), ordinal=1, scope="book" if run["bookId"] else "workspace",
+                            logical_call_id=logical_call_id, ordinal=1, scope="book" if run["bookId"] else "workspace",
                             scene=scene, provider_id=binding.provider_id, model_id=binding.model_id,
-                            config_rev=0, effort_requested=effort, effort_effective=effort,
+                            config_rev=config_rev, effort_requested=effort, effort_effective=effort,
                             run_id=run_id, step_id=step_id, book_id=run["bookId"],
                         )
                     except CwError as exc:
@@ -223,15 +240,14 @@ class AgentLoop:
                     self.ledger.dispatch(attempt_id)
                 request = ModelRequest(
                     binding=binding, messages=messages, tools=self.tools.model_tools(), effort=effort,
-                    book_id=run["bookId"], scene=scene, logical_call_id=new_id("lc"),
-                    attempt_id=attempt_id or "", config_rev=0,
+                    book_id=run["bookId"], scene=scene, logical_call_id=logical_call_id,
+                    attempt_id=attempt_id or "", config_rev=config_rev,
                 )
                 text_parts: List[str] = []
                 tool_calls: List[Dict[str, Any]] = []
                 usage = None
                 final_reason = None
                 error = None
-                cancel = CancelToken()
                 try:
                     for event in self.model.stream(request, cancel):
                         if event.type == "text_delta":
@@ -399,6 +415,7 @@ class AgentLoop:
         finally:
             self.store.release_lease(run_id, owner)
             self.current_fence.pop(run_id, None)
+            self.cancel_tokens.pop(run_id, None)
 
     def _client_message_id(self, run_id: str, session_id: str) -> str:
         row = self.store.db.one(
@@ -492,6 +509,7 @@ class AgentLoop:
         ctx = ToolContext(workspace_id=run.get("workspaceId") or "", book_id=run["bookId"],
                           session_id=run["sessionId"], run_id=run_id, scope=call_scope,
                           clock=self.clock, services=self.services,
+                          cancel=self.cancel_tokens.get(run_id),
                           call_id=call["callId"], op_id=call["opId"])
         from ..models.metered import TOOL_SCOPE
 
@@ -531,6 +549,9 @@ class AgentLoop:
         """Inspect an interrupted run and decide play / reconcile / wait."""
         run = self.store.run(run_id)
         actions = []
+        model_attempts = []
+        if self.ledger is not None:
+            model_attempts = self.ledger.recover_interrupted(run_id=run_id)
         for call in self.store.calls(run_id):
             if call["status"] == "dispatching":
                 tool = self.tools.get(call["toolId"])
@@ -545,6 +566,8 @@ class AgentLoop:
                     self.store.mark_unknown(call["callId"], {"code": "needs_reconciliation",
                                                              "message": "external effect unknown"})
                     actions.append({"callId": call["callId"], "action": "reconcile"})
-        if run["state"] == "running":
+        if self.store.run(run_id)["state"] == "running":
             self.store.transition(run_id, "queued")
-        return {"run": self.store.run(run_id), "actions": actions}
+        return {"run": self.store.run(run_id), "actions": actions,
+                "modelAttempts": [{"attemptId": item["attemptId"], "status": item["status"]}
+                                  for item in model_attempts]}

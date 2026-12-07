@@ -19,7 +19,7 @@
  * to report state and spawns the manager the user configured.
  */
 import Schema from '@deepseek-ai/schemastery';
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Agent as HttpAgent, request as httpRequest } from 'node:http';
 import { Readable } from 'node:stream';
 import {
@@ -149,6 +149,7 @@ export function resolveConfig(config = {}) {
     stopOnDispose: config.stopOnDispose === true,
     upstreamTimeoutMs: Number(config.upstreamTimeoutMs) || DEFAULT_UPSTREAM_TIMEOUT_MS,
     maxBodyBytes: Number(config.maxBodyBytes) || DEFAULT_MAX_BODY_BYTES,
+    agentV1: config.agentV1 === true,
   };
 }
 
@@ -711,12 +712,14 @@ async function ensureStarted(config, signal) {
     try {
       fdOut = openSync(outPath, 'a');
       fdErr = openSync(errPath, 'a');
+      const childEnv = managedEnvironment(config);
+      if (config.agentAuthorToken) childEnv.CW_AUTHOR_TOKEN = config.agentAuthorToken;
       child = spawn(config.python, args, {
         cwd: config.rootDir,
         detached: true,
         windowsHide: true,
         stdio: ['ignore', fdOut, fdErr],
-        env: managedEnvironment(config),
+        env: childEnv,
       });
       // A missing interpreter emits 'error' asynchronously; without a listener the
       // whole Host process would see an unhandled 'error' event (audit F23).
@@ -1367,9 +1370,10 @@ async function requestUpstream(config, method, path, body, signal) {
       payload = JSON.stringify(body ?? {});
     }
     if (path.startsWith('/api/v1/')) {
-      const token = process.env.CW_AUTHOR_TOKEN || cachedAuthorToken;
+      const token = process.env.CW_AUTHOR_TOKEN || config.agentAuthorToken || cachedAuthorToken;
       if (token) headers.authorization = `Bearer ${token}`;
     }
+    const configuredToken = process.env.CW_AUTHOR_TOKEN || config.agentAuthorToken;
     const doFetch = async (extraHeaders = {}) => fetch(`${baseUrl(config)}${path}`, {
       method,
       headers: { ...headers, ...extraHeaders },
@@ -1377,7 +1381,8 @@ async function requestUpstream(config, method, path, body, signal) {
       signal: controller.signal,
     });
     let response = await doFetch();
-    if (response.status === 403 && path.startsWith('/api/v1/')) {
+    if (response.status === 403 && path.startsWith('/api/v1/') && !configuredToken) {
+      cachedAuthorToken = null;
       const token = await authorToken(config);
       if (token) response = await doFetch({ authorization: `Bearer ${token}` });
     }
@@ -1397,7 +1402,9 @@ async function requestUpstream(config, method, path, body, signal) {
 
 let cachedAuthorToken = null;
 async function authorToken(config) {
-  if (process.env.CW_AUTHOR_TOKEN) return process.env.CW_AUTHOR_TOKEN;
+  if (process.env.CW_AUTHOR_TOKEN || config.agentAuthorToken) {
+    return process.env.CW_AUTHOR_TOKEN || config.agentAuthorToken;
+  }
   if (cachedAuthorToken) return cachedAuthorToken;
   try {
     const response = await fetch(`${baseUrl(config)}/api/v1/auth/session`, {
@@ -1430,6 +1437,13 @@ function assertToolPath(path, method) {
   }
   if (decoded.includes('\\') || decoded.includes('\0')) {
     throw new Error('path 不允许包含反斜杠或空字节');
+  }
+  // The legacy free-form tool is not an agent-v1 client.  v1 access goes only
+  // through chapter_whale_run, whose fixed session/turn methods are checked by
+  // the Python author-channel boundary.  In particular, never let a model turn
+  // auth/session into a token oracle or mint arbitrary v1 writes.
+  if (decoded === '/api/v1' || decoded.startsWith('/api/v1/')) {
+    throw new Error('agent v1 路径禁止经通用工具访问，请使用 chapter_whale_run 语义工具');
   }
   if (!decoded.startsWith('/')) {
     throw new Error('path 必须以 /api/ 开头');
@@ -1478,6 +1492,31 @@ export function makeAgentTool(ctx, config) {
     }
     return parsed;
   };
+  const getJson = async (path, signal) => {
+    const { response, parsed } = await requestUpstream(config, 'GET', path, undefined, signal);
+    if (!response.ok) throw new Error(`${response.status} ${parsed?.message || parsed?.code || '请求失败'}`);
+    return parsed;
+  };
+  const waitForTurn = async (sessionId, accepted, signal) => {
+    let turn = accepted;
+    const deadline = Date.now() + Math.max(1000, config.upstreamTimeoutMs || 120_000);
+    while (turn.state === 'queued' || turn.state === 'running') {
+      if (Date.now() >= deadline) return turn;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (signal?.aborted) throw signal.reason || new Error('aborted');
+      const snapshot = await getJson(`/api/v1/sessions/${encodeURIComponent(sessionId)}/snapshot`, signal);
+      const status = snapshot?.run?.status;
+      if (typeof status === 'string') turn = { ...turn, state: status };
+      if (Array.isArray(snapshot?.approvals) && snapshot.approvals.length > 0) {
+        turn.approval = snapshot.approvals[0];
+      }
+      if (['completed', 'failed', 'cancelled', 'needs_reconciliation'].includes(turn.state)) {
+        const message = [...(snapshot?.messages || [])].reverse().find((item) => item?.role === 'assistant');
+        turn.finalText = typeof message?.text === 'string' ? message.text : (turn.finalText || '');
+      }
+    }
+    return turn;
+  };
   return {
     name: 'chapter_whale_run',
     description:
@@ -1489,6 +1528,10 @@ export function makeAgentTool(ctx, config) {
         bookId: { type: 'string', description: '作品 ID；缺省使用最近一次会话的作品' },
         text: { type: 'string', description: '作者原话' },
         sessionId: { type: 'string', description: '已有会话 ID（可选）' },
+        clientMessageId: {
+          type: 'string',
+          description: '调用方生成的回合幂等键；网络或宿主重试必须复用同一值（可选）',
+        },
       },
       required: ['text'],
       additionalProperties: false,
@@ -1502,10 +1545,24 @@ export function makeAgentTool(ctx, config) {
         sessionId = created.sessionId;
         if (created.bookId || args?.bookId) sessions.set(created.bookId || args.bookId, sessionId);
       }
-      const turn = await postJson(`/api/v1/sessions/${encodeURIComponent(sessionId)}/turns`, {
-        clientMessageId: `dsh-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
-        text: String(args?.text || ''),
+      const text = String(args?.text || '');
+      let clientMessageId = args?.clientMessageId;
+      if (clientMessageId !== undefined
+          && (typeof clientMessageId !== 'string' || !clientMessageId.trim() || clientMessageId.length > 200)) {
+        throw new Error('clientMessageId 必须是 1–200 字符的非空字符串');
+      }
+      if (!clientMessageId) {
+        const hostCallId = exec?.toolCallId || exec?.callId || exec?.id || '';
+        const digest = createHash('sha256').update(JSON.stringify({
+          sessionId, bookId: args?.bookId || '', text, hostCallId,
+        })).digest('hex').slice(0, 40);
+        clientMessageId = `dsh-${digest}`;
+      }
+      const accepted = await postJson(`/api/v1/sessions/${encodeURIComponent(sessionId)}/turns`, {
+        clientMessageId,
+        text,
       }, signal);
+      const turn = await waitForTurn(sessionId, accepted, signal);
       const pending = turn.approval || null;
       return {
         ok: true,
@@ -1691,10 +1748,18 @@ export function apply(ctx, config = {}) {
     }, 'chapter-whale: host models');
   });
   installRoutes(ctx, resolved, token);
-  ctx.effect(() => {
-    const dispose = ctx.tools.register(makeTool(ctx, resolved));
-    return typeof dispose === 'function' ? dispose : () => {};
-  }, 'novel-helper: tool');
+  if (resolved.agentV1 && !process.env.CW_AUTHOR_TOKEN) {
+    // The host and its spawned manager share this high-entropy value through
+    // the child environment.  It is never registered as a model-visible tool
+    // argument or returned by an anonymous auth/session endpoint.
+    resolved.agentAuthorToken = randomBytes(32).toString('base64url');
+  }
+  if (!resolved.agentV1) {
+    ctx.effect(() => {
+      const dispose = ctx.tools.register(makeTool(ctx, resolved));
+      return typeof dispose === 'function' ? dispose : () => {};
+    }, 'novel-helper: tool');
+  }
   if (resolved.agentV1) {
     ctx.effect(() => {
       const dispose = ctx.tools.register(makeAgentTool(ctx, resolved));

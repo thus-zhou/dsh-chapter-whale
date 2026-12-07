@@ -10023,16 +10023,50 @@ function normalizeSnapshot(payload) {
     resources
   };
 }
+function flattenCostGroups(rawGroups, unknownCount, totals = false) {
+  const result = [];
+  let unknownAssigned = false;
+  for (const rawGroup of rawGroups) {
+    if (!isRecord(rawGroup) || !isRecord(rawGroup.byCurrency)) continue;
+    const group = asString(rawGroup.group, "unattributed");
+    for (const [currency, rawBucket] of Object.entries(rawGroup.byCurrency)) {
+      if (!isRecord(rawBucket)) continue;
+      const billed = Number(rawBucket.billed ?? 0);
+      const rated = Number(rawBucket.rated ?? 0);
+      const estimated = Number(rawBucket.estimated ?? 0);
+      result.push({
+        key: totals ? currency : group,
+        label: totals ? currency : group,
+        currency,
+        billed: String(Number.isFinite(billed) ? billed : 0),
+        rated: String(Number.isFinite(rated) ? rated : 0),
+        estimated: String(Number.isFinite(estimated) ? estimated : 0),
+        unknownCount: unknownAssigned ? 0 : unknownCount
+      });
+      unknownAssigned = true;
+    }
+  }
+  return result;
+}
 function normalizeCostReport(payload, groupBy) {
   if (!isRecord(payload)) {
     throw contractMismatch("成本报表不是对象", { received: typeof payload });
   }
+  const truncated = payload.truncated === true || typeof payload.nextCursor === "string";
+  if (truncated && payload.totalsComplete !== true) {
+    throw contractMismatch("成本明细已分页，响应缺少完整 totals；拒绝把当前页冒充总额", {
+      nextCursor: asString(payload.nextCursor),
+      totalsComplete: payload.totalsComplete === true
+    });
+  }
   if (Array.isArray(payload.totals) && Array.isArray(payload.groups)) {
+    const groupedTotals = payload.totals.some((item) => isRecord(item) && isRecord(item.byCurrency));
+    const groupedGroups = payload.groups.some((item) => isRecord(item) && isRecord(item.byCurrency));
     return {
       asOf: asString(payload.asOf, (/* @__PURE__ */ new Date()).toISOString()),
       groupBy: payload.groupBy ?? groupBy,
-      totals: payload.totals,
-      groups: payload.groups,
+      totals: groupedTotals ? flattenCostGroups(payload.totals, asNumber(payload.unknownCount), true) : payload.totals,
+      groups: groupedGroups ? flattenCostGroups(payload.groups, asNumber(payload.pageUnknownCount)) : payload.groups,
       nextCursor: typeof payload.nextCursor === "string" ? payload.nextCursor : null
     };
   }
@@ -10147,6 +10181,37 @@ var HttpTransport = class {
     this.fetchImpl = options.fetchImpl ?? fetch.bind(globalThis);
     this.reconnectBaseMs = Math.max(1, options.reconnectBaseMs ?? 1e3);
     this.reconnectMaxMs = Math.max(this.reconnectBaseMs, options.reconnectMaxMs ?? 3e4);
+    this.requestTimeoutMs = Math.max(1, options.requestTimeoutMs ?? 3e4);
+  }
+  async fetchWithTimeout(url, init) {
+    const controller = new AbortController();
+    const upstream = init.signal ?? null;
+    const forwardAbort = () => controller.abort(upstream?.reason);
+    if (upstream?.aborted) forwardAbort();
+    else upstream?.addEventListener("abort", forwardAbort, { once: true });
+    let timer;
+    const timeout = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const error = new WorkbenchApiError({
+          code: "capability_unavailable",
+          message: `HTTP 请求超时（${this.requestTimeoutMs}ms）`,
+          retryable: true,
+          details: { timeoutMs: this.requestTimeoutMs },
+          opId: null
+        });
+        controller.abort(error);
+        reject(error);
+      }, this.requestTimeoutMs);
+    });
+    try {
+      return await Promise.race([
+        this.fetchImpl(url, { ...init, signal: controller.signal }),
+        timeout
+      ]);
+    } finally {
+      if (timer !== void 0) clearTimeout(timer);
+      upstream?.removeEventListener("abort", forwardAbort);
+    }
   }
   /**
    * tokenProvider 未配置时，从宿主的 loopback 会话入口取作者令牌并缓存。
@@ -10160,7 +10225,7 @@ var HttpTransport = class {
     if (this.authToken) return this.authToken;
     if (!this.authTokenPromise) {
       this.authTokenPromise = (async () => {
-        const response = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/session`, {
+        const response = await this.fetchWithTimeout(`${this.baseUrl}/api/v1/auth/session`, {
           method: "GET",
           headers: { Accept: "application/json" }
         });
@@ -10215,7 +10280,7 @@ var HttpTransport = class {
       "Content-Type": "application/json",
       ...init.headers
     });
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, { ...init, headers });
+    const response = await this.fetchWithTimeout(`${this.baseUrl}${path}`, { ...init, headers });
     if (!response.ok) {
       let body = null;
       try {
@@ -10815,8 +10880,7 @@ var WorkbenchStore = class {
       const receipt = await this.transport.decideApproval(approvalId, {
         decision,
         scopeChoice,
-        expectedPolicyRev: approval.policyRev,
-        ...approval.nonce ? { nonce: approval.nonce } : {}
+        expectedPolicyRev: approval.policyRev
       });
       this.dispatch({ type: "APPROVAL_DECIDED", receipt, meta });
       void this.resync(meta);
@@ -11018,7 +11082,8 @@ var WorkbenchStore = class {
       if (this.state.project.generation !== generation || (this.state.project.currentBookId ?? void 0) !== bookId) {
         return;
       }
-      this.dispatch({ type: "GRANTS_LOADED", grants });
+      const visible = bookId ? grants.filter((grant) => grant.scope?.bookId === bookId) : grants;
+      this.dispatch({ type: "GRANTS_LOADED", grants: visible });
     } catch (error) {
       this.dispatch({ type: "GRANTS_ERROR", error: errorText(toWorkbenchError(error)) });
     }

@@ -215,6 +215,7 @@ class UsageLedger:
             "SELECT attempt_id, status FROM model_attempts WHERE " + " AND ".join(clauses), params
         )
         out = []
+        unknown_dispatched = False
         for row in rows:
             if row["status"] == "reserved":
                 # Never dispatched: release the reservation instead of
@@ -227,8 +228,9 @@ class UsageLedger:
                     self.budget.release_attempt(row["attempt_id"])
                 out.append(self.attempt(row["attempt_id"]))
             else:
+                unknown_dispatched = True
                 out.append(self.interrupt(row["attempt_id"], error="interrupted before settlement"))
-        if run_id and out:
+        if run_id and unknown_dispatched:
             with self.db.tx():
                 self.db.execute(
                     "UPDATE runs SET state='needs_reconciliation', updated_utc=?"
@@ -471,6 +473,64 @@ class UsageLedger:
             return f"refund:{row['providerId']}:{row['invoiceId']}:{original}->{row['lineId']}"
         return f"refund:{base}"
 
+    def _cost_aggregates(self, rows: List[Any]) -> tuple[List[Dict[str, Any]], int]:
+        """Aggregate the supplied attempts without letting a detail page hide charges."""
+
+        entries_by_attempt: Dict[str, List[Any]] = {}
+        attempt_ids = [row["attempt_id"] for row in rows]
+        for offset in range(0, len(attempt_ids), 500):
+            chunk = attempt_ids[offset:offset + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            entry_rows = self.db.query(
+                "SELECT * FROM charge_entries WHERE attempt_id IN (" + placeholders + ") ORDER BY attempt_id, rev",
+                chunk,
+            )
+            for entry in entry_rows:
+                entries_by_attempt.setdefault(entry["attempt_id"], []).append(entry)
+        buckets: Dict[str, Dict[str, Any]] = {}
+        unknown = 0
+        for row in rows:
+            key = row["grp"]
+            bucket = buckets.setdefault(key, {"group": key, "byCurrency": {}})
+            entries = entries_by_attempt.get(row["attempt_id"], [])
+            summary = self._summary(entries)
+            if summary["count"] == 0:
+                unknown += 1
+                continue
+            for entry in entries:
+                if entry["charge_kind"] == "unknown" or entry["amount"] is None:
+                    continue
+                kind = entry["charge_kind"]
+                if kind not in ("billed", "rated", "estimated"):
+                    continue
+                currency = entry["currency"]
+                target = bucket["byCurrency"].setdefault(
+                    currency, {"billed": Decimal(0), "rated": Decimal(0), "estimated": Decimal(0),
+                               "refund": Decimal(0), "billedGross": Decimal(0), "count": 0}
+                )
+                value = _entry_amount(entry["amount"])
+                target[kind] += value
+                if kind == "billed":
+                    if entry["adjustment"] == "refund" or value < 0:
+                        target["refund"] += -value
+                    else:
+                        target["billedGross"] += value
+                target["count"] += 1
+        groups = []
+        for bucket in buckets.values():
+            rendered = {"group": bucket["group"], "byCurrency": {}}
+            for currency, entry in bucket["byCurrency"].items():
+                rendered["byCurrency"][currency] = {
+                    "billed": format_money(entry["billed"]),
+                    "rated": format_money(entry["rated"]),
+                    "estimated": format_money(entry["estimated"]),
+                    "refund": format_money(entry["refund"]),
+                    "billedGross": format_money(entry["billedGross"]),
+                    "count": entry["count"],
+                }
+            groups.append(rendered)
+        return groups, unknown
+
     def costs(
         self,
         *,
@@ -528,66 +588,28 @@ class UsageLedger:
         page_rows = self.db.query(page_sql, (*page_params, page_limit + 1))
         has_more = len(page_rows) > page_limit
         page_rows = page_rows[:page_limit]
-        entries_by_attempt: Dict[str, List[Any]] = {}
-        if page_rows:
-            ids = [row["attempt_id"] for row in page_rows]
-            placeholders = ",".join("?" for _ in ids)
-            entry_rows = self.db.query(
-                "SELECT * FROM charge_entries WHERE attempt_id IN (" + placeholders + ") ORDER BY attempt_id, rev",
-                ids,
-            )
-            for entry in entry_rows:
-                entries_by_attempt.setdefault(entry["attempt_id"], []).append(entry)
-        buckets: Dict[str, Dict[str, Any]] = {}
-        unknown = 0
-        for row in page_rows:
-            key = row["grp"]
-            bucket = buckets.setdefault(key, {"group": key, "byCurrency": {}})
-            entries = entries_by_attempt.get(row["attempt_id"], [])
-            summary = self._summary(entries)
-            if summary["count"] == 0:
-                unknown += 1
-                continue
-            for entry in entries:
-                if entry["charge_kind"] == "unknown" or entry["amount"] is None:
-                    continue
-                kind = entry["charge_kind"]
-                if kind not in ("billed", "rated", "estimated"):
-                    continue
-                currency = entry["currency"]
-                target = bucket["byCurrency"].setdefault(
-                    currency, {"billed": Decimal(0), "rated": Decimal(0), "estimated": Decimal(0),
-                               "refund": Decimal(0), "billedGross": Decimal(0), "count": 0}
-                )
-                value = _entry_amount(entry["amount"])
-                target[kind] += value
-                if kind == "billed":
-                    if entry["adjustment"] == "refund" or value < 0:
-                        target["refund"] += -value
-                    else:
-                        target["billedGross"] += value
-                target["count"] += 1
-        groups = []
-        for bucket in buckets.values():
-            rendered = {"group": bucket["group"], "byCurrency": {}}
-            for currency, entry in bucket["byCurrency"].items():
-                rendered["byCurrency"][currency] = {
-                    "billed": format_money(entry["billed"]),
-                    "rated": format_money(entry["rated"]),
-                    "estimated": format_money(entry["estimated"]),
-                    "refund": format_money(entry["refund"]),
-                    "billedGross": format_money(entry["billedGross"]),
-                    "count": entry["count"],
-                }
-            groups.append(rendered)
+        groups, page_unknown = self._cost_aggregates(page_rows)
         next_cursor = None
         if has_more and page_rows:
             last = page_rows[-1]
             next_cursor = f"{last['started_utc']}|{last['attempt_id']}"
+        if has_more:
+            all_rows = self.db.query(
+                f"SELECT a.attempt_id, a.started_utc, {key_expr} AS grp FROM model_attempts a WHERE "
+                + " AND ".join(clauses) + " ORDER BY a.started_utc, a.attempt_id",
+                params,
+            )
+            totals, total_unknown = self._cost_aggregates(all_rows)
+        else:
+            totals, total_unknown = groups, page_unknown
         return {
             "groupBy": group_by,
             "groups": groups,
-            "unknownCount": unknown,
+            "totals": totals,
+            "totalsComplete": True,
+            "truncated": has_more,
+            "unknownCount": total_unknown,
+            "pageUnknownCount": page_unknown,
             "limit": page_limit,
             "nextCursor": next_cursor,
             "pendingAttribution": self._pending_attribution(),

@@ -199,15 +199,19 @@ class AIService:
             return False
         return host in {'127.0.0.1', 'localhost', '::1'}
 
-    def _reasoning_options(self):
-        # User settings take precedence over automatic stage recommendations.
+    def _reasoning_options(self, effort=None):
+        # User settings take precedence over automatic stage recommendations;
+        # an explicit Agent request effort is scoped to this invocation only.
+        if effort is not None and effort not in {'auto', 'off', 'low', 'medium', 'high', 'max'}:
+            raise ValueError('Unsupported reasoning effort')
+        setting = self.reasoning_setting if effort is None else effort
         # Gateways accept OpenAI effort names and map their native levels.
-        if self.reasoning_setting!='auto':
+        if setting!='auto':
             native=self.model.casefold().split('/')[-1]
             local=urlsplit(self.base_url).hostname in {'127.0.0.1','localhost','::1'}
             if not local and (native.startswith('deepseek-') or native.startswith('glm-')):
-                return {'thinking':{'type':'disabled'}} if self.reasoning_setting=='off' else {'thinking':{'type':'enabled'},'reasoning_effort':self.reasoning_setting}
-            return {'reasoning_effort':'none' if self.reasoning_setting=='off' else self.reasoning_setting}
+                return {'thinking':{'type':'disabled'}} if setting=='off' else {'thinking':{'type':'enabled'},'reasoning_effort':setting}
+            return {'reasoning_effort':'none' if setting=='off' else setting}
         if self.provider_managed_tokens:
             # Auto means the provider's default, not an implicit per-stage
             # low effort or a hidden without_thinking override.
@@ -346,6 +350,7 @@ class AIService:
         tools: List[Dict],
         temperature: float = 0.3,
         max_tokens: int = 2000,
+        effort=None,
     ) -> Dict[str, Any]:
         """带 function calling 的单轮请求（agent 侦查阶段专用）。
 
@@ -373,7 +378,7 @@ class AIService:
             "tools": tools,
             "tool_choice": "auto",
         }
-        payload.update(self._reasoning_options())
+        payload.update(self._reasoning_options(effort))
 
         self._debug(f"AI Tools Request (Model: {self.model}, tools={len(tools)})")
 

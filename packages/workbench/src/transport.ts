@@ -13,6 +13,7 @@ import {
   type ChapterCommitInput,
   type ChapterCommitReceiptDTO,
   type CostQuery,
+  type CostBucketDTO,
   type CostReportDTO,
   type CreateSessionInput,
   type ErrorCode,
@@ -165,20 +166,58 @@ export function normalizeSnapshot(payload: unknown): SessionSnapshotDTO {
   };
 }
 
+function flattenCostGroups(rawGroups: unknown[], unknownCount: number, totals = false): CostBucketDTO[] {
+  const result: CostBucketDTO[] = [];
+  let unknownAssigned = false;
+  for (const rawGroup of rawGroups) {
+    if (!isRecord(rawGroup) || !isRecord(rawGroup.byCurrency)) continue;
+    const group = asString(rawGroup.group, 'unattributed');
+    for (const [currency, rawBucket] of Object.entries(rawGroup.byCurrency)) {
+      if (!isRecord(rawBucket)) continue;
+      const billed = Number(rawBucket.billed ?? 0);
+      const rated = Number(rawBucket.rated ?? 0);
+      const estimated = Number(rawBucket.estimated ?? 0);
+      result.push({
+        key: totals ? currency : group,
+        label: totals ? currency : group,
+        currency: currency as CostBucketDTO['currency'],
+        billed: String(Number.isFinite(billed) ? billed : 0),
+        rated: String(Number.isFinite(rated) ? rated : 0),
+        estimated: String(Number.isFinite(estimated) ? estimated : 0),
+        unknownCount: unknownAssigned ? 0 : unknownCount,
+      });
+      unknownAssigned = true;
+    }
+  }
+  return result;
+}
+
 /**
  * 兼容工作台报表形状与 UsageLedger.costs 的真实形状：
- * 服务端返回 {groupBy, groups:[{group, byCurrency}], unknownCount}。
+ * 服务端返回 {groupBy, groups:[{group, byCurrency}], totals, totalsComplete}。
  */
 export function normalizeCostReport(payload: unknown, groupBy: CostQuery['groupBy']): CostReportDTO {
   if (!isRecord(payload)) {
     throw contractMismatch('成本报表不是对象', { received: typeof payload });
   }
+  const truncated = payload.truncated === true || typeof payload.nextCursor === 'string';
+  if (truncated && payload.totalsComplete !== true) {
+    throw contractMismatch('成本明细已分页，响应缺少完整 totals；拒绝把当前页冒充总额', {
+      nextCursor: asString(payload.nextCursor), totalsComplete: payload.totalsComplete === true,
+    });
+  }
   if (Array.isArray(payload.totals) && Array.isArray(payload.groups)) {
+    const groupedTotals = payload.totals.some((item) => isRecord(item) && isRecord(item.byCurrency));
+    const groupedGroups = payload.groups.some((item) => isRecord(item) && isRecord(item.byCurrency));
     return {
       asOf: asString(payload.asOf, new Date().toISOString()),
       groupBy: (payload.groupBy as CostQuery['groupBy']) ?? groupBy,
-      totals: payload.totals as CostReportDTO['totals'],
-      groups: payload.groups as CostReportDTO['groups'],
+      totals: groupedTotals
+        ? flattenCostGroups(payload.totals, asNumber(payload.unknownCount), true)
+        : payload.totals as CostReportDTO['totals'],
+      groups: groupedGroups
+        ? flattenCostGroups(payload.groups, asNumber(payload.pageUnknownCount))
+        : payload.groups as CostReportDTO['groups'],
       nextCursor: typeof payload.nextCursor === 'string' ? payload.nextCursor : null,
     };
   }
@@ -298,6 +337,8 @@ export interface HttpTransportOptions {
   baseUrl: string;
   tokenProvider?: () => string | Promise<string>;
   fetchImpl?: typeof fetch;
+  /** 非 SSE 请求的总超时；流式订阅不使用此上限。 */
+  requestTimeoutMs?: number;
   /** SSE 断流后的重连基数与上限，测试可缩短。 */
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
@@ -310,6 +351,7 @@ export class HttpTransport implements WorkbenchTransport {
   private readonly fetchImpl: typeof fetch;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
+  private readonly requestTimeoutMs: number;
   private authToken: string | null = null;
   private authTokenPromise: Promise<string> | null = null;
 
@@ -319,6 +361,35 @@ export class HttpTransport implements WorkbenchTransport {
     this.fetchImpl = options.fetchImpl ?? fetch.bind(globalThis);
     this.reconnectBaseMs = Math.max(1, options.reconnectBaseMs ?? 1000);
     this.reconnectMaxMs = Math.max(this.reconnectBaseMs, options.reconnectMaxMs ?? 30_000);
+    this.requestTimeoutMs = Math.max(1, options.requestTimeoutMs ?? 30_000);
+  }
+
+  private async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+    const controller = new AbortController();
+    const upstream = init.signal ?? null;
+    const forwardAbort = () => controller.abort(upstream?.reason);
+    if (upstream?.aborted) forwardAbort();
+    else upstream?.addEventListener('abort', forwardAbort, { once: true });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const error = new WorkbenchApiError({
+          code: 'capability_unavailable', message: `HTTP 请求超时（${this.requestTimeoutMs}ms）`,
+          retryable: true, details: { timeoutMs: this.requestTimeoutMs }, opId: null,
+        });
+        controller.abort(error);
+        reject(error);
+      }, this.requestTimeoutMs);
+    });
+    try {
+      return await Promise.race([
+        this.fetchImpl(url, { ...init, signal: controller.signal }),
+        timeout,
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      upstream?.removeEventListener('abort', forwardAbort);
+    }
   }
 
   /**
@@ -333,7 +404,7 @@ export class HttpTransport implements WorkbenchTransport {
     if (this.authToken) return this.authToken;
     if (!this.authTokenPromise) {
       this.authTokenPromise = (async () => {
-        const response = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/session`, {
+        const response = await this.fetchWithTimeout(`${this.baseUrl}/api/v1/auth/session`, {
           method: 'GET',
           headers: { Accept: 'application/json' },
         });
@@ -392,7 +463,7 @@ export class HttpTransport implements WorkbenchTransport {
       'Content-Type': 'application/json',
       ...(init.headers as Record<string, string> | undefined),
     });
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, { ...init, headers });
+    const response = await this.fetchWithTimeout(`${this.baseUrl}${path}`, { ...init, headers });
     if (!response.ok) {
       let body: unknown = null;
       try {

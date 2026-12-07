@@ -136,7 +136,7 @@ export interface RunControlReceiptDTO {
 }
 
 export type ApprovalDecision = 'approve_once' | 'approve_always' | 'deny';
-export type ApprovalScopeChoice = 'once' | 'book' | 'tool' | 'job';
+export type ApprovalScopeChoice = 'once' | 'book' | 'tool' | 'job' | 'session';
 
 export interface ApprovalDecisionInput {
   decision: ApprovalDecision;
@@ -171,6 +171,7 @@ export interface ApprovalDTO {
   expiresAt: string | null;
   status: 'pending' | 'resolved';
   decision: ApprovalDecision | null;
+  scopeChoice?: ApprovalScopeChoice | null;
   /** 服务端挑战：受信传输会映射为 nonce，UI 不显示。 */
   nonce?: string;
 }

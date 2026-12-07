@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-import json
+import concurrent.futures
+import logging
 from typing import Any, Dict, List, Optional
 
 from cw_core.errors import Conflict, CwError
 
 
 class JobRunner:
-    def __init__(self, application) -> None:
+    def __init__(self, application, *, max_workers: int = 4) -> None:
         self.app = application
+        self.max_workers = max(1, int(max_workers))
 
     def tick(self, *, owner: str = "worker:local", limit: int = 1) -> List[Dict[str, Any]]:
         self.app.jobs.release_expired()
@@ -20,24 +22,41 @@ class JobRunner:
         for row in jobs:
             try:
                 job = self.app.jobs.job(row["job_id"])
+                if not job["enabled"]:
+                    continue
                 self.app.jobs.materialize(job["jobId"])
                 self.app.jobs.apply_misfire(job["jobId"])
             except Exception as exc:  # noqa: BLE001 - one bad job must not stop the scheduler
+                logging.getLogger(__name__).exception("job materialization failed: %s", row["job_id"])
                 results.append({"jobId": row["job_id"], "state": "error",
                                 "error": f"{type(exc).__name__}: {exc}"})
-        for _ in range(limit):
+        slots = []
+        for _ in range(min(max(1, int(limit)), self.max_workers)):
             slot = self.app.jobs.claim(owner)
             if slot is None:
                 break
+            slots.append(slot)
+
+        def execute(slot):
             try:
-                results.append(self._run_slot(slot, owner))
+                return self._run_slot(slot, owner)
             except Exception as exc:  # noqa: BLE001 - release the slot and continue
+                logging.getLogger(__name__).exception("job slot failed: %s", slot.get("slotId"))
                 try:
                     self.app.jobs.requeue(slot["slotId"], fence=slot["fence"])
                 except Exception:
-                    pass
-                results.append({"slotId": slot["slotId"], "state": "error",
-                                "error": f"{type(exc).__name__}: {exc}"})
+                    logging.getLogger(__name__).exception("job slot requeue failed: %s", slot.get("slotId"))
+                return {"slotId": slot["slotId"], "state": "error",
+                        "error": f"{type(exc).__name__}: {exc}"}
+
+        if len(slots) == 1:
+            results.append(execute(slots[0]))
+        elif slots:
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(len(slots), self.max_workers),
+                    thread_name_prefix="chapterwhale-job") as pool:
+                futures = [pool.submit(execute, slot) for slot in slots]
+                results.extend(future.result() for future in futures)
         return results
 
     def _complete(self, slot: Dict[str, Any], state: str) -> str:
@@ -63,7 +82,7 @@ class JobRunner:
     def _materialize_grants(self, job: Dict[str, Any]) -> None:
         """Apply a job's declared grants to the grant store (idempotently)."""
         grants = job.get("grants") or []
-        if not grants:
+        if not grants or not job.get("enabled", True):
             return
         # Match the scope shape the agent loop builds for a tool call; a grant
         # carrying an extra key (workspacePath) fails closed instead of matching.
@@ -74,7 +93,12 @@ class JobRunner:
             if not tool_pattern:
                 continue
             grant_id = f"gr_{job['jobId']}_{index}"
-            if self.app.db.one("SELECT 1 FROM grants WHERE grant_id=?", (grant_id,)):
+            existing = self.app.db.one("SELECT revoked_at FROM grants WHERE grant_id=?", (grant_id,))
+            if existing:
+                if existing["revoked_at"] is not None and job.get("enabled", True):
+                    # Re-enabling is an author action; restore only this job's
+                    # deterministic grant, never an unrelated principal grant.
+                    self.app.db.execute("UPDATE grants SET revoked_at=NULL WHERE grant_id=?", (grant_id,))
                 continue
             scope = dict(base_scope)
             extra = grant.get("scope")
@@ -83,7 +107,7 @@ class JobRunner:
             scope["bookId"] = job["bookId"]
             self.app.grants.add(
                 subject=job["principalId"], tool_pattern=tool_pattern,
-                risk_ceiling=int(grant.get("riskCeiling", grant.get("risk", 2))),
+                risk_ceiling=int(grant.get("riskCeiling", grant.get("risk", 1))),
                 scope=scope, constraints=grant.get("constraints"),
                 uses_remaining=grant.get("usesRemaining", grant.get("uses")),
                 policy_rev=job["revision"], grant_id=grant_id,
@@ -91,21 +115,11 @@ class JobRunner:
             )
 
     def _budget_for(self, job: Dict[str, Any]) -> Dict[str, Any]:
-        """Resolve a job's budgetGroup into a hard per-run cap.
-
-        A group may be a JSON object (advanced) or a name.  Named groups get a
-        conservative default so an unattended job is never unbounded; this is
-        the product-level cap the audit required, not just a ledger column.
-        """
-        raw = job.get("budgetGroup") or "default"
-        if isinstance(raw, str) and raw.lstrip().startswith("{"):
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict):
-                    return parsed
-            except ValueError:
-                pass
-        return {"maxCny": "50", "maxCalls": 100}
+        """Return only server-owned caps; a model cannot submit budget numbers."""
+        raw = job.get("budgetGroup") or f"job:{job.get('jobId', 'unknown')}"
+        if not isinstance(raw, str) or raw.lstrip().startswith(("{", "[")):
+            raw = f"job:{job.get('jobId', 'unknown')}"
+        return {"group": raw, "maxCny": "50", "maxCalls": 100}
 
     def _run_slot(self, slot: Dict[str, Any], owner: str) -> Dict[str, Any]:
         job = self.app.jobs.job(slot["jobId"])

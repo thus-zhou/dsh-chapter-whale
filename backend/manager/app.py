@@ -1361,20 +1361,34 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
         ops.shutdown()
 
     app = FastAPI(title="番茄小说发布助手", lifespan=lifespan)
+    app.state.model_gateway_status = "not_configured"
+    app.state.agent_v1_health = {"status": "disabled", "protocol": "model-gateway-v1"}
     if os.environ.get("CW_AGENT_V1", "").strip().lower() in ("1", "true", "yes"):
+        app.state.agent_v1_health = {"status": "starting", "protocol": "model-gateway-v1"}
         try:
             from manager import agent_v1
             gateway = None
             try:
                 from integration.model_gateway import ModelGateway
                 gateway = ModelGateway()
-            except Exception:  # noqa: BLE001 - a missing gateway degrades to the fake model
-                gateway = None
+                app.state.model_gateway_status = "ready"
+            except Exception:  # noqa: BLE001 - degraded mode must be observable
+                app.state.model_gateway_status = "degraded"
+                app.state.agent_v1_health = {"status": "degraded", "protocol": "model-gateway-v1",
+                                             "reason": "model_gateway_unavailable"}
+                logging.getLogger(__name__).warning(
+                    "ModelGateway construction failed; Agent v1 uses the disconnected fallback",
+                    exc_info=True,
+                )
             app.state.agent_v1 = agent_v1.mount(
                 app, workspace=Path(db_path or DB_PATH).resolve().parent.parent, gateway=gateway,
             )
-        except Exception as exc:  # noqa: BLE001 - the candidate switch must never break startup
-            logging.getLogger(__name__).warning("CW_AGENT_V1 mount failed: %s", exc)
+            if gateway is not None:
+                app.state.agent_v1_health = {"status": "ready", "protocol": "model-gateway-v1"}
+        except Exception:  # noqa: BLE001 - the candidate switch must never break startup
+            app.state.agent_v1_health = {"status": "unavailable", "protocol": "model-gateway-v1",
+                                         "reason": "mount_failed"}
+            logging.getLogger(__name__).warning("CW_AGENT_V1 mount failed", exc_info=True)
     from manager.runtime_health import BodyLimitMiddleware, release_id, STARTUP_ID, STARTED_AT
     loaded_release = release_id()
     app.add_middleware(BodyLimitMiddleware)
@@ -1547,6 +1561,8 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
             'pid':os.getpid(),'startup_id':STARTUP_ID,'started_at':STARTED_AT,
             'root':str(bridge.COMBINED_ROOT.resolve()),'port':_LISTEN_PORT,
             'mode':os.getenv('CHAPTER_WHALE_SERVICE_MODE','standalone'),
+            'model_gateway':getattr(app.state, 'model_gateway_status', 'not_configured'),
+            'agent_v1':getattr(app.state, 'agent_v1_health', {'status': 'disabled'}),
             'schema_version':1, 'upgrade_guard':1,
             'maintenance':maintenance.get('state') == 'maintenance'}
         nonce = request.query_params.get("author_probe", "")

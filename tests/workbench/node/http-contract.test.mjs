@@ -404,3 +404,74 @@ test('采纳建议不清空作者未发送的输入框草稿', async () => {
     store.destroy();
   }
 });
+
+test('成本报表展开完整 totals，且不会把分页 groups 当作总额', async () => {
+  const payload = {
+    groupBy: 'book', truncated: true, totalsComplete: true, unknownCount: 4, pageUnknownCount: 1,
+    totals: [{ group: '*', byCurrency: {
+      CNY: { billed: '9', rated: '8', estimated: '1' },
+      USD: { billed: '2', rated: '2', estimated: '0' },
+    } }],
+    groups: [{ group: 'book-a', byCurrency: { CNY: { billed: '3', rated: '3', estimated: '0' } } }],
+    nextCursor: 'next',
+  };
+  const { server, baseUrl } = await listen((request, response) => json(response, 200, payload));
+  try {
+    const transport = new HttpTransport({ baseUrl, tokenProvider: () => 'token' });
+    const report = await transport.getCosts({ groupBy: 'book' });
+    assert.equal(report.totals.length, 2);
+    assert.equal(report.totals.find((item) => item.currency === 'CNY').billed, '9');
+    assert.equal(report.totals.find((item) => item.currency === 'USD').billed, '2');
+    assert.equal(report.groups[0].key, 'book-a');
+    assert.equal(report.groups[0].unknownCount, 1);
+    assert.equal(report.totals[0].unknownCount, 4);
+  } finally {
+    server.close();
+  }
+});
+
+test('truncated 旧成本响应缺少完整 totals 时明确失败', async () => {
+  const { server, baseUrl } = await listen((request, response) => json(response, 200, {
+    groupBy: 'book', truncated: true, groups: [
+      { group: 'book-a', byCurrency: { CNY: { billed: '3', rated: '3', estimated: '0' } } },
+    ], nextCursor: 'next',
+  }));
+  try {
+    const transport = new HttpTransport({ baseUrl, tokenProvider: () => 'token' });
+    await assert.rejects(transport.getCosts({ groupBy: 'book' }), /完整 totals/);
+  } finally {
+    server.close();
+  }
+});
+
+test('HTTP 请求超时主动 abort，不会永久 pending', { timeout: 1000 }, async () => {
+  let aborted = false;
+  const transport = new HttpTransport({
+    baseUrl: 'http://127.0.0.1:1', tokenProvider: () => 'token', requestTimeoutMs: 10,
+    fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
+      init.signal?.addEventListener('abort', () => {
+        aborted = true;
+        reject(init.signal.reason ?? new Error('aborted'));
+      }, { once: true });
+    }),
+  });
+  await assert.rejects(transport.listBooks());
+  assert.equal(aborted, true);
+});
+
+test('loadGrants 对服务端跨书结果做防御性过滤', async () => {
+  const transport = new FakeTransport(createWorld(), { latencyMs: 0 });
+  transport.listGrants = async () => [
+    { grantId: 'right', toolPattern: 'fs.write', scope: { bookId: 'book-a' }, policyRev: 1 },
+    { grantId: 'wrong-book', toolPattern: 'fs.write', scope: { bookId: 'book-b' }, policyRev: 1 },
+  ];
+  const store = new WorkbenchStore(transport);
+  try {
+    await store.bootstrap();
+    await waitFor(() => store.getState().project.status === 'ready');
+    await store.loadGrants();
+    assert.deepEqual(store.getState().settings.grants.map((grant) => grant.grantId), ['right']);
+  } finally {
+    store.destroy();
+  }
+});

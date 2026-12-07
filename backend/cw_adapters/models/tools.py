@@ -3,8 +3,40 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from cw_core.agent.registry import Tool, ToolContext, ToolRegistry
-from cw_core.errors import CapabilityUnavailable, Invalid
+from cw_core.errors import CapabilityUnavailable, Forbidden, Invalid
 from cw_core.policy.engine import ToolSpec
+from cw_core.ports.model import Binding, ModelRequest
+from cw_core.models.metered import MeteredModel
+
+
+class LocalModelTester:
+    def __init__(self, model, ledger) -> None:
+        self.model = model
+        self.ledger = ledger
+
+    def test(self, provider_id: str, model_id: str, *, scene: str, cancel=None) -> Dict[str, Any]:
+        binding = Binding(provider_id, model_id)
+        available = any(
+            item.get("providerId") == provider_id and item.get("modelId") == model_id
+            for item in self.model.list_models() if isinstance(item, dict)
+        )
+        if not available:
+            raise Invalid("requested provider/model is not available in this host")
+        request = ModelRequest(binding=binding, messages=[
+            {"role": "system", "content": "Connectivity test. Reply with OK only."},
+            {"role": "user", "content": "ping"},
+        ], scene=scene, effort="low", max_output_tokens=16)
+        text = ""
+        usage = None
+        for event in MeteredModel(self.model, self.ledger).stream(request, cancel):
+            if event.type == "error":
+                raise CapabilityUnavailable(event.error or "model test failed")
+            if event.type == "text_delta":
+                text += event.text or ""
+            elif event.type == "usage":
+                usage = event.usage
+        return {"ok": True, "providerId": provider_id, "modelId": model_id,
+                "text": text, "usageKnown": usage is not None}
 
 
 def _list(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
@@ -12,8 +44,11 @@ def _list(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
 
 
 def _test(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
-    tester = ctx.require("model_tester")
-    return tester.test(args["providerId"], args["modelId"], scene=args.get("scene", "connectivity_test"))
+    tester = ctx.services.get("model_tester") or LocalModelTester(
+        ctx.require("model_catalog"), ctx.require("usage_ledger"),
+    )
+    return tester.test(args["providerId"], args["modelId"], scene=args.get("scene", "connectivity_test"),
+                       cancel=ctx.cancel)
 
 
 def _price(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
@@ -35,7 +70,10 @@ def _price(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
 
 def _costs(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     ledger = ctx.require("usage_ledger")
-    return ledger.costs(book_id=args.get("bookId"), chapter_id=args.get("chapterId"),
+    book_id = ctx.scope.get("bookId")
+    if args.get("bookId") and args["bookId"] != book_id:
+        raise Forbidden("cost.query cannot read another book's ledger")
+    return ledger.costs(book_id=book_id, chapter_id=args.get("chapterId"),
                         from_utc=args.get("fromUtc"), to_utc=args.get("toUtc"),
                         group_by=args.get("groupBy") or "day", limit=int(args.get("limit") or 500),
                         cursor=args.get("cursor"))
@@ -59,7 +97,7 @@ def register_model_tools(registry: ToolRegistry) -> None:
                                                        "scene": {"type": "string"}},
                       "required": ["providerId", "modelId"]}), _test))
     registry.register(Tool(ToolSpec(
-        id="price.upsert", version="1.0.0", risk=1, effect="change_config",
+        id="price.upsert", version="1.0.0", risk=3, effect="change_config",
         idempotency="operation_key", timeout_ms=15000, scope_fields=("providerIds",),
         description="新增或更新模型单价",
         input_schema={"type": "object", "properties": {"providerId": {"type": "string"},
@@ -85,7 +123,7 @@ def register_model_tools(registry: ToolRegistry) -> None:
                                                        "limit": {"type": "integer"},
                                                        "cursor": {"type": "string"}}}), _costs))
     registry.register(Tool(ToolSpec(
-        id="config.propose", version="1.0.0", risk=1, effect="change_config",
+        id="config.propose", version="1.0.0", risk=3, effect="change_config",
         idempotency="operation_key", timeout_ms=15000, description="提出模型配置修改（返回 diff）",
         input_schema={"type": "object", "properties": {"diff": {"type": "object"},
                                                        "expectedRev": {"type": "integer"},

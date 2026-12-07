@@ -40,3 +40,48 @@ test('agent v1 tool creates a session then submits one turn', async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('agent v1 retry reuses clientMessageId and polls an asynchronous turn', async () => {
+  const turns = new Map();
+  const postedIds = [];
+  let snapshots = 0;
+  const backend = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json');
+      if (req.method === 'GET' && req.url === '/api/v1/sessions/ses_1/snapshot') {
+        snapshots += 1;
+        res.end(JSON.stringify({
+          run: { status: 'completed' },
+          messages: [{ role: 'assistant', text: '异步完成' }],
+          approvals: [],
+        }));
+        return;
+      }
+      const parsed = body ? JSON.parse(body) : {};
+      postedIds.push(parsed.clientMessageId);
+      if (!turns.has(parsed.clientMessageId)) {
+        turns.set(parsed.clientMessageId, { runId: 'run_1', messageId: 'm1' });
+      }
+      res.end(JSON.stringify({ ...turns.get(parsed.clientMessageId), state: 'queued' }));
+    });
+  });
+  await new Promise((resolve) => backend.listen(0, '127.0.0.1', resolve));
+  const root = await mkdtemp(join(tmpdir(), 'cw-agent-tool-retry-'));
+  try {
+    const config = resolveConfig({ rootDir: root, port: backend.address().port });
+    const tool = makeAgentTool({}, config);
+    const args = { sessionId: 'ses_1', bookId: 'bk_1', text: '同一回合' };
+    const first = await tool.execute(args, { toolCallId: 'host-call-1' });
+    const second = await tool.execute(args, { toolCallId: 'host-call-1' });
+    assert.equal(first.finalText, '异步完成');
+    assert.equal(second.finalText, '异步完成');
+    assert.equal(new Set(postedIds).size, 1);
+    assert.equal(turns.size, 1);
+    assert.ok(snapshots >= 2);
+  } finally {
+    backend.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

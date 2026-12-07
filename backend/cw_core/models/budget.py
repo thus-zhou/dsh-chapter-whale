@@ -8,6 +8,7 @@ that estimate a next call before dispatching it.
 
 from __future__ import annotations
 
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Optional
 
@@ -19,6 +20,7 @@ from .pricing import format_money
 DEFAULT_RESERVE = {"CNY": Decimal("1.00"), "USD": Decimal("0.15")}
 CAP_KEYS = ("maxCny", "maxUsd", "dailyCny", "dailyUsd")
 OPEN_STATES = ("reserved", "unknown", "settled")
+UNKNOWN_RESERVATION_TTL_SECONDS = 15 * 60
 
 
 def _decimal(value: Any, label: str) -> Decimal:
@@ -213,8 +215,36 @@ class BudgetService:
         except (InvalidOperation, TypeError, ValueError):
             return Decimal(0)
 
+    def release_expired_unknown(self) -> int:
+        """Bound unknown holds without pretending that their charge was zero."""
+        cutoff = iso_utc(self.clock.now() - timedelta(seconds=UNKNOWN_RESERVATION_TTL_SECONDS))
+        cursor = self.db.execute(
+            "UPDATE budget_reservations SET state='released' WHERE state='unknown' AND created_utc<?",
+            (cutoff,),
+        )
+        return int(cursor.rowcount)
+
+    def preflight(self, run_id: str, budget: Optional[Dict[str, Any]], price) -> Dict[str, Any]:
+        """Reject an impossible run before HTTP 202 without creating a reservation."""
+        normalized = normalize_budget(budget if budget is not None else self.run_budget(run_id))
+        if not normalized:
+            return {"ok": True}
+        group = self.group_for(run_id, normalized)
+        currency = getattr(price, "currency", None) or "CNY"
+        if currency == "CNY":
+            amount = normalized.get("reserveCny", DEFAULT_RESERVE["CNY"])
+        elif currency == "USD":
+            amount = normalized.get("reserveUsd", DEFAULT_RESERVE["USD"])
+        else:
+            amount = DEFAULT_RESERVE["CNY"]
+            currency = "CNY"
+        amount = max(Decimal(str(amount)), self._worst_case(price))
+        return self._check(group=group, budget=normalized, amount=amount, currency=currency,
+                           calls=self._calls(group), day=iso_utc(self.clock.now())[:10])
+
     def check_and_reserve(self, *, run_id: str, attempt_id: str, price, budget: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Check caps and insert the reservation; caller must hold a DB transaction."""
+        self.release_expired_unknown()
         normalized = normalize_budget(budget if budget is not None else self.run_budget(run_id))
         group = self.group_for(run_id, normalized)
         currency = getattr(price, "currency", None) or "CNY"

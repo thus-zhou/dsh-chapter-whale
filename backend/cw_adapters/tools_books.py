@@ -62,7 +62,11 @@ def _outline(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
 def _commit_outline(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     if not args.get("content"):
         raise Invalid("content is required")
-    return _book(ctx).put_resource("outline", args.get("path") or "大纲.md", args["content"])
+    return _book(ctx).put_resource(
+        "outline", args.get("path") or "大纲.md", args["content"],
+        op_id=args.get("opId") or ctx.op_id or None,
+        expected_revision=args.get("expectedRevision"),
+    )
 
 
 def _draft(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
@@ -92,8 +96,8 @@ def _memory_search(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
 def _memory_add(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     facts = ctx.require("facts")(ctx.scope["bookId"])
     authority = args.get("authority") or "extracted"
-    if authority not in ("extracted", "confirmed"):
-        raise Invalid("the model may only add extracted or confirmed facts")
+    if authority != "extracted":
+        raise Invalid("the model may only add extracted facts; confirmation requires the author channel")
     return facts.add(subject=args["subject"], predicate=args["predicate"], value=args["value"],
                      source_version_id=args.get("sourceVersionId"), quote=args.get("quote") or "",
                      valid_from_chapter=args.get("validFromChapter"),
@@ -112,16 +116,18 @@ def _quality(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
 
 def _jobs_create(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     jobs = ctx.require("jobs")
-    return jobs.create({
+    spec = {
         "bookId": ctx.scope["bookId"],
         "kind": args.get("kind") or "daily_write",
         "schedule": args["schedule"],
         "tz": args.get("tz") or "Asia/Shanghai",
         "misfirePolicy": args.get("misfirePolicy") or "coalesce",
         "grants": args.get("grants") or [],
-        "budgetGroup": args.get("budgetGroup") or "default",
         "enabled": bool(args.get("enabled", True)),
-    })
+    }
+    if args.get("budgetGroup") is not None:
+        spec["budgetGroup"] = args["budgetGroup"]
+    return jobs.create(spec)
 
 
 def _publish_prepare(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
@@ -152,7 +158,8 @@ def _publish_reconcile(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]
     intent = service.intent(args["intentId"])
     if not ctx.scope.get("bookId") or intent["bookId"] != ctx.scope["bookId"]:
         raise Forbidden("publication intent belongs to another book")
-    return service.reconcile(args["intentId"])
+    return service.reconcile(args["intentId"],
+                             platform_absent_proof=bool(args.get("platformAbsentProof", False)))
 
 
 def _brief(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
@@ -181,7 +188,9 @@ def register_book_tools(registry: ToolRegistry) -> None:
     registry.register(Tool(_spec("outline.read", 0, "read", "读取大纲", {"type": "object"}), _outline))
     registry.register(Tool(_spec("outline.commit", 1, "write_local", "写入大纲",
                                  {"type": "object", "properties": {"path": {"type": "string"},
-                                                                    "content": {"type": "string"}},
+                                                                    "content": {"type": "string"},
+                                                                    "expectedRevision": {"type": "integer"},
+                                                                    "opId": {"type": "string"}},
                                   "required": ["content"]}, idempotency="operation_key"), _commit_outline))
     registry.register(Tool(_spec("chapter.draft", 2, "model_call", "按大纲与事实起草一章",
                                  {"type": "object", "properties": {"chapterNumber": {"type": "integer"},

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -19,13 +22,13 @@ from cw_adapters.web.tools import register_web_tools
 from cw_core.agent.loop import AgentLoop, LoopLimits
 from cw_core.agent.registry import ToolRegistry
 from cw_core.agent.steps import RunStore
-from cw_core.errors import Conflict, Forbidden, NotFound
+from cw_core.errors import Conflict, Forbidden, Invalid, NotFound
 from cw_core.ids import new_id
 from cw_core.models.config import ConfigService
 from cw_core.models.ledger import UsageLedger
 from cw_core.models.metered import MeteredModel
 from cw_core.models.pricing import PriceBook
-from cw_core.models.routing import resolve_effort
+from cw_core.models.routing import SCENE_DEFAULTS, resolve_effort
 from cw_core.paths import is_within, real
 from cw_core.policy.approvals import ApprovalService
 from cw_core.policy.engine import PolicyEngine
@@ -43,6 +46,10 @@ from cw_domain.readers.service import ReaderService
 from cw_domain.skills.novel.registry import NovelSkillRegistry, build_default_skills
 from cw_domain.writing.service import WritingService
 from cw_core.jobs.scheduler import JobStore
+
+
+PERSISTENT_GRANT_TTL = timedelta(hours=24)
+PERSISTENT_GRANT_USES = 20
 
 
 class Application:
@@ -68,7 +75,7 @@ class Application:
         self.vault = build_secret_vault(self.db, self.clock, self.root,
                                         authorizer=lambda **_: True)
         self.host = host or HostCapabilities()
-        self.host_policy = host_policy or HostPolicy()
+        self.host_policy = host_policy or HostPolicy(allowedRoots=(str(self.root),))
         self.policy = PolicyEngine(self.grants, self.approvals, self.clock, host_policy=self.host_policy)
         self.prices = PriceBook(self.db, self.clock)
         self.ledger = UsageLedger(self.db, self.clock, self.prices)
@@ -117,6 +124,10 @@ class Application:
                               store=self.store, clock=self.clock, ledger=self.ledger,
                               router=self._route, services=self.services,
                               limits=LoopLimits(max_rounds=16, max_calls=32))
+        self._turn_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="chapterwhale-turn")
+        # A new Application owns a freshly opened workspace: recover provider
+        # attempts left by a previous process before any new reservation.
+        self.ledger.recover_interrupted()
 
     # -- books ------------------------------------------------------------
     def create_book(self, title: str, *, book_id: Optional[str] = None) -> Dict[str, Any]:
@@ -187,7 +198,10 @@ class Application:
     def submit_turn(self, session_id: str, text: str, *, client_message_id: Optional[str] = None,
                     run_mode: str = "interactive", attachments: Optional[List[Dict[str, Any]]] = None,
                     subject: str = "author:local", budget: Optional[Dict[str, Any]] = None,
-                    expected_session_rev: Optional[int] = None) -> Dict[str, Any]:
+                    expected_session_rev: Optional[int] = None, scene: Optional[str] = None,
+                    execute: bool = True) -> Dict[str, Any]:
+        if scene is not None and scene not in SCENE_DEFAULTS:
+            raise Invalid(f"unknown scene {scene!r}")
         session = self.journal.session(session_id)
         # Replay must win over the session CAS: a client that did not receive
         # the first 202 retries with the old expectedSessionRev and must still
@@ -213,24 +227,93 @@ class Application:
         started = self.loop.start_run(
             session_id=session_id, book_id=session["bookId"], subject=subject, text=text,
             client_message_id=client_message_id, attachments=attachments, run_mode=run_mode,
-            budget=budget,
+            budget=budget, purpose=scene or "turn",
         )
         if started.get("deduped"):
             return {"deduped": True, **started["response"]}
         self.journal.bump_session_revision(session_id)
         run_id = started["run"]["runId"]
-        scope = self._scope(session["bookId"])
-        result = self.loop.execute(run_id, user_text=text, scope=scope, run_mode=run_mode)
+        message_id = started["message"]["messageId"]
+        try:
+            binding, _, _ = self._route(scene or "general")
+            self.ledger.budget.preflight(run_id, budget, self.prices.resolve(binding.provider_id, binding.model_id))
+        except Exception as exc:
+            self.store.transition(run_id, "failed")
+            self.journal.append("run.error", {"runId": run_id, "message": str(exc)},
+                                session_id=session_id, book_id=session["bookId"])
+            if client_message_id:
+                self.loop._store_turn_response(session_id, client_message_id, {
+                    "runId": run_id, "messageId": message_id, "state": "failed", "error": str(exc),
+                })
+            raise
+        response = {"runId": run_id, "messageId": message_id,
+                    "sessionRev": self.journal.session(session_id)["revision"], "state": "queued"}
+        if client_message_id:
+            # start_run stored the pre-CAS acknowledgement; overwrite it with
+            # the real 202 receipt before making it visible to HTTP callers.
+            self.loop._store_turn_response(session_id, client_message_id, response)
+        if not execute:
+            return response
+        result = self.loop.execute(run_id, user_text=text, scope=self._scope(session["bookId"]),
+                                   run_mode=run_mode)
+        return self._finalize_turn_response(session_id, run_id, message_id, client_message_id, result)
+
+    def submit_turn_async(self, session_id: str, text: str, *, client_message_id: Optional[str] = None,
+                          run_mode: str = "interactive", attachments: Optional[List[Dict[str, Any]]] = None,
+                          subject: str = "author:local", budget: Optional[Dict[str, Any]] = None,
+                          expected_session_rev: Optional[int] = None, scene: Optional[str] = None) -> Dict[str, Any]:
+        """Persist and acknowledge a turn without holding the HTTP request open."""
+        response = self.submit_turn(session_id, text, client_message_id=client_message_id,
+                                    run_mode=run_mode, attachments=attachments, subject=subject,
+                                    budget=budget, expected_session_rev=expected_session_rev,
+                                    scene=scene, execute=False)
+        if not response.get("deduped") and response.get("runId"):
+            self._turn_executor.submit(self._execute_submitted_turn, session_id, response["runId"],
+                                       response["messageId"], client_message_id, run_mode)
+        return response
+
+    def _execute_submitted_turn(self, session_id: str, run_id: str, message_id: str,
+                                client_message_id: Optional[str], run_mode: str) -> None:
+        try:
+            result = self.resume_run(run_id)
+            self._finalize_turn_response(session_id, run_id, message_id, client_message_id, result)
+        except Exception as exc:  # noqa: BLE001 - background failure must become an observable run/error
+            logging.getLogger(__name__).exception("background turn failed: %s", run_id)
+            try:
+                run = self.store.run(run_id)
+                if run["state"] not in ("completed", "failed", "cancelled", "needs_reconciliation"):
+                    self.store.transition(run_id, "failed")
+                self.journal.append("run.error", {"runId": run_id, "message": str(exc)},
+                                    session_id=session_id, book_id=run["bookId"])
+                if client_message_id:
+                    self.loop._store_turn_response(session_id, client_message_id, {
+                        "runId": run_id, "messageId": message_id,
+                        "sessionRev": self.journal.session(session_id)["revision"],
+                        "state": "failed", "error": str(exc),
+                    })
+            except Exception:  # noqa: BLE001 - preserve the original worker exception in logs
+                logging.getLogger(__name__).exception("could not persist background failure: %s", run_id)
+
+    def _finalize_turn_response(self, session_id: str, run_id: str, message_id: str,
+                                client_message_id: Optional[str], result: Dict[str, Any]) -> Dict[str, Any]:
+        run = self.store.run(run_id)
         response = {
             "runId": run_id,
-            "messageId": started["message"]["messageId"],
+            "messageId": message_id,
             "sessionRev": self.journal.session(session_id)["revision"],
             "state": result["run"]["state"],
             "finalText": result.get("finalText", ""),
         }
+        if result.get("needsReconciliation"):
+            response["needsReconciliation"] = True
         if result.get("awaiting"):
-            response["approval"] = self.approvals.pending(subject, run_id=run_id)
+            pending = self.approvals.pending(run["subject"], run_id=run_id)
+            if pending:
+                full = self.approvals.get(pending["approvalId"])
+                response["approval"] = self._approval_dto(full, message_id)
             response["card"] = {"kind": "approval", "runId": run_id}
+        if client_message_id:
+            self.loop._store_turn_response(session_id, client_message_id, response)
         return response
 
     def _scope(self, book_id: Optional[str]) -> Dict[str, Any]:
@@ -255,6 +338,8 @@ class Application:
         if scope_choice not in ("once", "book", "tool", "job", "session"):
             raise Conflict("scopeChoice must be once, book, tool, job or session")
         approval = self.approvals.get(approval_id)
+        if decision == "allow" and int(approval["risk"]) >= 3 and scope_choice != "once":
+            raise Conflict("R3 approvals are single-use only; persistent script/shell grants are forbidden")
         if author_channel:
             # The bearer/X-Author-Channel token is the real boundary; the UI's
             # per-approval challenge is not the server nonce.  Use the stored
@@ -267,7 +352,9 @@ class Application:
             # An approval authorises this call; "session" keeps the grant for the
             # current book workflow but still expires instead of becoming a
             # forever write-anywhere permission.
-            uses = 1 if scope_choice == "once" else None
+            uses = 1 if scope_choice == "once" else PERSISTENT_GRANT_USES
+            expires_at = (approval["expiresAt"] if scope_choice in ("once", "session")
+                          else iso_utc(self.clock.now() + PERSISTENT_GRANT_TTL))
             grant_constraints = dict(approval.get("constraints") or {})
             if scope_choice in ("book", "tool", "job"):
                 # "此作品以后允许" authorises the tool+scope, not one exact
@@ -279,8 +366,7 @@ class Application:
                             risk_ceiling=approval["risk"], scope=approval["scope"],
                             constraints=grant_constraints,
                             policy_rev=approval["policyRev"] + 1, uses_remaining=uses,
-                            expires_at=None if scope_choice in ("book", "tool", "job") else
-                            (approval["expiresAt"] if scope_choice == "session" else None))
+                            expires_at=expires_at)
         run_id = approval["runId"]
         if run_id and decision == "allow":
             self.resume_run(run_id)
@@ -308,6 +394,10 @@ class Application:
 
     def resume_run(self, run_id: str) -> Dict[str, Any]:
         run = self.store.run(run_id)
+        self.loop.recover(run_id)
+        run = self.store.run(run_id)
+        if run["state"] == "needs_reconciliation":
+            return {"run": run, "events": [], "needsReconciliation": True}
         messages = self.journal.messages(run["sessionId"])
         bound = next(
             (m["text"] for m in reversed(messages)
@@ -463,8 +553,12 @@ class Application:
             "policyRev": full["policyRev"],
             "expiresAt": full.get("expiresAt"),
             "status": "pending" if pending else "resolved",
-            "decision": None if pending else ("deny" if state == "deny" else "approve_once"),
-            "nonce": full.get("nonce") if pending else None,
+            "scopeChoice": full.get("scopeChoice"),
+            "decision": None if pending else (
+                "deny" if state == "deny"
+                else "approve_once" if full.get("scopeChoice") in (None, "once")
+                else "approve_always"
+            ),
         }
 
     def snapshot(self, session_id: str) -> Dict[str, Any]:
@@ -511,6 +605,7 @@ class Application:
         }
 
     def close(self) -> None:
+        self._turn_executor.shutdown(wait=True, cancel_futures=False)
         for store in self._books.values():
             store.close()
         self.db.close()

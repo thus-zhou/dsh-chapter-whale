@@ -1,5 +1,6 @@
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -22,7 +23,7 @@ class ApiTests(unittest.TestCase):
         self.app = Application(self.tmp.name, clock=FixedClock(), model=FakeModel([{"text": "好的，已记录。"}]))
         from cw_adapters.api.server import create_app
 
-        self.client = TestClient(create_app(self.app, author_token="tok_test"))
+        self.client = TestClient(create_app(self.app, author_token="tok_test"), base_url="http://127.0.0.1")
         self.client.headers.update({"Authorization": "Bearer tok_test"})
         book = self.client.post("/api/v1/books", json={"title": "测试书"}).json()
         self.book_id = book["bookId"]
@@ -32,6 +33,15 @@ class ApiTests(unittest.TestCase):
     def tearDown(self):
         self.app.close()
         self.tmp.cleanup()
+
+    def wait_for_pending(self):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            snapshot = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()
+            if snapshot.get("approvals"):
+                return snapshot
+            time.sleep(0.01)
+        self.fail("timed out waiting for an asynchronous approval")
 
     def test_capabilities_and_books(self):
         caps = self.client.get("/api/v1/capabilities").json()
@@ -77,13 +87,14 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(403, response.status_code)
 
     def test_every_route_requires_author_token(self):
-        anonymous = TestClient(self.client.app)
+        anonymous = TestClient(self.client.app, base_url="http://127.0.0.1")
         self.assertEqual(403, anonymous.get("/api/v1/books").status_code)
         self.assertEqual(403, anonymous.post("/api/v1/books", json={"title": "x"}).status_code)
         self.assertEqual(403, anonymous.get("/api/v1/costs").status_code)
         self.assertEqual(403, anonymous.get(f"/api/v1/sessions/{self.session_id}/snapshot").status_code)
         self.assertEqual(200, anonymous.get("/api/v1/capabilities").status_code)
-        self.assertEqual("tok_test", anonymous.get("/api/v1/auth/session").json()["token"])
+        self.assertEqual(403, anonymous.get("/api/v1/auth/session").status_code)
+        self.assertNotIn("token", anonymous.get("/api/v1/auth/session").json())
 
     def test_host_header_must_be_loopback(self):
         response = self.client.get("/api/v1/books", headers={"Host": "attacker.example"})
@@ -110,17 +121,17 @@ class ApiTests(unittest.TestCase):
         ])
         turn = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
                                 json={"clientMessageId": "approval-1", "text": "写文件"}).json()
-        self.assertIn("approval", turn)
+        self.assertEqual("queued", turn["state"])
+        snapshot = self.wait_for_pending()
         kinds = [event["type"] for event in self.app.events(self.session_id, 0)]
         self.assertIn("approval.requested", kinds)
         self.assertNotIn("approval.required", kinds)
-        snapshot = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()
         self.assertEqual(1, len(snapshot["approvals"]))
         approval = snapshot["approvals"][0]
         self.assertEqual("pending", approval["status"])
         self.assertEqual("R1", approval["risk"])
         self.assertIsInstance(approval["scope"], str)
-        self.assertTrue(approval["nonce"])
+        self.assertNotIn("nonce", approval)
         self.assertIn("note.txt", approval["preview"])
         decided = self.client.post(f"/api/v1/approvals/{approval['approvalId']}/decision",
                                    json={"decision": "allow", "scopeChoice": "once",
@@ -137,7 +148,8 @@ class ApiTests(unittest.TestCase):
         ])
         turn = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
                                 json={"clientMessageId": "deny-1", "text": "写文件"}).json()
-        approval = turn["approval"]
+        self.assertEqual("queued", turn["state"])
+        approval = self.wait_for_pending()["approvals"][0]
         decided = self.client.post(f"/api/v1/approvals/{approval['approvalId']}/decision",
                                    json={"decision": "deny", "scopeChoice": "once"})
         self.assertEqual(200, decided.status_code, decided.text)
@@ -155,13 +167,31 @@ class ApiTests(unittest.TestCase):
         ])
         first = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
                                  json={"clientMessageId": "pending-1", "text": "先写文件"}).json()
-        self.assertIn("approval", first)
+        self.assertEqual("queued", first["state"])
+        approval_id = self.wait_for_pending()["approvals"][0]["approvalId"]
         second = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
                                   json={"clientMessageId": "pending-2", "text": "再问一句"})
         self.assertEqual(202, second.status_code, second.text)
         snapshot = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()
         self.assertEqual(1, len(snapshot["approvals"]))
-        self.assertEqual(first["approval"]["approvalId"], snapshot["approvals"][0]["approvalId"])
+        self.assertEqual(approval_id, snapshot["approvals"][0]["approvalId"])
+
+    def test_persistent_approval_reports_its_actual_scope_choice(self):
+        target = str(self.app._books[self.book_id].root / "persistent.txt")
+        self.app.loop.model = FakeModel([
+            {"toolCalls": [{"name": "fs.write", "args": {"path": target, "text": "ok"}}]},
+            {"text": "完成"},
+        ])
+        self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
+                         json={"clientMessageId": "persistent-1", "text": "写文件"})
+        approval = self.wait_for_pending()["approvals"][0]
+        decided = self.client.post(f"/api/v1/approvals/{approval['approvalId']}/decision",
+                                   json={"decision": "allow", "scopeChoice": "book"})
+        self.assertEqual(200, decided.status_code, decided.text)
+        full = self.app.approvals.get(approval["approvalId"])
+        dto = self.app._approval_dto(full, approval["messageId"])
+        self.assertEqual("book", dto["scopeChoice"])
+        self.assertEqual("approve_always", dto["decision"])
 
     def test_turn_budget_is_enforced_before_model_call(self):
         response = self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={

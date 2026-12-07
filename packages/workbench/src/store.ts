@@ -396,7 +396,6 @@ export class WorkbenchStore {
         decision,
         scopeChoice,
         expectedPolicyRev: approval.policyRev,
-        ...(approval.nonce ? { nonce: approval.nonce } : {}),
       });
       this.dispatch({ type: 'APPROVAL_DECIDED', receipt, meta });
       // Approving resumes the run synchronously on the server; fetch the
@@ -628,7 +627,10 @@ export class WorkbenchStore {
       if (this.state.project.generation !== generation || (this.state.project.currentBookId ?? undefined) !== bookId) {
         return;
       }
-      this.dispatch({ type: 'GRANTS_LOADED', grants });
+      // The historical HTTP endpoint ignored bookId.  Never render another
+      // book's grants even when connected to that older/custom transport.
+      const visible = bookId ? grants.filter((grant) => grant.scope?.bookId === bookId) : grants;
+      this.dispatch({ type: 'GRANTS_LOADED', grants: visible });
     } catch (error) {
       this.dispatch({ type: 'GRANTS_ERROR', error: errorText(toWorkbenchError(error)) });
     }
