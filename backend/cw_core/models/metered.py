@@ -70,7 +70,7 @@ class MeteredModel:
                 yield event
         except BaseException as exc:
             try:
-                self.ledger.settle(attempt_id, usage=None, status="failed",
+                self.ledger.settle(attempt_id, usage=_usage(usage), status="failed",
                                    error=f"{type(exc).__name__}: {exc}")
             except Exception:
                 pass

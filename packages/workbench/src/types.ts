@@ -162,6 +162,7 @@ export interface ApprovalDTO {
   messageId: string;
   opId: string;
   operation: string;
+  preview?: string;
   scope: string;
   destination: string;
   budget: string | null;
@@ -238,6 +239,7 @@ export interface ApprovalCardDTO {
   opId: string;
   approvalId: string;
   operation: string;
+  preview?: string;
   scope: string;
   destination: string;
   budget: string | null;

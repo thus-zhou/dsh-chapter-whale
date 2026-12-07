@@ -28,6 +28,9 @@ export function ApprovalCard({
         <span className="wb-pill wb-pill-risk">{RISK_LABEL[card.risk]}</span>
       </header>
       <p className="wb-card-title">{card.operation}</p>
+      {card.preview && card.preview !== card.operation ? (
+        <pre className="wb-card-preview" data-approval-preview>{card.preview}</pre>
+      ) : null}
       <dl className="wb-kv">
         <dt>范围</dt>
         <dd>{card.scope}</dd>

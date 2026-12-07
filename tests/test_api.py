@@ -99,6 +99,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual("R1", approval["risk"])
         self.assertIsInstance(approval["scope"], str)
         self.assertTrue(approval["nonce"])
+        self.assertIn("note.txt", approval["preview"])
         decided = self.client.post(f"/api/v1/approvals/{approval['approvalId']}/decision",
                                    json={"decision": "allow", "scopeChoice": "once",
                                          "expectedPolicyRev": approval["policyRev"]})

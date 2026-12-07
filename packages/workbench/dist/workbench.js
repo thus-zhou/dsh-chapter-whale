@@ -7536,6 +7536,7 @@ function ApprovalCard({
           /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "wb-pill wb-pill-risk", children: RISK_LABEL[card.risk] })
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "wb-card-title", children: card.operation }),
+        card.preview && card.preview !== card.operation ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("pre", { className: "wb-card-preview", "data-approval-preview": true, children: card.preview }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("dl", { className: "wb-kv", children: [
           /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("dt", { children: "范围" }),
           /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("dd", { children: card.scope }),
@@ -8095,6 +8096,7 @@ function approvalCard(approval) {
     opId: approval.opId,
     approvalId: approval.approvalId,
     operation: approval.operation,
+    preview: approval.preview,
     scope: approval.scope,
     destination: approval.destination,
     budget: approval.budget,

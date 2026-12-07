@@ -308,6 +308,7 @@ function approvalCard(approval: ApprovalDTO): CardDTO {
     opId: approval.opId,
     approvalId: approval.approvalId,
     operation: approval.operation,
+    preview: approval.preview,
     scope: approval.scope,
     destination: approval.destination,
     budget: approval.budget,

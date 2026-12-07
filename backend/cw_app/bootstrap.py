@@ -438,11 +438,15 @@ class Application:
             scope_label = f"{scope_label} · " + ", ".join(extras) if scope_label else ", ".join(extras)
         state = full.get("state", "pending")
         pending = state == "pending"
+        constraints = full.get("constraints") or {}
+        args = constraints.get("args") if isinstance(constraints, dict) else None
+        preview = ApprovalService._summarize(full["toolId"], args) if isinstance(args, dict) else ""
         return {
             "approvalId": full["approvalId"],
             "messageId": message_id,
             "opId": full["approvalId"],
             "operation": full.get("operation") or full["toolId"],
+            "preview": preview,
             "scope": scope_label or "作品工作区",
             "destination": full["toolId"],
             "budget": None,

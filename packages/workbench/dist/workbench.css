@@ -387,6 +387,18 @@
   margin: 0.2rem 0 0.4rem;
   font-weight: 600;
 }
+.wb-card-preview {
+  margin: 0.35rem 0;
+  padding: 0.5rem 0.65rem;
+  max-height: 9rem;
+  overflow: auto;
+  border-radius: 0.55rem;
+  border: 1px solid var(--wb-line);
+  background: rgba(0, 0, 0, 0.18);
+  font-size: 0.78rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .wb-card-note {
   margin: 0.35rem 0;
   color: var(--wb-text);
