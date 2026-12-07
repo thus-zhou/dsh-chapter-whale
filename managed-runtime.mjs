@@ -234,7 +234,8 @@ export async function downloadRuntime(workspace, manifest) {
 //   runtimeSource —— 内置 runtime，或按发行清单下载并逐一校验过的 runtime 包。
 // 下载包即使夹带 backend 目录也不会被复制或执行，否则一次降级下载就能悄悄把
 // 新版本代码换成旧后端。
-const CODE_TREES = ['manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish', 'vendor'];
+const CODE_TREES = ['manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish', 'vendor',
+  'cw_core', 'cw_domain', 'cw_adapters', 'cw_migrate', 'cw_app'];
 // 作者数据与登录态：升级清理永远不碰。
 const AUTHOR_DATA_TREES = ['accounts', 'books', 'integration_data', 'playwright-browsers', '.venv'];
 const PROTECTED_NAMES = new Set(['.env', '.chapter-whale-release.json', 'scheduler.json', '.publish.json',
