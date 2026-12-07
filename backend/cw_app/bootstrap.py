@@ -366,7 +366,7 @@ class Application:
                             risk_ceiling=approval["risk"], scope=approval["scope"],
                             constraints=grant_constraints,
                             policy_rev=approval["policyRev"] + 1, uses_remaining=uses,
-                            expires_at=expires_at)
+                            expires_at=expires_at, family="approval_once" if scope_choice == "once" else "")
         run_id = approval["runId"]
         if run_id and decision == "allow":
             self.resume_run(run_id)

@@ -191,7 +191,7 @@ def register_book_tools(registry: ToolRegistry) -> None:
                                                                     "content": {"type": "string"},
                                                                     "expectedRevision": {"type": "integer"},
                                                                     "opId": {"type": "string"}},
-                                  "required": ["content"]}, idempotency="operation_key"), _commit_outline))
+                                  "required": ["content", "expectedRevision"]}, idempotency="operation_key"), _commit_outline))
     registry.register(Tool(_spec("chapter.draft", 2, "model_call", "按大纲与事实起草一章",
                                  {"type": "object", "properties": {"chapterNumber": {"type": "integer"},
                                                                     "outline": {"type": "string"},
@@ -252,7 +252,8 @@ def register_book_tools(registry: ToolRegistry) -> None:
                                   "required": ["intentId"]}, idempotency="reconcile_required",
                                  scope=("bookId", "accountId", "remoteBookId")), _publish_submit))
     registry.register(Tool(_spec("publish.reconcile", 1, "write_local", "核验发布结果（会更新意图状态）",
-                                 {"type": "object", "properties": {"intentId": {"type": "string"}},
+                                 {"type": "object", "properties": {"intentId": {"type": "string"},
+                                                                    "platformAbsentProof": {"type": "boolean"}},
                                   "required": ["intentId"]}), _publish_reconcile))
     registry.register(Tool(_spec("readers.brief", 1, "write_local", "生成评论简报并落库",
                                  {"type": "object", "properties": {"windowStart": {"type": "string"},

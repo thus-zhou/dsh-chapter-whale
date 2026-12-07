@@ -106,6 +106,11 @@ class PolicyEngine:
                 continue
             if not self._matches(grant, tool, scope):
                 continue
+            if tool.risk >= 3 and (
+                grant["family"] != "approval_once" or grant["usesRemaining"] != 1
+                or not grant["constraints"].get("argsDigest")
+            ):
+                continue
             constraint_error = self._constraints_ok(grant.get("constraints") or {}, constraints or {}, run_mode)
             if constraint_error:
                 continue

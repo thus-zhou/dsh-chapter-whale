@@ -9,6 +9,7 @@ AgentLoop around tool execution supplies the run/step/book identity.
 from __future__ import annotations
 
 from contextvars import ContextVar
+from dataclasses import replace
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..ids import new_id
@@ -51,8 +52,9 @@ class MeteredModel:
         if context is None:
             yield from self.model.stream(request, cancel)
             return
+        logical_call_id = new_id("lc")
         attempt = self.ledger.reserve(
-            logical_call_id=new_id("lc"), ordinal=1,
+            logical_call_id=logical_call_id, ordinal=1,
             scope="book" if context.get("bookId") else "workspace",
             scene=request.scene,
             provider_id=request.binding.provider_id, model_id=request.binding.model_id,
@@ -61,6 +63,8 @@ class MeteredModel:
             step_id=context.get("stepId", ""), book_id=context.get("bookId"),
         )
         attempt_id = attempt["attemptId"]
+        request = replace(request, logical_call_id=logical_call_id, attempt_id=attempt_id,
+                          book_id=context.get("bookId") or request.book_id)
         self.ledger.dispatch(attempt_id)
         usage: Optional[Dict[str, Any]] = None
         try:

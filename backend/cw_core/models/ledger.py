@@ -612,7 +612,7 @@ class UsageLedger:
             "pageUnknownCount": page_unknown,
             "limit": page_limit,
             "nextCursor": next_cursor,
-            "pendingAttribution": self._pending_attribution(),
+            "pendingAttribution": ({"count": 0, "byCurrency": {}} if book_id else self._pending_attribution()),
         }
 
     def _pending_attribution(self) -> Dict[str, Any]:

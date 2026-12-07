@@ -524,7 +524,10 @@ class BookStore:
                 existing = self._execute("SELECT * FROM operations WHERE op_id=?", (op_id,)).fetchone()
                 if existing:
                     if existing["request_digest"] != request_digest:
-                        raise IdempotencyConflict("opId reused with different content")
+                        # v1 receipts predate revision preconditions.
+                        legacy_digest = _digest({"kind": kind, "path": path, "sha256": sha})
+                        if expected_revision is not None or existing["request_digest"] != legacy_digest:
+                            raise IdempotencyConflict("opId reused with different content")
                     return json.loads(existing["result_json"])
             row = self._execute("SELECT resource_id, revision, sha256 FROM resources WHERE kind=? AND path=?",
                                   (kind, path)).fetchone()

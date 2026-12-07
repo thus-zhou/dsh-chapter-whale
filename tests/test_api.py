@@ -51,7 +51,7 @@ class ApiTests(unittest.TestCase):
 
     def test_tampered_book_root_is_rejected(self):
         book = self.client.post("/api/v1/books", json={"title": "被篡改的书"}).json()
-        self.app._books.pop(book["bookId"], None)
+        self.app._books.pop(book["bookId"]).close()
         self.app.db.execute("UPDATE books SET root_path=? WHERE book_id=?",
                             ("/tmp/not-the-book", book["bookId"]))
         response = self.client.get(f"/api/v1/books/{book['bookId']}/chapters")

@@ -73,7 +73,7 @@ class JourneyTests(unittest.TestCase):
             {"toolCalls": [{"name": "chapter.draft", "args": {"chapterNumber": 1, "outline": "开篇冲突",
                                                                "targetWords": 800}}]},
             {"toolCalls": [{"name": "chapter.commit", "args": {
-                "chapterId": "PLACEHOLDER", "expectedVersionId": None, "draftEpoch": 1, "text": "PLACEHOLDER"}}]},
+                "chapterId": "PLACEHOLDER", "expectedVersionId": None, "text": "PLACEHOLDER"}}]},
             {"text": "初稿已提交。"},
         ])
         self.app = Application(self.tmp.name, clock=self.clock, model=self.model, fanqie=self.transport)
@@ -100,6 +100,7 @@ class JourneyTests(unittest.TestCase):
             for call in step.get("toolCalls", []):
                 if call["name"] == "chapter.commit":
                     call["args"]["chapterId"] = self.chapter["chapterId"]
+                    call["args"]["draftEpoch"] = self.chapter["draftEpoch"]
                     call["args"]["text"] = text
 
     def test_full_author_journey(self):

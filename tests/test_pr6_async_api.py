@@ -1,4 +1,5 @@
 import sys
+from contextlib import closing
 import tempfile
 import threading
 import time
@@ -41,10 +42,8 @@ class BlockingModel:
 
 class AsyncApiTests(unittest.TestCase):
     def test_turn_returns_202_while_model_is_blocked_and_dedupes_retry(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            model = BlockingModel()
-            app = Application(tmp, model=model)
-            self.addCleanup(app.close)
+        model = BlockingModel()
+        with tempfile.TemporaryDirectory() as tmp, closing(Application(tmp, model=model)) as app:
             book = app.create_book("book")
             session = app.create_session(book_id=book["bookId"])
             api = create_app(app, author_token="author-token")

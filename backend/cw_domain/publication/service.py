@@ -366,9 +366,11 @@ class PublicationService:
                 self.db.execute("UPDATE publication_intents SET state='remote_pending', remote_state=?,"
                                 " updated_utc=? WHERE intent_id=?",
                                 (remote_state, iso_utc(self.clock.now()), intent_id))
-        elif platform_absent_proof and remote_state == "unknown":
+        elif platform_absent_proof and remote_state == "absent":
+            # Only the verifier can attest absence for the requested slot. An
+            # unknown result (including a timeout) leaves the intent unresolved.
             with self._tx():
-                self.db.execute("UPDATE publication_intents SET state='rejected', remote_state='unknown',"
+                self.db.execute("UPDATE publication_intents SET state='rejected', remote_state='absent',"
                                 " updated_utc=? WHERE intent_id=?", (iso_utc(self.clock.now()), intent_id))
         else:
             with self._tx():
