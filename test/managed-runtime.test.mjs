@@ -47,6 +47,11 @@ const CODE = {
   'webnovel-writer/skill.md': `${NEW_MARKER}\n`,
   'fanqie_auto_publish/publish.py': `${NEW_MARKER}\n`,
   'vendor/ofm.py': `${NEW_MARKER}\n`,
+  'cw_core/__init__.py': `${NEW_MARKER}\n`,
+  'cw_domain/__init__.py': `${NEW_MARKER}\n`,
+  'cw_adapters/__init__.py': `${NEW_MARKER}\n`,
+  'cw_migrate/__init__.py': `${NEW_MARKER}\n`,
+  'cw_app/__init__.py': `${NEW_MARKER}\n`,
 };
 
 async function manifestFor(files, buildId, includeRuntime) {
