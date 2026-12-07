@@ -5,7 +5,7 @@
   "pythonSha256": "0ba1ee4bfcbdc3a559d27e2e9ce76d04a7839947a23f46375872c755c0d463b8",
   "distributionStatus": "tested-without-live-publish",
   "version": "0.7.0",
-  "buildId": "6ce1d003f0f5d4550d32d6072b75699e7803ed468aefd75a133a78374f510c2d",
+  "buildId": "cfcbcfc17156a69d80a7b40f71eef407ca95e503812b60c27f645ea460ac4076",
   "files": {
     "backend/manager/__init__.py": "25bf932079fe1bfd101f94cec4ee47c279847dce466f19d01b9d407122945697",
     "backend/manager/agent_v1.py": "c4d91072c3a5c401be6dffd0f29068eac767fde5dee44f685dcfefc130a2e5ab",
@@ -1237,7 +1237,7 @@
     "backend/cw_domain/memory/__init__.py": "e7fd5d77283591803c2f699a0034bdd702cacc2becf9a84a39547eab3ca0c984",
     "backend/cw_domain/memory/facts.py": "5efd6240e8cf4aef61a51d28ec41279cf300292b6fe5c0ef1ec801ad532e6e70",
     "backend/cw_domain/publication/__init__.py": "d02663920a54c075675ff0698271732a56312e6aabf05a433bb4283494ae1539",
-    "backend/cw_domain/publication/service.py": "194f7a7443af82f7c06e0e124783e07aac2767391353a1a8b2deaae8333fdceb",
+    "backend/cw_domain/publication/service.py": "d3d01bc030ffecc56419229be6513fb0cbeeeb1f6c8d6bb5b63cbd2b0d728daa",
     "backend/cw_domain/quality/__init__.py": "15bbbfc2b6d6306bfd79e51ac1cc2dd92f8277be5f5b8eaf873cf01e3993311d",
     "backend/cw_domain/quality/gates.py": "10e24d58cd3e4b9dba16825140ac32ad72cd64bcf7a69752191aceab2112e5e1",
     "backend/cw_domain/readers/__init__.py": "da8dc0a979acef631b4ea2317786d3ccede1e53141879d35fd16eb0d836d4fb8",

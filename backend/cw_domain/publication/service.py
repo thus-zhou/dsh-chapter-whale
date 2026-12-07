@@ -57,8 +57,9 @@ class PublicationService:
         transaction".
         """
         in_thread = getattr(self.db, "in_transaction_this_thread", None)
-        if callable(in_thread):
-            if in_thread():
+        if in_thread is not None:
+            active = in_thread() if callable(in_thread) else bool(in_thread)
+            if active:
                 yield self.db
                 return
             with self.db.tx():
