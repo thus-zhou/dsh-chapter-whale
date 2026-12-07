@@ -1441,6 +1441,16 @@ function assertToolPath(path, method) {
   if (segments.some((part) => part.includes('%') || part.includes('?') || part.includes('#'))) {
     throw new Error('path 不允许包含二次编码或查询分隔符');
   }
+  // The model must never be able to cast an approval, control a run, revoke a
+  // grant or apply a config proposal, even when the host approved the wrapper
+  // tool.  Those are author decisions, not ordinary API writes.
+  const authorOnly = /^\/api\/v1\/(approvals\/|runs\/[^/]+\/controls$|grants\/|config\/)/.test(decoded)
+    || /^\/api\/v1\/providers\/[^/]+\/prices$/.test(decoded)
+    || /^\/api\/v1\/books\/[^/]+\/publications\/author-approve$/.test(decoded)
+    || /^\/api\/v1\/config\/proposals\/[^/]+\/apply$/.test(decoded);
+  if (authorOnly) {
+    throw new Error('该路径属于作者审批/控制面，模型工具不可提交');
+  }
   if (method === 'GET') {
     if (!allowsRead(segments)) throw new Error(`不支持的读取路径：${path}`);
   } else if (!allowsMutation(method, segments)) {

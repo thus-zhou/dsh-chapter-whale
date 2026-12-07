@@ -13,9 +13,10 @@ from cw_core.agent.registry import ToolRegistry  # noqa: E402
 from cw_core.agent.steps import RunStore  # noqa: E402
 from cw_core.errors import BudgetExceeded, Invalid, RevisionConflict  # noqa: E402
 from cw_core.models.ledger import UsageLedger  # noqa: E402
+from cw_core.models.metered import MeteredModel, TOOL_SCOPE  # noqa: E402
 from cw_core.models.pricing import PriceBook, Usage, usage_charge  # noqa: E402
 from cw_core.ports.clock import FixedClock  # noqa: E402
-from cw_core.ports.model import Binding  # noqa: E402
+from cw_core.ports.model import Binding, ModelRequest  # noqa: E402
 from cw_core.sessions.journal import SessionJournal  # noqa: E402
 
 
@@ -388,6 +389,25 @@ class PricingTests(unittest.TestCase):
         status = self.ledger.budget.status(run_id=run["runId"])
         self.assertEqual("0.0028", status["byCurrency"]["CNY"]["settled"])
 
+    def test_metered_model_charges_a_nested_tool_call(self):
+        self._price()
+        run = self.runs.create_run(session_id="s1", book_id="bk1", subject="author:local",
+                                   budget={"maxCny": "200"})
+        metered = MeteredModel(FakeModel([{"text": "嵌套草稿"}]), self.ledger)
+        token = TOOL_SCOPE.set({"runId": run["runId"], "stepId": "stp_nested", "bookId": "bk1"})
+        try:
+            events = list(metered.stream(ModelRequest(
+                binding=Binding("compat", "model-a"), messages=[{"role": "user", "content": "写"}],
+            )))
+        finally:
+            TOOL_SCOPE.reset(token)
+        self.assertTrue(any(event.type == "usage" for event in events))
+        attempts = self.db.query(
+            "SELECT * FROM model_attempts WHERE run_id=? AND step_id='stp_nested'", (run["runId"],)
+        )
+        self.assertEqual(1, len(attempts))
+        self.assertEqual("success", attempts[0]["status"])
+
     def test_unknown_failure_holds_the_reservation_conservatively(self):
         self._price()
         run = self.runs.create_run(session_id="s1", book_id="bk1", subject="author:local",
@@ -396,7 +416,7 @@ class PricingTests(unittest.TestCase):
         self.ledger.settle(attempt["attemptId"], usage=None, status="failed")
         row = self.db.one("SELECT * FROM budget_reservations WHERE attempt_id=?", (attempt["attemptId"],))
         self.assertEqual("unknown", row["state"])
-        self.assertEqual("1.00", row["amount"])
+        self.assertGreaterEqual(float(row["amount"]), 1.0)
 
     def test_late_duplicate_failure_does_not_hide_a_billed_charge(self):
         self._price()

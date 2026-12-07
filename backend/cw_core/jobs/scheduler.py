@@ -26,12 +26,26 @@ class Schedule:
         self.interval_minutes = payload.get("intervalMinutes")
         if self.mode == "daily" and not self.local_time:
             raise Invalid("daily schedule needs localTime")
+        if self.mode == "daily":
+            try:
+                hour, minute = (int(part) for part in str(self.local_time).split(":"))
+            except (TypeError, ValueError) as exc:
+                raise Invalid("localTime must be HH:MM") from exc
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                raise Invalid("localTime must be HH:MM")
         if self.mode == "once" and not self.instant_utc:
             raise Invalid("once schedule needs instantUtc")
+        if self.mode == "once":
+            parse_iso(self.instant_utc)
         if self.mode == "interval" and not self.interval_minutes:
             raise Invalid("interval schedule needs intervalMinutes")
-        if self.mode == "interval" and int(self.interval_minutes) <= 0:
-            raise Invalid("intervalMinutes must be positive")
+        if self.mode == "interval":
+            try:
+                interval = int(self.interval_minutes)
+            except (TypeError, ValueError) as exc:
+                raise Invalid("intervalMinutes must be an integer") from exc
+            if interval <= 0:
+                raise Invalid("intervalMinutes must be positive")
 
     def occurrences(self, tz: str, start: datetime, end: datetime) -> List[Tuple[str, datetime]]:
         zone = ZoneInfo(tz)
@@ -87,6 +101,10 @@ class JobStore:
     def create(self, spec: Dict[str, Any]) -> Dict[str, Any]:
         job_id = spec.get("jobId") or new_id("jb")
         Schedule(spec["schedule"])
+        try:
+            ZoneInfo(str(spec["tz"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise Invalid("tz must be an IANA time zone") from exc
         grants = spec.get("grants") or []
         if not isinstance(grants, list):
             raise Invalid("job grants must be a list")
@@ -103,6 +121,9 @@ class JobStore:
                 raise Invalid("job grants may not exceed R2")
             if pattern == "*" or pattern.startswith(("os.", "publish.")):
                 raise Invalid("job grants may not cover shell or publication tools")
+            allowed_prefixes = ("chapter.", "outline.", "memory.", "quality.", "book.", "reader.")
+            if not pattern.startswith(allowed_prefixes):
+                raise Invalid("job grants must stay inside the book workflow")
         now = iso_utc(self.clock.now())
         principal = spec.get("principalId") or f"job:{job_id}"
         if not str(principal).startswith("job:"):
@@ -229,8 +250,9 @@ class JobStore:
     def claim(self, owner: str, *, lease_seconds: int = 120) -> Optional[Dict[str, Any]]:
         now = self.clock.now()
         row = self.db.one(
-            "SELECT * FROM job_slots WHERE state='queued' AND instant_utc<=?"
-            " ORDER BY instant_utc LIMIT 1", (iso_utc(now),),
+            "SELECT s.* FROM job_slots s JOIN jobs j ON j.job_id=s.job_id"
+            " WHERE s.state='queued' AND s.instant_utc<=? AND j.enabled=1"
+            " ORDER BY s.instant_utc LIMIT 1", (iso_utc(now),),
         )
         if row is None:
             return None

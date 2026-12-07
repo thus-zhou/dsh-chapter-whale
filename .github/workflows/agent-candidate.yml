@@ -41,7 +41,12 @@ jobs:
           npm ci --no-audit --no-fund
           npm run typecheck
           npm run build
+          cd ../host-dsh
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm run build
           cd ../..
+          git diff --exit-code packages/host-dsh/dist/index.js
           node --test tests/workbench/node/core.test.mjs tests/workbench/node/host-dsh.test.mjs tests/workbench/node/http-contract.test.mjs
 
       - name: Install Playwright chromium

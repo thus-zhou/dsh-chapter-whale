@@ -106,6 +106,40 @@ class ApiTests(unittest.TestCase):
         self.assertEqual("allow", decided.json()["decision"])
         self.assertTrue(Path(target).exists())
 
+    def test_deny_closes_the_waiting_run(self):
+        target = str(self.app._books[self.book_id].root / "denied.txt")
+        self.app.loop.model = FakeModel([
+            {"toolCalls": [{"name": "fs.write", "args": {"path": target, "text": "no"}}]},
+            {"text": "不会执行"},
+        ])
+        turn = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
+                                json={"clientMessageId": "deny-1", "text": "写文件"}).json()
+        approval = turn["approval"]
+        decided = self.client.post(f"/api/v1/approvals/{approval['approvalId']}/decision",
+                                   json={"decision": "deny", "scopeChoice": "once"})
+        self.assertEqual(200, decided.status_code, decided.text)
+        snapshot = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()
+        self.assertEqual("cancelled", snapshot["run"]["status"])
+        self.assertEqual([], snapshot["approvals"])
+        self.assertFalse(Path(target).exists())
+
+    def test_snapshot_keeps_older_pending_approval(self):
+        target = str(self.app._books[self.book_id].root / "pending.txt")
+        self.app.loop.model = FakeModel([
+            {"toolCalls": [{"name": "fs.write", "args": {"path": target, "text": "pending"}}]},
+            {"text": "旧回合等待"},
+            {"text": "新回合完成"},
+        ])
+        first = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
+                                 json={"clientMessageId": "pending-1", "text": "先写文件"}).json()
+        self.assertIn("approval", first)
+        second = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
+                                  json={"clientMessageId": "pending-2", "text": "再问一句"})
+        self.assertEqual(202, second.status_code, second.text)
+        snapshot = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()
+        self.assertEqual(1, len(snapshot["approvals"]))
+        self.assertEqual(first["approval"]["approvalId"], snapshot["approvals"][0]["approvalId"])
+
     def test_turn_budget_is_enforced_before_model_call(self):
         response = self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={
             "clientMessageId": "budget-0", "text": "写一句",

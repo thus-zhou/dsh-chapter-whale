@@ -145,6 +145,13 @@ class PolicyEngine:
             return False
         if not _scope_matches(grant.get("scope") or {}, scope):
             return False
+        grant_scope = grant.get("scope") or {}
+        # A tool contract that names a target (publish account/remote book,
+        # model provider) must have that target inside the grant.  Otherwise a
+        # grant approved for account A silently applies to account B.
+        for key in tool.scope_fields:
+            if key not in grant_scope:
+                return False
         return True
 
     def _constraints_ok(self, grant_constraints: Dict[str, Any], call_constraints: Dict[str, Any], run_mode: str) -> str:

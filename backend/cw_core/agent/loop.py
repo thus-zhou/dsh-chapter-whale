@@ -13,6 +13,7 @@ from ..errors import Conflict, CwError, Forbidden, Invalid, NeedsReconciliation
 from ..ids import new_id
 from ..ports.model import Binding, CancelToken, ModelRequest
 from ..timeutil import iso_utc
+from .context import ContextBuilder
 from .registry import ToolContext, ToolRegistry
 from .steps import RunStore
 
@@ -144,8 +145,12 @@ class AgentLoop:
         self.current_fence[run_id] = fence
         self.store.transition(run_id, "running")
         self.journal.append("run.started", {"runId": run_id}, session_id=run["sessionId"], book_id=run["bookId"])
+        history = ContextBuilder(self.journal).build(run["sessionId"], book_id=run["bookId"])
+        if history and history[-1]["role"] == "user" and history[-1]["content"].strip() == user_text.strip():
+            history = history[:-1]
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
+            *history,
             {"role": "user", "content": user_text},
         ]
         calls_used = 0
@@ -259,8 +264,15 @@ class AgentLoop:
                             reasoning_included_in_output=usage.get("reasoningIncludedInOutput"),
                             source=usage.get("source", "reported"),
                         )
-                    self.ledger.settle(attempt_id, usage=parts, status="failed" if error else "success",
-                                       error=error)
+                    try:
+                        self.ledger.settle(attempt_id, usage=parts, status="failed" if error else "success",
+                                           error=error)
+                    except Exception as exc:  # noqa: BLE001 - bad provider usage must not wedge the run
+                        error = f"usage settlement failed: {type(exc).__name__}: {exc}"
+                        try:
+                            self.ledger.settle(attempt_id, usage=None, status="failed", error=error)
+                        except Exception:
+                            pass
                 self.store.finish_step(step_id, "failed" if error else "succeeded",
                                        {"text": "".join(text_parts), "toolCalls": len(tool_calls)})
                 if error:
@@ -275,6 +287,11 @@ class AgentLoop:
                     if not tool_calls:
                         messages.append({"role": "assistant", "content": assistant_text})
                 if not tool_calls:
+                    current = self.store.run(run_id)
+                    if current["state"] == "cancelled":
+                        return self._finish(run_id, "cancelled", "已取消", messages, fence)
+                    if current["state"] == "paused":
+                        return {"run": current, "events": [], "paused": True}
                     self.store.transition(run_id, "completed")
                     self.journal.append("run.completed", {"runId": run_id, "text": assistant_text},
                                         session_id=current["sessionId"], book_id=current["bookId"])
@@ -385,10 +402,16 @@ class AgentLoop:
 
     def _client_message_id(self, run_id: str, session_id: str) -> str:
         row = self.store.db.one(
-            "SELECT client_message_id FROM messages WHERE session_id=? AND response_json IS NULL AND role='user'"
-            " ORDER BY created_utc DESC, rowid DESC LIMIT 1",
-            (session_id,),
+            "SELECT client_message_id FROM messages WHERE session_id=? AND role='user'"
+            " AND response_json LIKE ? ORDER BY created_utc DESC, rowid DESC LIMIT 1",
+            (session_id, f"%{run_id}%"),
         )
+        if row is None:
+            row = self.store.db.one(
+                "SELECT client_message_id FROM messages WHERE session_id=? AND response_json IS NULL AND role='user'"
+                " ORDER BY created_utc DESC, rowid DESC LIMIT 1",
+                (session_id,),
+            )
         return row["client_message_id"] if row else ""
 
     def _route(self, scene: str) -> Tuple[Binding, str, str]:
@@ -413,6 +436,20 @@ class AgentLoop:
         for key in ("bookId", "rootIds", "domainIds"):
             if key in call_scope:
                 policy_scope[key] = call_scope[key]
+        # Target bindings such as publish account/remote book or a model
+        # provider are declared by the tool contract.  They must be part of the
+        # policy scope so an approval that shows "account A" cannot later be
+        # reused for account B.  Filesystem roots remain server-only above.
+        for key in spec.scope_fields:
+            if key in policy_scope:
+                continue
+            value = call["args"].get(key)
+            if value is None and key.endswith("Ids"):
+                singular = call["args"].get(key[:-3])
+                if singular is not None:
+                    value = [singular]
+            if value is not None:
+                policy_scope[key] = value
         try:
             self.tools.validate_args(spec.id, call["args"])
         except Invalid as exc:
@@ -456,9 +493,15 @@ class AgentLoop:
                           session_id=run["sessionId"], run_id=run_id, scope=call_scope,
                           clock=self.clock, services=self.services,
                           call_id=call["callId"], op_id=call["opId"])
+        from ..models.metered import TOOL_SCOPE
+
+        scope_token = TOOL_SCOPE.set({"runId": run_id, "stepId": call["callId"],
+                                      "bookId": run["bookId"]})
         try:
             result = tool(call["args"], ctx)
+            TOOL_SCOPE.reset(scope_token)
         except CwError as exc:
+            TOOL_SCOPE.reset(scope_token)
             if tool.spec.idempotency == "reconcile_required" and call["dispatchStarted"]:
                 self.store.mark_unknown(call["callId"], {"code": "needs_reconciliation", "message": exc.message}, fence=fence)
                 return "unknown"
@@ -467,6 +510,7 @@ class AgentLoop:
                                 session_id=run["sessionId"], book_id=run["bookId"])
             return "error"
         except Exception as exc:  # noqa: BLE001 - a bad tool argument must not wedge the run
+            TOOL_SCOPE.reset(scope_token)
             error = {"code": "invalid", "message": f"{type(exc).__name__}: {exc}"}
             if tool.spec.idempotency == "reconcile_required" and call["dispatchStarted"]:
                 self.store.mark_unknown(call["callId"], {"code": "needs_reconciliation", "message": error["message"]}, fence=fence)

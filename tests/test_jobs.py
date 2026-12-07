@@ -42,6 +42,22 @@ class JobTests(unittest.TestCase):
             self.app.jobs.complete(claimed["slotId"], "done", fence=0)
         self.app.jobs.complete(claimed["slotId"], "done", fence=1)
 
+    def test_disabled_job_is_never_claimed_and_invalid_schedule_is_rejected(self):
+        job = self.app.jobs.create({"bookId": self.book["bookId"], "kind": "daily_write",
+                                    "schedule": {"mode": "daily", "localTime": "20:00"},
+                                    "tz": "Asia/Shanghai", "enabled": False})
+        slots = self.app.jobs.materialize(job["jobId"], lookback_minutes=10)
+        self.assertEqual(0, len(slots))
+        self.assertIsNone(self.app.jobs.claim("worker:a"))
+        with self.assertRaises(Invalid):
+            self.app.jobs.create({"bookId": self.book["bookId"], "kind": "daily_write",
+                                  "schedule": {"mode": "daily", "localTime": "25:00"},
+                                  "tz": "Asia/Shanghai"})
+        with self.assertRaises(Invalid):
+            self.app.jobs.create({"bookId": self.book["bookId"], "kind": "daily_write",
+                                  "schedule": {"mode": "daily", "localTime": "20:00"},
+                                  "tz": "Not/AZone"})
+
     def test_expired_lease_returns_to_queue(self):
         job = self.app.jobs.create({"bookId": self.book["bookId"], "kind": "daily_write",
                                     "schedule": {"mode": "daily", "localTime": "20:00"},

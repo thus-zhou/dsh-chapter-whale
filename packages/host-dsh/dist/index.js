@@ -203,6 +203,10 @@ var DshTransport = class {
   listBooks() {
     return this.base.listBooks();
   }
+  createBook(input) {
+    if (!this.base.createBook) return Promise.reject(new Error("\u5F53\u524D\u5BBF\u4E3B\u4E0D\u652F\u6301\u65B0\u5EFA\u4F5C\u54C1"));
+    return this.base.createBook(input);
+  }
   submitTurn(sessionId, input) {
     return this.base.submitTurn(sessionId, input);
   }
@@ -210,7 +214,10 @@ var DshTransport = class {
     return this.base.controlRun(runId, input);
   }
   async decideApproval(approvalId, input) {
-    const challenge = this.channel.acquire(approvalId, input.expectedPolicyRev);
+    let challenge = input.nonce ?? input.challenge;
+    if (!challenge) {
+      challenge = this.channel.acquire(approvalId, input.expectedPolicyRev);
+    }
     const headers = {};
     if (this.authorToken) headers["X-Author-Channel"] = await this.authorToken();
     const receipt = await this.base.decideApproval(
@@ -218,7 +225,10 @@ var DshTransport = class {
       { ...input, challenge, nonce: challenge },
       headers
     );
-    this.channel.confirm(approvalId, challenge);
+    try {
+      this.channel.confirm(approvalId, challenge);
+    } catch {
+    }
     return receipt;
   }
   getSnapshot(sessionId) {

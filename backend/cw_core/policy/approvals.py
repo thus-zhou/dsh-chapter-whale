@@ -149,16 +149,20 @@ class ApprovalService:
         return self._summarize(row["tool_id"], args)
 
     def pending(self, subject: str, run_id: Optional[str] = None) -> Dict[str, Any] | None:
+        now = iso_utc(self.clock.now())
         if run_id:
             row = self.db.one(
                 "SELECT * FROM approvals WHERE subject=? AND state='pending' AND run_id=?"
+                " AND (expires_at IS NULL OR expires_at > ?)"
                 " ORDER BY created_utc DESC LIMIT 1",
-                (subject, run_id),
+                (subject, run_id, now),
             )
         else:
             row = self.db.one(
-                "SELECT * FROM approvals WHERE subject=? AND state='pending' ORDER BY created_utc DESC LIMIT 1",
-                (subject,),
+                "SELECT * FROM approvals WHERE subject=? AND state='pending'"
+                " AND (expires_at IS NULL OR expires_at > ?)"
+                " ORDER BY created_utc DESC LIMIT 1",
+                (subject, now),
             )
         if row is None:
             return None

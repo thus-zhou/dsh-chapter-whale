@@ -23,6 +23,7 @@ from cw_core.errors import Conflict, Forbidden, NotFound
 from cw_core.ids import new_id
 from cw_core.models.config import ConfigService
 from cw_core.models.ledger import UsageLedger
+from cw_core.models.metered import MeteredModel
 from cw_core.models.pricing import PriceBook
 from cw_core.models.routing import resolve_effort
 from cw_core.policy.approvals import ApprovalService
@@ -72,7 +73,14 @@ class Application:
         self.ledger = UsageLedger(self.db, self.clock, self.prices)
         self.config = ConfigService(self.db, self.clock)
         self.model = model or FakeModel([{"text": "当前构建未连接模型。"}])
-        self.binding = Binding("fake", "fake-1")
+        provider_id = str(getattr(self.model, "provider_id", "fake") or "fake")
+        catalog = getattr(self.model, "model_catalog", None) or []
+        model_id = ""
+        if isinstance(catalog, list) and catalog:
+            first = catalog[0]
+            model_id = str(first.get("modelId") or "") if isinstance(first, dict) else ""
+        model_id = model_id or str(getattr(self.model, "model_id", "") or "fake-1")
+        self.binding = Binding(provider_id, model_id)
         self.config.ensure_default({"providerId": self.binding.provider_id, "modelId": self.binding.model_id})
         self.skills = NovelSkillRegistry()
         for skill in build_default_skills():
@@ -147,7 +155,8 @@ class Application:
     def writing(self, book_id: str) -> WritingService:
         store = self.open_book(book_id)
         return WritingService(store=store, facts=FactStore(store), skills=self.skills,
-                              quality=QualityGate(store), model=self.model, binding=self.binding)
+                              quality=QualityGate(store), model=MeteredModel(self.model, self.ledger),
+                              binding=self.binding)
 
     # -- routing ----------------------------------------------------------
     def _route(self, scene: str):
@@ -171,6 +180,25 @@ class Application:
                     subject: str = "author:local", budget: Optional[Dict[str, Any]] = None,
                     expected_session_rev: Optional[int] = None) -> Dict[str, Any]:
         session = self.journal.session(session_id)
+        # Replay must win over the session CAS: a client that did not receive
+        # the first 202 retries with the old expectedSessionRev and must still
+        # get the stored receipt, not a 409.
+        if client_message_id:
+            digest = self.journal.digest({"text": text, "attachments": attachments or []})
+            existing = self.journal.dedupe_turn(session_id, client_message_id, digest)
+            if existing is not None:
+                stored = existing.get("response")
+                if isinstance(stored, dict):
+                    return {"deduped": True, **stored}
+                latest = self.db.one(
+                    "SELECT run_id, state FROM runs WHERE session_id=?"
+                    " ORDER BY created_utc DESC, rowid DESC LIMIT 1",
+                    (session_id,),
+                )
+                return {"deduped": True,
+                        "messageId": existing["message"]["messageId"],
+                        "runId": latest["run_id"] if latest else None,
+                        "state": latest["state"] if latest else "accepted"}
         if expected_session_rev is not None and int(session["revision"]) != int(expected_session_rev):
             raise Conflict("session revision changed", details={"currentRevision": session["revision"]})
         started = self.loop.start_run(
@@ -207,6 +235,8 @@ class Application:
             scope["bookId"] = book_id
             scope["rootIds"] = [row["root_path"]]
         else:
+            if not self.host_policy.allows_root(str(self.root)):
+                raise Forbidden("workspace root is outside the host policy")
             scope["rootIds"] = [str(self.root)]
         return scope
 
@@ -245,17 +275,61 @@ class Application:
         run_id = approval["runId"]
         if run_id and decision == "allow":
             self.resume_run(run_id)
+        elif run_id and decision == "deny":
+            # Deny is an author decision that must terminate the waiting call
+            # and run; otherwise the card disappears and the run stays in
+            # awaiting_approval forever with no UI path to recover it.
+            for call in self.store.calls(run_id):
+                if call["status"] == "planned" and call["toolId"] == approval["toolId"]:
+                    self.store.mark_error(call["callId"], {
+                        "code": "approval_denied",
+                        "message": "the author denied this operation",
+                    })
+            run = self.store.run(run_id)
+            if run["state"] in ("awaiting_approval", "running", "queued"):
+                self.store.transition(run_id, "cancelled")
+            self.journal.append("approval.resolved", {
+                "approvalId": approval_id,
+                "decision": "deny",
+                "receipt": result,
+            }, session_id=run["sessionId"], book_id=run["bookId"])
+            self.journal.append("run.state", {"run": self._run_dto(run_id)},
+                                session_id=run["sessionId"], book_id=run["bookId"])
         return {**result, "runId": run_id}
 
     def resume_run(self, run_id: str) -> Dict[str, Any]:
         run = self.store.run(run_id)
         messages = self.journal.messages(run["sessionId"])
-        user_text = next((m["text"] for m in reversed(messages) if m["role"] == "user"), "")
+        bound = next(
+            (m["text"] for m in reversed(messages)
+             if m["role"] == "user" and isinstance(m.get("response"), dict)
+             and m["response"].get("runId") == run_id),
+            None,
+        )
+        # Fallback only for legacy rows written before the runId was stored in
+        # the message ack; never let a newer turn become this run's instruction.
+        user_text = bound if bound is not None else next(
+            (m["text"] for m in reversed(messages) if m["role"] == "user"), ""
+        )
         return self.loop.execute(run_id, user_text=user_text, scope=self._scope(run["bookId"]),
                                  run_mode=run.get("runMode") or "interactive")
 
     def recover_run(self, run_id: str) -> Dict[str, Any]:
         return self.loop.recover(run_id)
+
+    def run_queued(self, limit: int = 1) -> List[Dict[str, Any]]:
+        """Execute runs stranded after a process restart (queued, no worker)."""
+        rows = self.db.query(
+            "SELECT run_id FROM runs WHERE state='queued' ORDER BY created_utc LIMIT ?",
+            (int(max(1, limit)),),
+        )
+        results: List[Dict[str, Any]] = []
+        for row in rows:
+            try:
+                results.append(self.resume_run(row["run_id"]))
+            except Exception as exc:  # noqa: BLE001 - one bad run must not stop the reaper
+                results.append({"runId": row["run_id"], "error": f"{type(exc).__name__}: {exc}"})
+        return results
 
     # -- costs ------------------------------------------------------------
     def costs(self, **filters) -> Dict[str, Any]:
@@ -358,6 +432,12 @@ class Application:
         scope = full.get("scope") or {}
         roots = scope.get("rootIds") or []
         scope_label = ", ".join(str(item) for item in roots) if isinstance(roots, list) else str(scope)
+        extras = [f"{key}={value}" for key, value in scope.items()
+                  if key not in ("workspaceId", "workspacePath", "bookId", "rootIds", "domainIds")]
+        if extras:
+            scope_label = f"{scope_label} · " + ", ".join(extras) if scope_label else ", ".join(extras)
+        state = full.get("state", "pending")
+        pending = state == "pending"
         return {
             "approvalId": full["approvalId"],
             "messageId": message_id,
@@ -369,9 +449,9 @@ class Application:
             "risk": f"R{int(full['risk'])}",
             "policyRev": full["policyRev"],
             "expiresAt": full.get("expiresAt"),
-            "status": "pending",
-            "decision": None,
-            "nonce": full.get("nonce"),
+            "status": "pending" if pending else "resolved",
+            "decision": None if pending else ("deny" if state == "deny" else "approve_once"),
+            "nonce": full.get("nonce") if pending else None,
         }
 
     def snapshot(self, session_id: str) -> Dict[str, Any]:
@@ -387,15 +467,27 @@ class Application:
         approvals: List[Dict[str, Any]] = []
         if row is not None:
             run = self._run_dto(row["run_id"])
-            raw = self.store.run(row["run_id"])
-            pending = self.approvals.pending(raw["subject"], run_id=raw["runId"])
-            if pending is not None:
+            pending_rows = self.db.query(
+                "SELECT a.approval_id, a.run_id FROM approvals a"
+                " JOIN runs r ON r.run_id=a.run_id"
+                " WHERE r.session_id=? AND a.state='pending'"
+                " AND (a.expires_at IS NULL OR a.expires_at > ?)"
+                " ORDER BY a.created_utc, a.rowid",
+                (session_id, iso_utc(self.clock.now())),
+            )
+            for pending in pending_rows:
                 try:
-                    full = self.approvals.get(pending["approvalId"])
+                    full = self.approvals.get(pending["approval_id"])
                 except Exception:
                     full = None
                 if full:
-                    approvals.append(self._approval_dto(full, message_id))
+                    target = message_id
+                    for message in reversed(messages):
+                        response = message.get("response")
+                        if isinstance(response, dict) and response.get("runId") == pending["run_id"]:
+                            target = message["messageId"]
+                            break
+                    approvals.append(self._approval_dto(full, target))
         return {
             "session": session,
             "asOfSeq": self.journal.last_seq(session_id),

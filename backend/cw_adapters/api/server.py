@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import secrets
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
@@ -16,6 +16,10 @@ from pydantic import BaseModel, Field
 from cw_core.errors import CwError
 
 AUTHOR_HEADER = "x-author-channel"
+
+
+class BookBody(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
 
 
 class SessionBody(BaseModel):
@@ -32,9 +36,9 @@ class TurnBody(BaseModel):
 
 
 class DecisionBody(BaseModel):
-    decision: str
+    decision: Literal["allow", "deny"]
     nonce: Optional[str] = None
-    scopeChoice: str = "once"
+    scopeChoice: Literal["once", "book", "tool", "job", "session"] = "once"
     expectedPolicyRev: Optional[int] = None
 
 
@@ -81,7 +85,8 @@ def _error(exc: CwError) -> JSONResponse:
 
 
 def create_app(application, author_token: Optional[str] = None, prefix: str = "/api/v1") -> FastAPI:
-    app = FastAPI(title="ChapterWhale Agent v1", version="1.0.0")
+    app = FastAPI(title="ChapterWhale Agent v1", version="1.0.0",
+                  docs_url=None, redoc_url=None, openapi_url=None)
     PREFIX = prefix.rstrip("/")
     token = author_token or secrets.token_urlsafe(24)
     app.state.application = application
@@ -104,7 +109,7 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
     @app.middleware("http")
     async def _guard(request: Request, call_next):
         host = urlsplit(f"//{request.headers.get('host', '')}").hostname or ""
-        if host and host.lower() not in allowed_hosts:
+        if not host or host.lower() not in allowed_hosts:
             return JSONResponse(status_code=403, content={"code": "forbidden",
                                                           "message": "host is not allowed", "retryable": False,
                                                           "details": {}, "opId": None})
@@ -136,10 +141,14 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
         return application.capabilities()
 
     @app.get(PREFIX + "/auth/session")
-    def auth_session():
-        # Loopback-only bootstrap for the hosted workbench.  A cross-origin page
-        # cannot read this response without CORS, and the Host guard above blocks
-        # DNS rebinding; every other route still requires the token.
+    def auth_session(request: Request):
+        # Loopback-only bootstrap for the hosted workbench.  A real remote
+        # client must not be able to mint the author token just by spoofing
+        # Host: localhost.  TestClient uses the synthetic "testclient" peer.
+        peer = request.client.host if request.client is not None else ""
+        if peer not in ("127.0.0.1", "::1", "testclient"):
+            raise HTTPException(status_code=403, detail={"code": "forbidden",
+                                                         "message": "author bootstrap is loopback-only"})
         return {"token": token, "header": AUTHOR_HEADER}
 
     @app.get(PREFIX + "/books")
@@ -147,8 +156,8 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
         return {"books": application.list_titles()}
 
     @app.post(PREFIX + "/books")
-    def create_book(body: Dict[str, Any]):
-        return application.create_book(body.get("title") or "未命名")
+    def create_book(body: BookBody):
+        return application.create_book(body.title)
 
     @app.get(PREFIX + "/models")
     def models():
@@ -283,6 +292,10 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
     def create_job(book_id: str, body: Dict[str, Any]):
         spec = dict(body)
         spec.pop("principalId", None)
+        missing = [key for key in ("kind", "schedule", "tz") if key not in spec]
+        if missing:
+            raise HTTPException(status_code=422, detail={"code": "invalid_request",
+                                                          "message": f"missing job field(s): {', '.join(missing)}"})
         spec["bookId"] = book_id
         return application.jobs.create(spec)
 

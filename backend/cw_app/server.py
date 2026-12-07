@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import threading
+import time
 from pathlib import Path
 
 from cw_adapters.api.server import create_app, AUTHOR_HEADER
@@ -45,6 +47,8 @@ def main(argv=None) -> int:
     parser.add_argument("--model-id")
     parser.add_argument("--api-key-env", default="CW_MODEL_API_KEY")
     parser.add_argument("--author-token-env", default="CW_AUTHOR_TOKEN")
+    parser.add_argument("--no-jobs", action="store_true", help="disable the in-process job runner")
+    parser.add_argument("--job-interval", type=float, default=30.0)
     args = parser.parse_args(argv)
 
     import uvicorn
@@ -59,7 +63,22 @@ def main(argv=None) -> int:
     print(json.dumps({"authorChannelHeader": AUTHOR_HEADER,
                       "authorToken": None if token else web.state.author_token,
                       "tokenSource": "env" if token else "generated",
-                      "workbench": dist.is_dir()}, ensure_ascii=False))
+                      "workbench": dist.is_dir(),
+                      "jobs": not args.no_jobs}, ensure_ascii=False))
+    if not args.no_jobs:
+        from cw_app.worker import JobRunner
+
+        def jobs_loop() -> None:
+            runner = JobRunner(app_services)
+            while True:
+                try:
+                    app_services.run_queued(limit=1)
+                    runner.tick(owner=f"server:{os.getpid()}", limit=2)
+                except Exception:
+                    pass
+                time.sleep(max(1.0, args.job_interval))
+
+        threading.Thread(target=jobs_loop, name="chapterwhale-jobs", daemon=True).start()
     uvicorn.run(web, host=args.host, port=args.port, log_level="info")
     return 0
 

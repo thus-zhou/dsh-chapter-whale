@@ -199,6 +199,20 @@ class BudgetService:
                 "requested": str(amount), "limit": None if cap is None else str(cap)}
 
     # -- lifecycle --------------------------------------------------------
+    @staticmethod
+    def _worst_case(price) -> Decimal:
+        """A conservative per-call hold: 32k input + 128k output tokens."""
+        if price is None:
+            return Decimal(0)
+        try:
+            unit = Decimal(str(price.unit or 1000000))
+            if unit <= 0:
+                unit = Decimal(1000000)
+            return (Decimal(str(price.input or "0")) * Decimal(32768)
+                    + Decimal(str(price.output or "0")) * Decimal(131072)) / unit
+        except (InvalidOperation, TypeError, ValueError):
+            return Decimal(0)
+
     def check_and_reserve(self, *, run_id: str, attempt_id: str, price, budget: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Check caps and insert the reservation; caller must hold a DB transaction."""
         normalized = normalize_budget(budget if budget is not None else self.run_budget(run_id))
@@ -211,6 +225,7 @@ class BudgetService:
         else:
             amount = DEFAULT_RESERVE["CNY"]
             currency = "CNY"
+        amount = max(Decimal(str(amount)), self._worst_case(price))
         day = iso_utc(self.clock.now())[:10]
         self._check(group=group, budget=normalized, amount=amount, currency=currency,
                     calls=self._calls(group), day=day)

@@ -71,6 +71,11 @@ export class DshTransport implements WorkbenchTransport {
     return this.base.listBooks();
   }
 
+  createBook(input: { title: string }): Promise<BookDTO> {
+    if (!this.base.createBook) return Promise.reject(new Error('当前宿主不支持新建作品'));
+    return this.base.createBook(input);
+  }
+
   submitTurn(sessionId: string, input: SubmitTurnInput): Promise<TurnAcceptedDTO> {
     return this.base.submitTurn(sessionId, input);
   }

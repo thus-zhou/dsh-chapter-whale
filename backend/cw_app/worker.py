@@ -18,14 +18,26 @@ class JobRunner:
         results: List[Dict[str, Any]] = []
         jobs = self.app.db.query("SELECT job_id FROM jobs WHERE enabled=1 ORDER BY created_utc")
         for row in jobs:
-            job = self.app.jobs.job(row["job_id"])
-            self.app.jobs.materialize(job["jobId"])
-            self.app.jobs.apply_misfire(job["jobId"])
+            try:
+                job = self.app.jobs.job(row["job_id"])
+                self.app.jobs.materialize(job["jobId"])
+                self.app.jobs.apply_misfire(job["jobId"])
+            except Exception as exc:  # noqa: BLE001 - one bad job must not stop the scheduler
+                results.append({"jobId": row["job_id"], "state": "error",
+                                "error": f"{type(exc).__name__}: {exc}"})
         for _ in range(limit):
             slot = self.app.jobs.claim(owner)
             if slot is None:
                 break
-            results.append(self._run_slot(slot, owner))
+            try:
+                results.append(self._run_slot(slot, owner))
+            except Exception as exc:  # noqa: BLE001 - release the slot and continue
+                try:
+                    self.app.jobs.requeue(slot["slotId"], fence=slot["fence"])
+                except Exception:
+                    pass
+                results.append({"slotId": slot["slotId"], "state": "error",
+                                "error": f"{type(exc).__name__}: {exc}"})
         return results
 
     def _complete(self, slot: Dict[str, Any], state: str) -> str:

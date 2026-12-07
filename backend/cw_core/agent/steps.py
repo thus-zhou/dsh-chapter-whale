@@ -66,9 +66,11 @@ class RunStore:
         if state not in RUN_STATES:
             raise ValueError(f"invalid run state {state}")
         with self.db.tx():
-            row = self.db.one("SELECT rev, plan_rev FROM runs WHERE run_id=?", (run_id,))
+            row = self.db.one("SELECT rev, plan_rev, state FROM runs WHERE run_id=?", (run_id,))
             if row is None:
                 raise NotFound(f"run {run_id} not found")
+            if row["state"] in ("completed", "failed", "cancelled") and state != row["state"]:
+                raise Conflict("run is already terminal", details={"state": row["state"]})
             if expected_rev is not None and int(row["rev"]) != int(expected_rev):
                 raise Conflict("run revision changed", details={"currentRev": int(row["rev"])})
             if amendment is not None:
