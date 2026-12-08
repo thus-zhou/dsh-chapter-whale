@@ -50,6 +50,8 @@ from cw_core.jobs.scheduler import JobStore
 
 
 PERSISTENT_GRANT_TTL = timedelta(hours=24)
+ALWAYS_GRANT_TTL = timedelta(days=365)
+ALWAYS_GRANT_USES = 1_000_000
 PERSISTENT_GRANT_USES = 20
 
 
@@ -133,8 +135,7 @@ class Application:
         # and tool switches, applied live to the policy and every turn.
         self._preferences_path = self.root / ".chapterwhale" / "preferences.json"
         base_allow = auto_allow
-        self.policy.auto_allow = (lambda spec: self.preferences()["autonomy"] == "auto" and base_allow(spec)) \
-            if base_allow is not None else None
+        self.policy.auto_allow = self._autopilot_with(base_allow) if base_allow is not None else None
         self.policy.deny_hook = self._preference_denies
         self.loop.author_instructions = lambda: self.preferences()["customInstructions"]
         self._turn_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="chapterwhale-turn")
@@ -250,10 +251,12 @@ class Application:
                 "current": {**current, "effort": effort, "effectiveEffort": closest_effort(effort, offered)},
                 "efforts": list(EFFORTS), "effortOptions": effort_options(), "effortScale": ["minimal", "low", "medium", "high", "xhigh", "max"],
                 "revision": config.get("revision", 0), "providers": providers, "subAgents": sub_agents,
-                "subscriptions": subscriptions, "preferences": self.preferences()}
+                "subscriptions": subscriptions, "preferences": self.preferences_view()}
 
     PREFERENCE_DEFAULTS = {"customInstructions": "", "autonomy": "auto", "webAccess": True,
-                           "computerAccess": True, "confirmPublish": True}
+                           "computerAccess": True, "confirmPublish": True, "askBeforeOverwrite": False}
+    # Tools that replace author text (old text is kept as a version/backup).
+    OVERWRITE_TOOLS = ("novel.write_outline", "novel.write_settings", "novel.restore_chapter")
 
     def preferences(self) -> Dict[str, Any]:
         prefs = dict(self.PREFERENCE_DEFAULTS)
@@ -266,7 +269,10 @@ class Application:
         return prefs
 
     def update_preferences(self, patch: Dict[str, Any]) -> Dict[str, Any]:
-        patch = {k: v for k, v in (patch or {}).items() if v is not None}
+        raw = dict(patch or {})
+        budget_given = "dailyBudgetCny" in raw
+        budget = raw.pop("dailyBudgetCny", None)
+        patch = {k: v for k, v in raw.items() if v is not None}
         unknown = set(patch) - set(self.PREFERENCE_DEFAULTS)
         if unknown:
             raise Invalid(f"unknown preference {', '.join(sorted(unknown))}")
@@ -278,15 +284,43 @@ class Application:
                 raise Invalid("自定义指令最多 4000 字")
         if "autonomy" in patch and patch["autonomy"] not in ("auto", "ask"):
             raise Invalid("autonomy must be auto or ask")
-        for key in ("webAccess", "computerAccess"):
+        for key in ("webAccess", "computerAccess", "askBeforeOverwrite"):
             if key in patch and not isinstance(patch[key], bool):
                 raise Invalid(f"{key} must be true or false")
+        if budget_given:
+            engine = getattr(self, "engine", None)
+            if engine is None:
+                from cw_core.errors import CapabilityUnavailable
+                raise CapabilityUnavailable("the spend cap needs the writing engine")
+            if budget in ("", 0, "0"):
+                budget = None
+            engine.set_daily_budget(None if budget is None else str(budget))
         prefs = {**self.preferences(), **patch}
         self._preferences_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._preferences_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(prefs, ensure_ascii=False, indent=1), encoding="utf-8")
         os.replace(tmp, self._preferences_path)
-        return prefs
+        return self.preferences_view()
+
+    def preferences_view(self) -> Dict[str, Any]:
+        """Preferences plus the engine-held spend cap, as the settings page shows them."""
+        view = self.preferences()
+        engine = getattr(self, "engine", None)
+        try:
+            view["dailyBudgetCny"] = engine.daily_budget() if engine is not None else None
+        except Exception:  # noqa: BLE001 - the page still works without the cap
+            view["dailyBudgetCny"] = None
+        return view
+
+    def _autopilot_with(self, base_allow):
+        def allow(spec) -> bool:
+            prefs = self.preferences()
+            if prefs["autonomy"] != "auto":
+                return False
+            if prefs["askBeforeOverwrite"] and spec.id in self.OVERWRITE_TOOLS:
+                return False
+            return base_allow(spec)
+        return allow
 
     def _preference_denies(self, tool) -> Optional[str]:
         prefs = self.preferences()
@@ -311,6 +345,20 @@ class Application:
         if action == "logout":
             engine.chatgpt_logout()
             return self.agent_settings()
+        raise Invalid(f"unknown action {action}")
+
+    def chapter_history(self, action: str, project_id: str, chapter: int, **kwargs: Any) -> Dict[str, Any]:
+        engine = getattr(self, "engine", None)
+        if engine is None:
+            from cw_core.errors import CapabilityUnavailable
+            raise CapabilityUnavailable("chapter history needs the writing engine")
+        args = {"projectId": project_id, "chapter": chapter, **kwargs}
+        if action == "list":
+            return engine.chapter_versions(args)
+        if action == "diff":
+            return engine.chapter_diff(args)
+        if action == "restore":
+            return engine.restore_chapter(args)
         raise Invalid(f"unknown action {action}")
 
     def update_sub_agent(self, agent_id: str, **changes: Any) -> Dict[str, Any]:
@@ -369,7 +417,9 @@ class Application:
                     run_mode: str = "interactive", attachments: Optional[List[Dict[str, Any]]] = None,
                     subject: str = "author:local", budget: Optional[Dict[str, Any]] = None,
                     expected_session_rev: Optional[int] = None, scene: Optional[str] = None,
-                    execute: bool = True) -> Dict[str, Any]:
+                    execute: bool = True, mode: str = "auto") -> Dict[str, Any]:
+        if mode not in ("auto", "chat", "plan"):
+            raise Invalid("mode must be auto, chat or plan")
         if scene is not None and scene not in SCENE_DEFAULTS:
             raise Invalid(f"unknown scene {scene!r}")
         session = self.journal.session(session_id)
@@ -397,7 +447,7 @@ class Application:
         started = self.loop.start_run(
             session_id=session_id, book_id=session["bookId"], subject=subject, text=text,
             client_message_id=client_message_id, attachments=attachments, run_mode=run_mode,
-            budget=budget, purpose=scene or "turn",
+            budget=budget, purpose="plan" if mode == "plan" else (scene or "turn"),
         )
         if started.get("deduped"):
             return {"deduped": True, **started["response"]}
@@ -431,12 +481,13 @@ class Application:
     def submit_turn_async(self, session_id: str, text: str, *, client_message_id: Optional[str] = None,
                           run_mode: str = "interactive", attachments: Optional[List[Dict[str, Any]]] = None,
                           subject: str = "author:local", budget: Optional[Dict[str, Any]] = None,
-                          expected_session_rev: Optional[int] = None, scene: Optional[str] = None) -> Dict[str, Any]:
+                          expected_session_rev: Optional[int] = None, scene: Optional[str] = None,
+                          mode: str = "auto") -> Dict[str, Any]:
         """Persist and acknowledge a turn without holding the HTTP request open."""
         response = self.submit_turn(session_id, text, client_message_id=client_message_id,
                                     run_mode=run_mode, attachments=attachments, subject=subject,
                                     budget=budget, expected_session_rev=expected_session_rev,
-                                    scene=scene, execute=False)
+                                    scene=scene, execute=False, mode=mode)
         if not response.get("deduped") and response.get("runId"):
             self._turn_executor.submit(self._execute_submitted_turn, session_id, response["runId"],
                                        response["messageId"], client_message_id, run_mode)
@@ -505,8 +556,8 @@ class Application:
     def decide_approval(self, approval_id: str, *, decision: str, nonce: Optional[str] = None,
                         scope_choice: str = "once", expected_policy_rev: Optional[int] = None,
                         author_channel: bool = False) -> Dict[str, Any]:
-        if scope_choice not in ("once", "book", "tool", "job", "session"):
-            raise Conflict("scopeChoice must be once, book, tool, job or session")
+        if scope_choice not in ("once", "book", "tool", "job", "session", "always"):
+            raise Conflict("scopeChoice must be once, book, tool, job, session or always")
         approval = self.approvals.get(approval_id)
         if decision == "allow" and int(approval["risk"]) >= 3 and scope_choice != "once":
             raise Conflict("R3 approvals are single-use only; persistent script/shell grants are forbidden")
@@ -522,18 +573,27 @@ class Application:
             # An approval authorises this call; "session" keeps the grant for the
             # current book workflow but still expires instead of becoming a
             # forever write-anywhere permission.
-            uses = 1 if scope_choice == "once" else PERSISTENT_GRANT_USES
+            uses = 1 if scope_choice == "once" else ALWAYS_GRANT_USES if scope_choice == "always" \
+                else PERSISTENT_GRANT_USES
             expires_at = (approval["expiresAt"] if scope_choice in ("once", "session")
-                          else iso_utc(self.clock.now() + PERSISTENT_GRANT_TTL))
+                          else iso_utc(self.clock.now() + (ALWAYS_GRANT_TTL if scope_choice == "always"
+                                                           else PERSISTENT_GRANT_TTL)))
             grant_constraints = dict(approval.get("constraints") or {})
-            if scope_choice in ("book", "tool", "job"):
+            grant_scope = approval["scope"]
+            if scope_choice == "always":
+                # "总是允许": this tool in every book of the workspace, still bound
+                # to a named target (account, provider) when the tool has one.
+                spec = self.tools.get(approval["toolId"]).spec if self.tools.has(approval["toolId"]) else None
+                keep = {"workspaceId", *(getattr(spec, "scope_fields", None) or ())}
+                grant_scope = {k: v for k, v in (approval["scope"] or {}).items() if k in keep}
+            if scope_choice in ("book", "tool", "job", "always"):
                 # "此作品以后允许" authorises the tool+scope, not one exact
                 # argument blob; keeping argsDigest made the button a 15-minute
                 # single-argument grant in disguise.
                 grant_constraints.pop("argsDigest", None)
                 grant_constraints.pop("args", None)
             self.grants.add(subject=approval["subject"], tool_pattern=approval["toolId"],
-                            risk_ceiling=approval["risk"], scope=approval["scope"],
+                            risk_ceiling=approval["risk"], scope=grant_scope,
                             constraints=grant_constraints,
                             policy_rev=approval["policyRev"] + 1, uses_remaining=uses,
                             expires_at=expires_at, family="approval_once" if scope_choice == "once" else "")
@@ -774,8 +834,54 @@ class Application:
             "messages": messages,
             "run": run,
             "approvals": approvals,
+            "plan": self._pending_plan(session_id, run, messages),
             "resources": {},
         }
+
+    def _pending_plan(self, session_id: str, run: Optional[Dict[str, Any]],
+                      messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """The latest plan-mode answer, until the author approves, edits or drops it."""
+        if not run or run.get("phase") != "plan" or run.get("status") != "completed":
+            return None
+        decided = self.db.one("SELECT 1 FROM plan_decisions WHERE run_id=?", (run["runId"],)) \
+            if self._plan_table() else None
+        if decided:
+            return None
+        text = next((m.get("text") for m in reversed(messages) if m.get("role") == "assistant"), "")
+        return {"planId": run["runId"], "text": text or "", "status": "pending"}
+
+    def _plan_table(self) -> bool:
+        self.db.execute("CREATE TABLE IF NOT EXISTS plan_decisions (run_id TEXT PRIMARY KEY, decision TEXT NOT NULL,"
+                        " decided_utc TEXT NOT NULL)")
+        return True
+
+    def decide_plan(self, plan_id: str, *, decision: str, text: Optional[str] = None,
+                    client_message_id: Optional[str] = None) -> Dict[str, Any]:
+        if decision not in ("approve", "edit", "reject"):
+            raise Invalid("decision must be approve, edit or reject")
+        run = self.store.run(plan_id)
+        if str(run.get("purpose") or "") != "plan" or run["state"] != "completed":
+            raise Conflict("this run is not a finished plan")
+        self._plan_table()
+        if self.db.one("SELECT 1 FROM plan_decisions WHERE run_id=?", (plan_id,)):
+            raise Conflict("this plan was already decided")
+        messages = self.journal.messages(run["sessionId"])
+        plan_text = text if decision == "edit" else next(
+            (m.get("text") for m in reversed(messages) if m.get("role") == "assistant"), "")
+        if decision == "edit" and not str(text or "").strip():
+            raise Invalid("edit needs the revised plan text")
+        with self.db.tx():
+            self.db.execute("INSERT INTO plan_decisions (run_id, decision, decided_utc) VALUES (?,?,?)",
+                            (plan_id, decision, iso_utc(self.clock.now())))
+        self.journal.append("plan.decided", {"planId": plan_id, "decision": decision},
+                            session_id=run["sessionId"], book_id=run["bookId"])
+        if decision == "reject":
+            return {"planId": plan_id, "decision": decision}
+        prompt = ("作者已确认下面的计划，请按计划执行，遇到需要确认的步骤照常请作者确认：\n"
+                  if decision == "approve" else "作者修改了计划，请按修改后的计划执行：\n") + str(plan_text or "")
+        accepted = self.submit_turn_async(run["sessionId"], prompt,
+                                          client_message_id=client_message_id or f"plan-{plan_id}-{decision}")
+        return {"planId": plan_id, "decision": decision, "turn": accepted}
 
     def close(self) -> None:
         self._turn_executor.shutdown(wait=True, cancel_futures=False)

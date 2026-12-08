@@ -7,6 +7,7 @@ import json
 import tempfile
 import unittest
 import urllib.error
+from pathlib import Path
 from datetime import datetime, timezone
 
 from cw_adapters.models.fake import FakeModel
@@ -478,6 +479,74 @@ class WritingDepthTests(unittest.TestCase):
         tools.write_chapters({"projectId": "p1", "count": 1, "maxRevisions": 1}, _ctx("op-key-654321"))
         body = [c for c in engine.calls if c[1] == "/api/projects/p1/generate"][-1][2]
         self.assertEqual((body["scenes"], body["max_revisions"]), (0, 1))
+
+
+class ChapterHistoryTests(unittest.TestCase):
+    def test_versions_diff_and_restore(self):
+        calls = []
+
+        def engine(request, timeout=None):
+            method = request.get_method()
+            path = request.full_url.split("127.0.0.1:1", 1)[1]
+            body = json.loads(request.data.decode("utf-8")) if request.data else None
+            calls.append((method, path, body))
+            if path == "/api/projects/p1/chapters/3/versions":
+                return _Response(json.dumps({"current_version_uid": "ver_0002_bbbbbbbb", "versions": [
+                    {"version_id": "ver_0002_bbbbbbbb", "current": True, "secret": "x"},
+                    {"version_id": "ver_0001_aaaaaaaa", "current": False}]}).encode())
+            if path == "/api/projects/p1/chapters/3/versions/ver_0001_aaaaaaaa":
+                return _Response(json.dumps({"body": "第一行\n旧的第二行"}, ensure_ascii=False).encode())
+            if path == "/api/projects/p1/chapters/3" and method == "GET":
+                return _Response(json.dumps({"content": "第一行\n新的第二行\n第三行"}, ensure_ascii=False).encode())
+            if path == "/api/projects/p1/chapters/3/restore":
+                return _Response(json.dumps({"ok": True}).encode())
+            raise AssertionError(path)
+
+        tools = register_novel_engine_tools(ToolRegistry(), EngineClient("http://127.0.0.1:1", opener=engine))
+        listing = tools.chapter_versions({"projectId": "p1", "chapter": 3})
+        self.assertEqual(listing["current"], "ver_0002_bbbbbbbb")
+        self.assertNotIn("secret", listing["versions"][0])
+        diff = tools.chapter_diff({"projectId": "p1", "chapter": 3, "from": "ver_0001_aaaaaaaa"})
+        self.assertEqual((diff["added"], diff["removed"]), (2, 1))
+        self.assertIn("+新的第二行", diff["diff"])
+        tools.restore_chapter({"projectId": "p1", "chapter": 3, "versionId": "ver_0001_aaaaaaaa"}, _ctx())
+        self.assertEqual(calls[-1][2]["version_id"], "ver_0001_aaaaaaaa")
+        with self.assertRaises(Invalid):
+            tools.chapter_diff({"projectId": "p1", "chapter": 3})
+
+
+class DailyCapTests(unittest.TestCase):
+    def test_daily_cap_counts_every_book(self):
+        from integration import costs, resource_policy
+
+        root = _workspace(self)
+        db = str(Path(root) / "costs.sqlite3")
+        policy = resource_policy.limits({"resource_policy": {"daily_cost_cny": "1"}})
+        costs.reserve_request(db, str(Path(root) / "a"), 1, "B", tokens=10, cost_cny="0.6", limits=policy)
+        with self.assertRaises(costs.BudgetExceeded) as caught:
+            costs.reserve_request(db, str(Path(root) / "b"), 1, "B", tokens=10, cost_cny="0.6", limits=policy)
+        self.assertIn("今天", str(caught.exception))
+
+
+class PlanModeTests(unittest.TestCase):
+    def test_plan_turn_reads_only_then_approval_runs_it(self):
+        root = _workspace(self)
+        model = FakeModel([{"text": "1. 先读大纲\n2. 写第一章"}, {"text": "好的，开始执行"}])
+        app = Application(root, model=model, auto_allow=autopilot_allows)
+        self.addCleanup(app.close)
+        session = app.create_session(label="project:p1")
+        app.submit_turn(session["sessionId"], "帮我规划接下来三章", client_message_id="c-plan-1", mode="plan")
+        snap = app.snapshot(session["sessionId"])
+        self.assertEqual(snap["plan"]["status"], "pending")
+        self.assertIn("写第一章", snap["plan"]["text"])
+        with self.assertRaises(Invalid):
+            app.decide_plan(snap["plan"]["planId"], decision="edit", text="")
+        result = app.decide_plan(snap["plan"]["planId"], decision="approve", client_message_id="c-plan-2")
+        self.assertEqual(result["decision"], "approve")
+        app._turn_executor.shutdown(wait=True)
+        self.assertIsNone(app.snapshot(session["sessionId"])["plan"])
+        with self.assertRaises(Conflict):
+            app.decide_plan(snap["plan"]["planId"], decision="approve")
 
 
 if __name__ == "__main__":

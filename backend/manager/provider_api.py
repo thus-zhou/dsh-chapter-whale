@@ -190,6 +190,23 @@ def install(app, load, config_path, *, costs_db=None):
                 if role=='default':doc['default_binding']=copy.deepcopy(value);doc.update(providers.resolve(doc,value))
                 else:doc.setdefault('roles',{})[role]={**doc.get('roles',{}).get(role,{}),**copy.deepcopy(value),**providers.resolve(doc,value)}
         transaction(change);return listing()
+    @app.put('/api/ai/limits')
+    def set_limits(payload: dict):
+        """Author spend caps from the settings page (only the daily cap for now)."""
+        if set(payload)-{'daily_cost_cny'}:raise ValueError('费用上限包含未知字段')
+        value=payload.get('daily_cost_cny')
+        if value is not None:
+            from integration.costs import number
+            from decimal import Decimal
+            value=number(value)
+            if Decimal(value)<=0:raise ValueError('每日花费上限必须大于 0')
+        def change(doc):
+            policy=dict(doc.get('resource_policy') or {})
+            if value is None:policy.pop('daily_cost_cny',None)
+            else:policy['daily_cost_cny']=value
+            doc['resource_policy']=policy
+        transaction(change);return listing()
+
     # -- Sign in with ChatGPT (plan usage) ------------------------------
     from integration import chatgpt_login
 

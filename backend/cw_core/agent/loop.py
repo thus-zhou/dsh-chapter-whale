@@ -170,6 +170,11 @@ class AgentLoop:
             focus.append({"role": "system", "content":
                           f"[会话上下文] 这是作品 projectId={label[len('project:'):]} 的主对话；"
                           "作者没有指明其他作品时，所有操作都针对这本书。"})
+        planning = str(run.get("purpose") or "") == "plan"
+        if planning:
+            focus.append({"role": "system", "content": "[计划模式] 作者要先看计划再决定。这一轮只能查看信息，"
+                          "不要执行任何修改。最后用编号列表写出你打算怎么做（每步做什么、会动哪些内容、"
+                          "大概花多久），并说明哪些步骤需要作者确认。"})
         extra = getattr(self, "author_instructions", None)
         try:
             standing = str(extra() or "").strip() if callable(extra) else ""
@@ -259,7 +264,8 @@ class AgentLoop:
                     attempt_id = attempt["attemptId"]
                     self.ledger.dispatch(attempt_id)
                 request = ModelRequest(
-                    binding=binding, messages=messages, tools=self.tools.model_tools(), effort=effort,
+                    binding=binding, messages=messages,
+                    tools=self.tools.model_tools(max_risk=0) if planning else self.tools.model_tools(), effort=effort,
                     book_id=run["bookId"], scene=scene, logical_call_id=logical_call_id,
                     attempt_id=attempt_id or "", config_rev=config_rev,
                 )
@@ -354,6 +360,15 @@ class AgentLoop:
                                                 "content": json.dumps({"error": str(exc)}, ensure_ascii=False)})
                         continue
                     tool = self.tools.get(tool_id)
+                    if planning and tool.spec.risk > 0:
+                        assistant_tool_calls.append({
+                            "id": raw_id, "type": "function",
+                            "function": {"name": raw_name,
+                                         "arguments": json.dumps(raw.get("arguments") or {}, ensure_ascii=False)},
+                        })
+                        deferred_errors.append({"role": "tool", "tool_call_id": raw_id, "content": json.dumps(
+                            {"error": "计划模式只能查看，不能执行修改；把这一步写进计划里"}, ensure_ascii=False)})
+                        continue
                     args = raw.get("arguments") or {}
                     if isinstance(args, str):
                         try:

@@ -371,6 +371,16 @@ class NovelEngineTools:
     def chatgpt_logout(self) -> Dict[str, Any]:
         return self.client.delete("/api/ai/chatgpt") or {}
 
+    # -- spend cap -----------------------------------------------------------
+    def daily_budget(self) -> Optional[str]:
+        listing = self.client.get("/api/ai/providers") or {}
+        limits = ((listing.get("resource_policy") or {}).get("limits") or {})
+        return limits.get("daily_cost_cny")
+
+    def set_daily_budget(self, value: Optional[str]) -> Optional[str]:
+        self.client.put("/api/ai/limits", {"daily_cost_cny": value})
+        return self.daily_budget()
+
     # -- sub-agents (writing-engine roles A–E) ----------------------------
     def _model_catalog(self, listing: Dict[str, Any]) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
@@ -511,6 +521,61 @@ class NovelEngineTools:
         out = {key: data.get(key) for key in ("title", "words", "status", "revision") if isinstance(data, dict)}
         out["text"] = _clip(str(text or "")[offset:])
         return out
+
+    # -- chapter history (checkpoints / undo) ------------------------------
+    def chapter_versions(self, args, ctx=None):
+        pid = _pid(args)
+        number = int(args.get("chapter") or 0)
+        if number <= 0:
+            raise Invalid("chapter 必须是正整数")
+        data = self.client.get(f"/api/projects/{pid}/chapters/{number}/versions") or {}
+        rows = []
+        for row in data.get("versions") or []:
+            rows.append({key: row.get(key) for key in (
+                "version_id", "sha256", "seq", "created_at", "source", "label", "words", "current")
+                if key in row})
+        return {"chapter": number, "current": data.get("current_version_uid") or data.get("current_version_id"),
+                "versions": rows}
+
+    def _version_text(self, pid: str, number: int, version: str) -> str:
+        if not version or version == "current":
+            data = self.client.get(f"/api/projects/{pid}/chapters/{number}") or {}
+            return str(data.get("content") or "")
+        data = self.client.get(f"/api/projects/{pid}/chapters/{number}/versions/{urllib.parse.quote(version, safe='')}") or {}
+        return str(data.get("body") or "")
+
+    def chapter_diff(self, args, ctx=None):
+        """Line diff of a chapter between a saved version and another (default: now)."""
+        import difflib
+
+        pid = _pid(args)
+        number = int(args.get("chapter") or 0)
+        if number <= 0:
+            raise Invalid("chapter 必须是正整数")
+        base = str(args.get("from") or "").strip()
+        if not base:
+            raise Invalid("from 必填：要对比的历史版本")
+        target = str(args.get("to") or "current").strip()
+        old = self._version_text(pid, number, base).splitlines()
+        new = self._version_text(pid, number, target).splitlines()
+        lines = list(difflib.unified_diff(old, new, fromfile=base, tofile=target, lineterm="", n=1))
+        added = sum(1 for line in lines if line.startswith("+") and not line.startswith("+++"))
+        removed = sum(1 for line in lines if line.startswith("-") and not line.startswith("---"))
+        return {"chapter": number, "from": base, "to": target, "added": added, "removed": removed,
+                "diff": _clip("\n".join(lines), 30000)}
+
+    def restore_chapter(self, args, ctx=None):
+        pid = _pid(args)
+        number = int(args.get("chapter") or 0)
+        version = str(args.get("versionId") or "").strip()
+        if number <= 0 or not version:
+            raise Invalid("chapter 和 versionId 必填")
+        body = {"version_id": version, "restore_title": bool(args.get("restoreTitle", True))}
+        op_id = getattr(ctx, "op_id", None)
+        if op_id:
+            body["op_id"] = "".join(ch for ch in op_id if ch.isalnum() or ch in "-_")[-64:]
+        result = self.client.post(f"/api/projects/{pid}/chapters/{number}/restore", body) or {}
+        return {"chapter": number, "restored": version, "result": result}
 
     def read_outline(self, args, ctx):
         data = self.client.get(f"/api/projects/{_pid(args)}/outline")
@@ -707,6 +772,14 @@ def register_novel_engine_tools(registry: ToolRegistry, client: EngineClient, *,
                {**_PROJECT, "chapter": {"type": "integer"}, "offset": {"type": "integer"}},
                ("projectId", "chapter")), tools.read_chapter),
         (_spec("novel.read_outline", 0, "read", "读取作品大纲", _PROJECT, ("projectId",)), tools.read_outline),
+        (_spec("novel.chapter_versions", 0, "read", "列出某章保存过的历史版本（每次写、改、润色都会留版本）",
+               {**_PROJECT, "chapter": {"type": "integer"}}, ("projectId", "chapter")), tools.chapter_versions),
+        (_spec("novel.chapter_diff", 0, "read", "对比某章两个版本的差异（to 默认是当前版本）",
+               {**_PROJECT, "chapter": {"type": "integer"}, "from": {"type": "string"}, "to": {"type": "string"}},
+               ("projectId", "chapter", "from")), tools.chapter_diff),
+        (_spec("novel.restore_chapter", 2, "write_local", "把某章恢复到历史版本（当前版本会先留档，可再恢复回来）",
+               {**_PROJECT, "chapter": {"type": "integer"}, "versionId": {"type": "string"}},
+               ("projectId", "chapter", "versionId"), idempotency="operation_key"), tools.restore_chapter),
         (_spec("novel.write_outline", 1, "write_local", "整体改写作品大纲（Markdown，会自动备份旧版）",
                {**_PROJECT, "content": {"type": "string"}}, ("projectId", "content"),
                idempotency="operation_key"), tools.write_outline),

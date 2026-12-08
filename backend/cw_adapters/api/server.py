@@ -44,12 +44,19 @@ class TurnBody(BaseModel):
     expectedSessionRev: Optional[int] = None
     budget: Optional[Dict[str, Any]] = None
     scene: Optional[str] = None
+    mode: Literal["auto", "chat", "plan"] = "auto"
+
+
+class PlanDecisionBody(BaseModel):
+    decision: Literal["approve", "edit", "reject"]
+    text: Optional[str] = None
+    clientMessageId: Optional[str] = None
 
 
 class DecisionBody(BaseModel):
     decision: Literal["allow", "deny"]
     nonce: Optional[str] = None
-    scopeChoice: Literal["once", "book", "tool", "job", "session"] = "once"
+    scopeChoice: Literal["once", "book", "tool", "job", "session", "always"] = "once"
     expectedPolicyRev: Optional[int] = None
 
 
@@ -272,9 +279,26 @@ def create_app(
         return application.update_sub_agent(agent_id, mode=body.mode, provider_id=body.providerId,
                                             model_id=body.modelId, effort=body.effort, option=body.option)
 
+    @app.get(PREFIX + "/projects/{project_id}/chapters/{chapter}/versions")
+    def chapter_versions(project_id: str, chapter: int):
+        return application.chapter_history("list", project_id, chapter)
+
+    @app.get(PREFIX + "/projects/{project_id}/chapters/{chapter}/diff")
+    def chapter_diff(project_id: str, chapter: int, request: Request):
+        params = request.query_params
+        return application.chapter_history("diff", project_id, chapter, **{
+            "from": params.get("from") or "", "to": params.get("to") or "current"})
+
+    @app.post(PREFIX + "/projects/{project_id}/chapters/{chapter}/restore")
+    def chapter_restore(project_id: str, chapter: int, body: Dict[str, Any], request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.chapter_history("restore", project_id, chapter,
+                                           versionId=str(body.get("versionId") or ""))
+
     @app.get(PREFIX + "/settings/preferences")
     def preferences():
-        return application.preferences()
+        return application.preferences_view()
 
     @app.put(PREFIX + "/settings/preferences")
     def update_preferences(body: Dict[str, Any], request: Request):
@@ -327,7 +351,14 @@ def create_app(
         return application.submit_turn_async(session_id, body.text, client_message_id=body.clientMessageId,
                                              attachments=body.attachmentRefs,
                                              expected_session_rev=body.expectedSessionRev,
-                                             budget=body.budget, scene=body.scene)
+                                             budget=body.budget, scene=body.scene, mode=body.mode)
+
+    @app.post(PREFIX + "/plans/{plan_id}/decision")
+    def decide_plan(plan_id: str, body: PlanDecisionBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.decide_plan(plan_id, decision=body.decision, text=body.text,
+                                       client_message_id=body.clientMessageId)
 
     @app.get(PREFIX + "/sessions/{session_id}/events")
     async def events(session_id: str, after: int = Query(0, ge=0),
