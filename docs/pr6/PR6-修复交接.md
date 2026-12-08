@@ -2,7 +2,7 @@
 
 ## 2026-12-08 交接 · Draft PR #7
 
-**继续在 `fix/pr6-security-wave1` 工作。当前不可合并或发行。** 起点为 `98f648d`，下表完整回归的源码为 `42a8e9cb45f608856fc897bdf773fdd181007cab`。文末保留起点记录供追溯。
+**继续在 `fix/pr6-security-wave1` 工作。当前不可合并或发行。** 起点为 `98f648d`，最终代码回归对应 `8b8dbb0df2c6a02f69232c1b76bb5c2aee1983a4`。文末保留起点记录供追溯。
 
 ### 已推送的本地候选修复
 
@@ -15,10 +15,10 @@
 | Windows 凭据与 ACL | 迁移凭据在写入字节前创建受保护 DACL。旧集成服务、通知与浏览器目录使用当前进程令牌 SID 设置 ACL。Windows 临时 NTFS 文件与目录独立测了授权及回读。测试账户的 DPAPI 仍返回 0x00000002。 |
 | F18 与宿主 | 工具模型请求传递作品、attempt 与推理参数，旧写作器保留真实 usage，网关空响应或缺失用量保留 unknown。缺少可用宿主时报告不可用。此处只覆盖调用和计量边界。双账本金钱、预算、旧记录和崩溃恢复仍开放。 |
 | B10/B11 | OFM 来源锁覆盖 96 个文件，包括三份许可证；逐份篡改测试通过。Python 与 Node 的运行时身份纳入 cw_* 树，安装复检含宿主桥。基线 TSV 使用固定源码提交重算 1,444 个路径，人工注解另取原始注解提交；缺索引凭据或字节不符时失败。许可证文档已校正来源数量及历史版本指针。 |
-| F481 macOS | 35 个直接和传递依赖锁定版本，203 个 wheel SHA-256。首装限定 wheel、启用 `--require-hashes`，安装前校验依赖锁与发行清单。已在 Windows 核对 PyPI 元数据，arm64/x86_64 × CPython 3.11/3.12/3.13 的六个组合均匹配 35 个包；原生安装另行验收。 |
+| F481 macOS | 35 个直接和传递依赖锁定版本，203 个 wheel SHA-256。首装限定 wheel、启用 `--require-hashes`，安装前校验依赖锁与发行清单。已在 Windows 核对 PyPI 元数据，arm64/x86_64 × CPython 3.11/3.12/3.13 的六个组合均匹配 35 个包；两个 macOS 原生 runner 的安装结果见下方。 |
 | B12 | F222 的状态表更新按首列标识精确匹配，已用包含关系和其他列出现同名的表格验证。F201 仍须把旧写作器策略决策与费用账目贯通。 |
 
-提交顺序为 `627a106`（B09）、`fba1098`（迁移、宿主、发行与账本边界）、`3fd4772`（ACL、基线索引、Workbench 测试入口）、`42a8e9c`（异步终态、macOS 依赖锁）。GitHub CLI 的本地登录失效，本轮使用 Git 取得 PR head，通过同一分支追加提交并核对 `refs/pull/7/head`。
+提交顺序为 `627a106`（B09）、`fba1098`（迁移、宿主、发行与账本边界）、`3fd4772`（ACL、基线索引、Workbench 测试入口）、`42a8e9c`（异步终态、macOS 依赖锁）、`8b8dbb0`（跨平台路径识别、原生安装 CI 与交接）。GitHub CLI 的本地登录失效，本轮使用 Git 取得 PR head，通过同一分支追加提交并核对 `refs/pull/7/head`。
 
 ### 实际执行记录
 
@@ -28,6 +28,7 @@
 |---|---|
 | 旅程 + B09 专项 | 9/9 通过，其中旅程 2 项、B09 新增测试 7 项 |
 | 旅程、B09、异步、发行和 agent loop 聚焦 | 25/25 通过 |
+| B08 备份、定位、切换与完整性专项 | 44 项，43 通过、1 跳过 |
 | `python -B -m unittest discover -s tests -t .` | 379 项，371 通过、2 错误、6 跳过。错误为 `test_build_vault_provider_binding_and_resolver` 及 `test_provider_and_model_profiles_drive_the_adapter`，两者均在 `CryptProtectData` 返回 0x00000002 |
 | `npm test` | 233 项，232 通过、1 跳过 |
 | `npm --prefix packages/workbench test` | 29/29 通过；已修正原包入口指向空目录的问题 |
@@ -35,10 +36,15 @@
 | `python -B -m cw_app.acceptance --phase all` | 6 阶段，23 项，22 通过、1 个实体环境检查跳过 |
 | `unittest discover -s backend/integration -p '*adversarial.py' -t backend` | 82 项，80 通过、2 跳过 |
 | `python scripts/check-baseline-index.py` | 1,444 行与固定 Git 快照一致 |
-| 完整 integration / manager | integration 执行 1,722 项，5 失败、3 错误、24 跳过。涉及 DPAPI、进程归属检查与 npm 默认缓存 EPERM。将 npm 缓存指向可写临时目录后，独立打包用例 1/1 通过。manager 执行 290 项，289 通过、1 跳过。 |
+| 完整 integration / manager | 指定可写 npm 缓存后，integration 最终执行 1,722 项，1,691 通过、4 失败、3 错误、24 跳过。6 项涉及 Windows 凭据编解码，1 项为后台协调进程归属校验。manager 执行 290 项，289 通过、1 跳过。 |
 | 干净检出的 `node scripts/check-release.mjs --local` | 失败 48 项，核验 1,303 个文件，2,253 个未随源码检出的 runtime 条目跳过。旧 manifest 缺宿主桥与 macOS 依赖锁条目，并与多处修复后的代码哈希不符 |
 
-GitHub Actions 上一版的 macOS 迁移失败发生在归一化文件系统创建第二个等价目录时；Windows 迁移失败发生在盘符路径与扩展长度路径的链接范围比对。本轮追加修改直接按链接自身解析目标，并按实际文件系统身份断言书数；两条 macOS runner 分别执行干净 venv 的哈希安装与 pip check。当前未取得用户机器上的完整 DSH 验收。
+### 原生 CI 证据
+
+- GitHub Actions 的 Windows、Ubuntu、macOS × Python 3.11/3.13 六格均通过顶层 Python 步骤。Ubuntu 3.11/3.13 均完成顶层 379 项、integration 1,722 项（跳过 11）、manager 290 项，均无失败。Windows 本机受限配置文件的错误另见上表。[源码提交的 CI 记录](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/47961104100)
+- 在同一提交上，macOS 3.11/3.13 和 Windows 3.11 的完整 backend 作业通过。Windows 3.13 顶层通过，随后 integration 的 1,722 项中有 1 个错误、14 项跳过：并发 style 计数获取 diagnostics 锁时返回 `lock_unavailable`，manager 步骤未执行。[Windows 3.13 日志](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/47961104100/job/147123406946)
+- Apple Silicon 与 Intel runner 各用干净 venv 安装精确锁定的依赖。两者均通过 `pip check` 和导入检查，日志分别记录 `arm64` 和 `x86_64`。两台机器接下来的插件整包首启均在“macOS 依赖锁与发行清单不一致”处停止。Windows 本地跨平台下载未取得完整 wheel 字节验证结果。[Apple Silicon 日志](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/47961104100/job/147123407324) · [Intel 日志](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/47961104100/job/147123406928)
+- 上一版 CI 揭示两处平台差异。Windows 的迁移链接分类现按链接自身解析目标；macOS 的 NFC/NFD 用例按文件系统实际报告的文件身份断言书数。更新后的 Windows 与 macOS 顶层测试均通过。
 
 ### 仍开放的工作
 
