@@ -192,8 +192,13 @@ class ApiTests(unittest.TestCase):
                 break
             time.sleep(0.02)
         self.assertEqual("completed", snapshot["run"]["status"])
-        notes = [m["content"] for m in self.app.loop.model.requests[-1].messages if m["role"] == "system"]
-        self.assertTrue(any("本任务已完成的步骤" in n and "fs.read" in n for n in notes))
+        # The read ran once.  Either the original worker carried on (resume raced
+        # it), or a new worker resumed and was told which steps already ran.
+        reads = [c for c in self.app.store.calls(run_id) if c["toolId"] == "fs.read"]
+        self.assertEqual(1, len(reads))
+        last = self.app.loop.model.requests[-1].messages
+        told = any("本任务已完成的步骤" in m["content"] for m in last if m["role"] == "system")
+        self.assertTrue(told or any(m["role"] == "tool" for m in last))
         # Resume only applies to paused runs.
         again = self.client.post(f"/api/v1/runs/{run_id}/controls", json={"opId": "op_resume2", "action": "resume"})
         self.assertEqual(409, again.status_code)
@@ -308,6 +313,18 @@ class ApiTests(unittest.TestCase):
         self.assertIn("不背叛，暗中调查", seen[-1])
         again = self.client.post(f"/api/v1/questions/{question['questionId']}/answer", json={"delegate": True})
         self.assertEqual(409, again.status_code)
+
+    def test_task_limits_default_to_none_and_can_be_set_and_cleared(self):
+        prefs = self.client.get("/api/v1/settings/preferences").json()
+        self.assertIsNone(prefs["taskMaxMinutes"])
+        self.assertEqual({"maxSeconds": None, "maxModelCalls": None}, self.app._task_limits())
+        saved = self.client.put("/api/v1/settings/preferences", json={"taskMaxMinutes": 20, "taskMaxModelCalls": 50})
+        self.assertEqual(200, saved.status_code, saved.text)
+        self.assertEqual({"maxSeconds": 1200, "maxModelCalls": 50}, self.app._task_limits())
+        cleared = self.client.put("/api/v1/settings/preferences", json={"taskMaxMinutes": None})
+        self.assertIsNone(cleared.json()["taskMaxMinutes"])
+        self.assertEqual(50, cleared.json()["taskMaxModelCalls"])
+        self.assertEqual(422, self.client.put("/api/v1/settings/preferences", json={"taskMaxModelCalls": 2.5}).status_code)
 
     def test_snapshot_keeps_older_pending_approval(self):
         target = str(self.app._books[self.book_id].root / "pending.txt")
