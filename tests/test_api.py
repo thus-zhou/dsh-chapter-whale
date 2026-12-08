@@ -225,6 +225,61 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(self.wait_for_pending()["approvals"])  # a new task asks again
         self.assertFalse((root / "c.txt").exists())
 
+    def test_queue_after_steer_edit_and_delete(self):
+        root = self.app._books[self.book_id].root
+        seen = []
+
+        def record(text):
+            def step(request, requests):
+                seen.append([m["content"] for m in request.messages if m["role"] == "user"][-1])
+                return {"text": text}
+            return step
+
+        self.app.loop.model = FakeModel([
+            {"toolCalls": [{"name": "fs.write", "args": {"path": str(root / "q.txt"), "text": "q"}}]},
+            record("第一件完成"), record("第二件完成"), record("第三件完成"),
+        ])
+        self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={"clientMessageId": "q-1", "text": "先写文件"})
+        approval = self.wait_for_pending()["approvals"][0]
+        queued = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
+                                  json={"clientMessageId": "q-2", "text": "然后总结", "queue": "after"}).json()
+        self.assertTrue(queued["queued"])
+        third = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
+                                 json={"clientMessageId": "q-3", "text": "再列提纲", "queue": "after"}).json()
+        snapshot = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()
+        self.assertEqual(["然后总结", "再列提纲"], [q["text"] for q in snapshot["queue"]])
+        edited = self.client.put(f"/api/v1/queue/{queued['runId']}", json={"text": "然后简短总结"})
+        self.assertEqual(200, edited.status_code, edited.text)
+        self.assertEqual(200, self.client.delete(f"/api/v1/queue/{third['runId']}").status_code)
+        self.client.post(f"/api/v1/approvals/{approval['approvalId']}/decision",
+                         json={"decision": "allow", "scopeChoice": "once"})
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and len(seen) < 2:
+            time.sleep(0.02)
+        self.assertEqual("然后简短总结", seen[-1])
+        self.assertEqual("cancelled", self.app.store.run(third["runId"])["state"])
+        self.assertEqual([], self.client.get(f"/api/v1/sessions/{self.session_id}/queue").json()["queue"])
+
+    def test_steer_folds_into_the_running_task(self):
+        app = self.app
+        steer = {}
+
+        def first(request, requests):
+            steer["r"] = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
+                                          json={"clientMessageId": "s-2", "text": "改成写悬疑", "queue": "steer"}).json()
+            target = app._books[self.book_id].root / "steer.txt"
+            target.write_text("x", encoding="utf-8")
+            return {"toolCalls": [{"name": "fs.read", "args": {"path": str(target)}}]}
+
+        app.loop.model = FakeModel([first, {"text": "好，改成悬疑"}])
+        self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={"clientMessageId": "s-1", "text": "写都市"})
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and len(app.loop.model.requests) < 2:
+            time.sleep(0.02)
+        self.assertTrue(steer["r"]["steered"])
+        last = [m["content"] for m in app.loop.model.requests[1].messages if m["role"] == "user"][-1]
+        self.assertIn("改成写悬疑", last)
+
     def test_snapshot_keeps_older_pending_approval(self):
         target = str(self.app._books[self.book_id].root / "pending.txt")
         self.app.loop.model = FakeModel([

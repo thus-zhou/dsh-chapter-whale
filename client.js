@@ -4867,17 +4867,23 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             if (el) el.scrollTop = el.scrollHeight;
           }, [messages.length, pending, runStatus]);
 
-          const send = async (raw) => {
+          // While a task is working, a new message either steers it (folded in at
+          // its next safe step) or waits in the queue until it finishes.
+          const working = AGENT_ACTIVE_RUN.includes(runStatus);
+          const send = async (raw, queue) => {
             const text = String(raw || '').trim();
-            if (!text || !session.sessionId || busy) return;
+            if (!text || !session.sessionId || sending) return;
+            const how = working ? (queue || 'after') : 'parallel';
             setInput('');
             setSending(true);
-            setPending(text);
+            if (!working) setPending(text);
             try {
               await api(`/v1/sessions/${encodeURIComponent(session.sessionId)}/turns`, {
                 method: 'POST',
-                body: { text, mode, clientMessageId: `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}` },
+                body: { text, mode, queue: how, clientMessageId: `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}` },
               });
+              if (how === 'steer') toast.push('已告诉正在做的任务，它会在下一步采纳', 'ok');
+              else if (how === 'after') toast.push('已排队，当前任务做完就开始', 'ok');
               await reload();
             } catch (error) {
               toast.push(agentErrorText(error), 'err');
@@ -4938,6 +4944,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 key: approval.approvalId, approval, onDone: reload,
               })),
               snap && snap.plan && !busy ? e(AgentPlanCard, { key: snap.plan.planId, plan: snap.plan, onDone: reload }) : null),
+            e(AgentQueue, { queue: (snap && snap.queue) || [], onChanged: reload }),
             e('form', {
               className: 'cw-chat-composer',
               onSubmit: (event) => { event.preventDefault(); send(input); },
@@ -4961,13 +4968,45 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                     className: `cw-agent-mode-option${mode === item.id ? ' is-active' : ''}`,
                     onClick: () => setMode(item.id),
                   }, item.label))),
-                e('span', { className: 'nh-muted cw-agent-composer-hint' }, 'Enter 发送 · Shift+Enter 换行'),
+                e('span', { className: 'nh-muted cw-agent-composer-hint' }, working ? 'Enter 排队 · 也可以插话给正在做的任务' : 'Enter 发送 · Shift+Enter 换行'),
+                working && input.trim() ? e('div', { className: 'nh-row cw-agent-queue-actions' },
+                  e(Button, { size: 'sm', type: 'button', className: 'cw-agent-steer', disabled: sending || runStatus === 'awaiting_approval', title: '把这句话交给正在做的任务，下一步就采纳', onClick: () => send(input, 'steer') }, '插话'),
+                  e(Button, { size: 'sm', type: 'button', className: 'cw-agent-enqueue', disabled: sending, title: '等当前任务做完再处理', onClick: () => send(input, 'after') }, '排队')) : null,
                 stoppable
                   ? e('div', { className: 'nh-row cw-agent-run-controls' },
                       pausable ? e(Button, { kind: 'ghost', size: 'sm', type: 'button', className: 'cw-agent-pause', busy: stopping === 'pause', disabled: Boolean(stopping), onClick: () => control('pause', '会在当前这一步做完后暂停') }, '暂停') : null,
                       paused ? e(Button, { kind: 'primary', size: 'sm', type: 'button', className: 'cw-agent-resume', busy: stopping === 'resume', disabled: Boolean(stopping), onClick: () => control('resume', '继续执行') }, '继续') : null,
                       e(Button, { kind: 'ghost', size: 'sm', type: 'button', className: 'cw-agent-stop', busy: stopping === 'cancel', disabled: Boolean(stopping), onClick: stop }, '停止'))
                   : e(Button, { kind: 'primary', size: 'sm', type: 'submit', busy, disabled: !input.trim() || !session.sessionId }, busy ? '处理中…' : '发送'))));
+        }
+
+        function AgentQueue(props) {
+          const { queue, onChanged } = props;
+          const toast = useToast();
+          const [editing, setEditing] = React.useState('');
+          const [draft, setDraft] = React.useState('');
+          const [busy, setBusy] = React.useState('');
+          if (!queue.length) return null;
+          const call = (runId, method, body, done) => {
+            setBusy(runId);
+            api(`/v1/queue/${encodeURIComponent(runId)}`, { method, body })
+              .then(() => { toast.push(done, 'ok'); setEditing(''); return onChanged && onChanged(); })
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setBusy(''));
+          };
+          return e('section', { className: 'cw-agent-queue', 'aria-label': '排队中的消息' },
+            e('div', { className: 'cw-agent-queue-head' }, `排队中 ${queue.length} 条 · 当前任务做完后依次处理`),
+            e('ol', { className: 'cw-agent-queue-list' }, queue.map((item) => e('li', { key: item.runId, className: 'cw-agent-queue-item' },
+              editing === item.runId
+                ? e('textarea', { className: 'cw-agent-queue-editor', rows: 2, value: draft, onChange: (event) => setDraft(event.target.value) })
+                : e('span', { className: 'cw-agent-queue-text' }, item.text),
+              e('div', { className: 'nh-row cw-agent-queue-item-actions' },
+                editing === item.runId
+                  ? e(Button, { size: 'sm', kind: 'primary', busy: busy === item.runId, disabled: !draft.trim(), onClick: () => call(item.runId, 'PUT', { text: draft.trim() }, '已修改') }, '保存')
+                  : e(Button, { size: 'sm', kind: 'ghost', className: 'cw-agent-queue-edit', disabled: Boolean(busy), onClick: () => { setEditing(item.runId); setDraft(item.text); } }, '编辑'),
+                editing === item.runId
+                  ? e(Button, { size: 'sm', kind: 'ghost', onClick: () => setEditing('') }, '取消')
+                  : e(Button, { size: 'sm', kind: 'ghost', className: 'cw-agent-queue-delete', busy: busy === item.runId, disabled: Boolean(busy), onClick: () => call(item.runId, 'DELETE', undefined, '已删除') }, '删除'))))));
         }
 
         function AgentTasks(props) {
