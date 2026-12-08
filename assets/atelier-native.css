@@ -1972,6 +1972,10 @@
   background: linear-gradient(var(--nh-surface), var(--nh-surface)) padding-box, var(--cw-iris) border-box;
 }
 
+.nh-root[data-ui="atelier"] .cw-agent-limit-row .cw-agent-budget-input .nh-input { width: 84px; }
+.nh-root[data-ui="atelier"] .cw-agent-limit-row .cw-agent-budget-input > span { font-size: 12.5px; color: var(--muted); }
+.nh-root[data-ui="atelier"] .cw-agent-budget-input .nh-input::placeholder { color: var(--muted); }
+
 /* ---------- responsive + reduced motion ---------- */
 @media (max-width: 900px) {
   .nh-root[data-ui="atelier"] .cw-agent-settings-page { grid-template-columns: 1fr; height: calc(100vh - 32px); }
