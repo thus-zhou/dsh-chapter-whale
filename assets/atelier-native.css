@@ -1910,6 +1910,68 @@
   .nh-root[data-ui="atelier"] .cw-agent-stream { padding: 18px 16px 14px; }
 }
 
+/* ---------- ask card + message queue ---------- */
+.nh-root[data-ui="atelier"] .cw-agent-ask {
+  align-self: stretch; display: flex; flex-direction: column; gap: 12px;
+  padding: 16px 18px; border-radius: var(--cw-r-card);
+  border: 1px solid transparent;
+  background: linear-gradient(var(--nh-surface), var(--nh-surface)) padding-box, var(--cw-iris) border-box;
+  box-shadow: 0 10px 34px -16px rgba(139, 92, 246, 0.45);
+  animation: cw-rise 340ms var(--cw-soft);
+}
+.nh-root[data-ui="atelier"] .cw-agent-ask-question { font-size: 14.5px; line-height: 1.6; }
+.nh-root[data-ui="atelier"] .cw-agent-ask-options { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; }
+.nh-root[data-ui="atelier"] .cw-agent-ask-option {
+  position: relative; display: flex; align-items: flex-start; gap: 8px; min-height: 44px;
+  padding: 11px 14px; border-radius: 14px; border: 1px solid var(--line);
+  background: var(--tint); color: var(--ink); text-align: left;
+  font: 500 13.5px/1.55 var(--font-body); cursor: pointer;
+  transition: border-color 180ms var(--ease), background 180ms var(--ease), transform 200ms var(--cw-soft);
+}
+.nh-root[data-ui="atelier"] .cw-agent-ask-option:hover:not(:disabled) { border-color: var(--state-active); background: var(--state-active-soft); transform: translateY(-1px); }
+.nh-root[data-ui="atelier"] .cw-agent-ask-option.is-recommended { border-color: rgba(167, 139, 250, 0.55); }
+.nh-root[data-ui="atelier"] .cw-agent-ask-badge {
+  flex: none; margin-left: auto; padding: 2px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 700; color: #fff; background: var(--cw-iris);
+}
+.nh-root[data-ui="atelier"] .cw-agent-ask-more { gap: 8px; flex-wrap: wrap; align-items: center; }
+.nh-root[data-ui="atelier"] .cw-agent-ask-delegate {
+  height: 32px; padding: 0 14px; border-radius: 999px; border: 1px dashed var(--line-strong);
+  background: transparent; color: var(--ink2); font: 600 12.5px/1 var(--font-body); cursor: pointer;
+}
+.nh-root[data-ui="atelier"] .cw-agent-ask-delegate:hover:not(:disabled) { border-style: solid; color: var(--ink); background: var(--nh-hover); }
+.nh-root[data-ui="atelier"] .cw-agent-ask-custom { flex: 1 1 200px; height: 32px; border-radius: 999px; padding: 0 14px; }
+.nh-root[data-ui="atelier"] .cw-agent-ask-more .nh-btn { border-radius: 999px; }
+
+.nh-root[data-ui="atelier"] .cw-agent-queue {
+  margin: 0 14px -6px; padding: 10px 12px 14px; border-radius: 18px 18px 0 0;
+  border: 1px solid var(--line); border-bottom: 0; background: var(--tint);
+  animation: cw-rise 280ms var(--cw-soft);
+}
+.nh-root[data-ui="atelier"] .cw-agent-queue-head { font-size: 11.5px; font-weight: 600; color: var(--muted); padding: 0 2px 6px; }
+.nh-root[data-ui="atelier"] .cw-agent-queue-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; scrollbar-width: thin; }
+.nh-root[data-ui="atelier"] .cw-agent-queue-item {
+  display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 12px;
+  border-radius: 12px; background: var(--nh-surface); border: 1px solid var(--line);
+  animation: cw-fade 220ms var(--ease);
+}
+.nh-root[data-ui="atelier"] .cw-agent-queue-text { flex: 1 1 auto; min-width: 0; font-size: 13px; color: var(--ink2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nh-root[data-ui="atelier"] .cw-agent-queue-editor {
+  flex: 1 1 auto; min-width: 0; resize: vertical; padding: 6px 10px; border-radius: 10px;
+  border: 1px solid var(--state-active); background: var(--nh-surface2); color: var(--ink); font: 13px/1.5 var(--font-body);
+}
+.nh-root[data-ui="atelier"] .cw-agent-queue-editor:focus { outline: none; box-shadow: 0 0 0 3px var(--state-active-soft); }
+.nh-root[data-ui="atelier"] .cw-agent-queue-item-actions { flex: none; gap: 2px; }
+.nh-root[data-ui="atelier"] .cw-agent-queue-item-actions .nh-btn { border-radius: 999px; }
+.nh-root[data-ui="atelier"] .cw-agent-queue-delete:hover:not(:disabled) { color: var(--state-danger); }
+.nh-root[data-ui="atelier"] .cw-agent-queue-actions { gap: 6px; }
+.nh-root[data-ui="atelier"] .cw-agent-steer,
+.nh-root[data-ui="atelier"] .cw-agent-enqueue { border-radius: 999px; }
+.nh-root[data-ui="atelier"] .cw-agent-steer:not(:disabled) {
+  border-color: transparent;
+  background: linear-gradient(var(--nh-surface), var(--nh-surface)) padding-box, var(--cw-iris) border-box;
+}
+
 /* ---------- responsive + reduced motion ---------- */
 @media (max-width: 900px) {
   .nh-root[data-ui="atelier"] .cw-agent-settings-page { grid-template-columns: 1fr; height: calc(100vh - 32px); }
