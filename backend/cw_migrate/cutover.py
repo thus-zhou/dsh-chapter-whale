@@ -21,7 +21,11 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -83,13 +87,78 @@ def _fence(value: Any, default: int = 0) -> int:
 
 def _atomic_write(path: Path, payload: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(8):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 7:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+@contextmanager
+def _cutover_lock(workspace: Path, timeout: float = 15.0):
+    """Serialize switch/rollback across threads and processes without sentinel writes."""
+    base = Path(workspace) / CHAPTERWHALE_DIR
+    base.mkdir(parents=True, exist_ok=True)
+    lock_path = (base / "cutover.lock").resolve()
+    deadline = time.monotonic() + timeout
+    handle = None
+    locked = False
+    try:
+        handle = open(lock_path, "a+b")
+        if os.name == "nt":
+            import msvcrt
+
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise Conflict("cutover lock busy", details={"lock": str(lock_path)}) from None
+                    time.sleep(0.02)
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise Conflict("cutover lock busy", details={"lock": str(lock_path)}) from None
+                    time.sleep(0.02)
+        locked = True
+        yield
+    finally:
+        if handle is not None:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            handle.close()
 
 
 def read_pointer(workspace: os.PathLike[str] | str) -> Optional[Dict[str, Any]]:
@@ -270,25 +339,91 @@ def _chapter_rows_by_key(gen_root: Path) -> Dict[Tuple[str, str], _ChapterRow]:
     return merged
 
 
-def _table_signatures(database: Path, tables: Tuple[str, ...]) -> Dict[str, str]:
-    if not database.exists():
-        return {}
-    conn = legacy.connect_ro(database)
-    signatures = {}
+_IGNORED_META_COLS = {"created_at", "migration_id"}
+
+
+def _default_matches(value: Any, dflt_value: Optional[str]) -> bool:
+    if dflt_value is None:
+        return value is None
+    raw = str(dflt_value).strip()
+    if raw.upper() == "NULL":
+        return value is None
+    if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+        return value is not None and str(value) == raw[1:-1].replace("''", "'")
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        return value is not None and str(value) == raw[1:-1].replace('""', '"')
+    if value is None:
+        return False
     try:
-        existing = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for table in sorted(existing.intersection(tables)):
-            digest = hashlib.sha256()
-            # Import timestamps and migration ownership vary between equivalent generations.
-            cols = [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')
-                    if row[1] not in ("created_at", "migration_id")]
-            columns = ", ".join('"' + col.replace('"', '""') + '"' for col in cols)
-            for row in conn.execute(f'SELECT {columns} FROM "{table}" ORDER BY {columns}'):
-                digest.update(json.dumps(list(row), ensure_ascii=True).encode() + b"\n")
-            signatures[table] = digest.hexdigest()
-    finally:
-        conn.close()
-    return signatures
+        return Decimal(str(value)) == Decimal(raw)
+    except (InvalidOperation, ValueError):
+        return str(value) == raw
+
+
+def _user_tables(conn: sqlite3.Connection, *, exclude: Tuple[str, ...] = ()) -> set[str]:
+    excluded = {"schema_migrations", *exclude}
+    return {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        if str(row[0]) not in excluded
+    }
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> Dict[str, Optional[str]]:
+    cols: Dict[str, Optional[str]] = {}
+    for row in conn.execute(f'PRAGMA table_info("{table.replace(chr(34), chr(34) * 2)}")'):
+        name = str(row[1])
+        if name in _IGNORED_META_COLS:
+            continue
+        cols[name] = row[4]
+    return cols
+
+
+def _common_col_hash(conn: sqlite3.Connection, table: str, cols: List[str]) -> str:
+    digest = hashlib.sha256()
+    if not cols:
+        count = int(conn.execute(f'SELECT COUNT(*) FROM "{table.replace(chr(34), chr(34) * 2)}"').fetchone()[0])
+        digest.update(str(count).encode())
+        return digest.hexdigest()
+    quoted = ", ".join('"' + col.replace('"', '""') + '"' for col in cols)
+    tbl = table.replace('"', '""')
+    for row in conn.execute(f'SELECT {quoted} FROM "{tbl}" ORDER BY {quoted}'):
+        digest.update(json.dumps(list(row), ensure_ascii=True).encode() + b"\n")
+    return digest.hexdigest()
+
+
+def _table_has_data_diff(
+    conn_a: Optional[sqlite3.Connection],
+    conn_b: Optional[sqlite3.Connection],
+    table: str,
+    exists_a: bool,
+    exists_b: bool,
+) -> bool:
+    tbl = table.replace('"', '""')
+    if exists_a and not exists_b:
+        assert conn_a is not None
+        return int(conn_a.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]) > 0
+    if exists_b and not exists_a:
+        assert conn_b is not None
+        return int(conn_b.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]) > 0
+    if not exists_a and not exists_b:
+        return False
+    assert conn_a is not None and conn_b is not None
+    cols_a = _table_columns(conn_a, table)
+    cols_b = _table_columns(conn_b, table)
+    common = sorted(set(cols_a.keys()) & set(cols_b.keys()))
+    if _common_col_hash(conn_a, table, common) != _common_col_hash(conn_b, table, common):
+        return True
+    for side_conn, side_cols, other_cols in ((conn_a, cols_a, cols_b), (conn_b, cols_b, cols_a)):
+        extra = sorted(set(side_cols.keys()) - set(other_cols.keys()))
+        if not extra:
+            continue
+        quoted = ", ".join('"' + col.replace('"', '""') + '"' for col in extra)
+        for row in side_conn.execute(f'SELECT {quoted} FROM "{tbl}"'):
+            for idx, col in enumerate(extra):
+                if not _default_matches(row[idx], side_cols[col]):
+                    return True
+    return False
 
 
 def _changed_nonchapter_state(current: Path, target: Path) -> List[str]:
@@ -300,15 +435,24 @@ def _changed_nonchapter_state(current: Path, target: Path) -> List[str]:
         if (a.is_file() and b.is_file() and not any(Path(str(p) + "-wal").exists() for p in (a, b))
                 and sha256_file(a) == sha256_file(b)):
             continue
-        tables = (("books", "book_aliases", "book_paths", "jobs", "accounts", "costs", "publication_receipts")
-                  if rel.name == "workspace.sqlite3"
-                  else ("resources", "facts", "drafts", "annotations", "legacy_databases"))
+        exclude = () if rel.name == "workspace.sqlite3" else ("chapters",)
+        conn_a = None
+        conn_b = None
         try:
-            left, right = _table_signatures(a, tables), _table_signatures(b, tables)
+            conn_a = legacy.connect_ro(a) if a.exists() else None
+            conn_b = legacy.connect_ro(b) if b.exists() else None
+            tables_a = _user_tables(conn_a, exclude=exclude) if conn_a is not None else set()
+            tables_b = _user_tables(conn_b, exclude=exclude) if conn_b is not None else set()
+            for table in sorted(tables_a | tables_b):
+                if _table_has_data_diff(conn_a, conn_b, table, table in tables_a, table in tables_b):
+                    changed.append(f"{rel.as_posix()}:{table}")
         except (sqlite3.Error, legacy.LegacyReadError, ValueError, OSError, TypeError) as exc:
             raise Conflict("cannot verify rollback database", details={"path": rel.as_posix()}) from exc
-        changed.extend(f"{rel.as_posix()}:{t}" for t in sorted(left.keys() | right.keys())
-                       if left.get(t) != right.get(t))
+        finally:
+            if conn_a is not None:
+                conn_a.close()
+            if conn_b is not None:
+                conn_b.close()
 
     def resources(root: Path):
         files = {}
@@ -539,26 +683,43 @@ class GenerationManager:
             "workspaceDbSha256": report.get("workspaceDbSha256"),
         }
 
+    def cleanup_stale_temps(self) -> int:
+        """Remove orphaned temp pointer files left behind by hard crashes."""
+        with _cutover_lock(self.workspace):
+            parent = self.marker.parent
+            if not parent.is_dir():
+                return 0
+            removed = 0
+            for item in parent.iterdir():
+                if item.is_file() and (
+                    item.name == f"{POINTER_NAME}.tmp"
+                    or (item.name.startswith(f"{POINTER_NAME}.") and item.name.endswith(".tmp"))
+                ):
+                    item.unlink(missing_ok=True)
+                    removed += 1
+            return removed
+
     def switch(self, generation_id: str, *, expected_fence: Optional[int] = None) -> Dict[str, Any]:
-        self.verify_ready(generation_id)
-        current = self.current()
-        fence = _fence((current or {}).get("fence", 0))
-        if expected_fence is not None and fence != int(expected_fence):
-            raise Conflict("generation fence changed", details={"fence": fence})
-        previous = (current or {}).get("generation")
-        history = list((current or {}).get("history") or [])
-        if previous and previous != generation_id:
-            history.append({"generation": previous, "switchedAt": iso_utc(self.clock.now())})
-        payload = {
-            "schema": 1,
-            "generation": generation_id,
-            "fence": fence + 1,
-            "previous": previous,
-            "history": history[-10:],
-            "updatedUtc": iso_utc(self.clock.now()),
-        }
-        _atomic_write(self.marker, payload)
-        return payload
+        with _cutover_lock(self.workspace):
+            self.verify_ready(generation_id)
+            current = self.current()
+            fence = _fence((current or {}).get("fence", 0))
+            if expected_fence is not None and fence != int(expected_fence):
+                raise Conflict("generation fence changed", details={"fence": fence})
+            previous = (current or {}).get("generation")
+            history = list((current or {}).get("history") or [])
+            if previous and previous != generation_id:
+                history.append({"generation": previous, "switchedAt": iso_utc(self.clock.now())})
+            payload = {
+                "schema": 1,
+                "generation": generation_id,
+                "fence": fence + 1,
+                "previous": previous,
+                "history": history[-10:],
+                "updatedUtc": iso_utc(self.clock.now()),
+            }
+            _atomic_write(self.marker, payload)
+            return payload
 
     def _rollback_target(self, generation_id: str) -> Generation:
         generation_id = validate_generation_id(generation_id)
@@ -596,65 +757,66 @@ class GenerationManager:
         rollback undetected.
         """
 
-        current = self.require_current()
-        if expected_fence is not None and _fence(current["fence"]) != int(expected_fence):
-            raise Conflict("generation fence changed", details={"fence": current["fence"]})
-        target = to_generation or current.get("previous")
-        if not target:
-            raise Conflict("no previous generation recorded; restore from backup instead")
-        target_generation = self._rollback_target(str(target))
-        current_generation = validate_generation_id(str(current["generation"]))
-        current_root = self.generations / current_generation
-        state_changes = _changed_nonchapter_state(current_root, target_generation.root)
-        if state_changes:
-            raise Conflict("rollback needs an explicit merge of changed data",
-                           details={"target": target_generation.generation_id, "unmergedState": state_changes})
-        unmerged = _unmerged_chapters(current_root, target_generation.root)
-        export_receipt: Optional[Dict[str, Any]] = None
-        if unmerged:
-            if not export_unmerged:
-                raise Conflict(
-                    "rollback would abandon chapters written after the switch",
-                    details={"target": target_generation.generation_id, "unmergedChapters": unmerged},
+        with _cutover_lock(self.workspace):
+            current = self.require_current()
+            if expected_fence is not None and _fence(current["fence"]) != int(expected_fence):
+                raise Conflict("generation fence changed", details={"fence": current["fence"]})
+            target = to_generation or current.get("previous")
+            if not target:
+                raise Conflict("no previous generation recorded; restore from backup instead")
+            target_generation = self._rollback_target(str(target))
+            current_generation = validate_generation_id(str(current["generation"]))
+            current_root = self.generations / current_generation
+            state_changes = _changed_nonchapter_state(current_root, target_generation.root)
+            if state_changes:
+                raise Conflict("rollback needs an explicit merge of changed data",
+                               details={"target": target_generation.generation_id, "unmergedState": state_changes})
+            unmerged = _unmerged_chapters(current_root, target_generation.root)
+            export_receipt: Optional[Dict[str, Any]] = None
+            if unmerged:
+                if not export_unmerged:
+                    raise Conflict(
+                        "rollback would abandon chapters written after the switch",
+                        details={"target": target_generation.generation_id, "unmergedChapters": unmerged},
+                    )
+                if export_root is not None:
+                    destination = Path(export_root)
+                    if destination.exists() and any(destination.iterdir()):
+                        raise Invalid("rollback export destination must be empty")
+                else:
+                    stamp = iso_utc(self.clock.now()).replace(":", "").replace("-", "")
+                    destination = self.workspace / CHAPTERWHALE_DIR / ROLLBACK_EXPORT_DIR / stamp
+                    if destination.exists():
+                        suffix = 1
+                        while (destination.parent / f"{stamp}-{suffix}").exists():
+                            suffix += 1
+                        destination = destination.parent / f"{stamp}-{suffix}"
+                export_receipt = _export_unmerged_chapters(
+                    current_root,
+                    destination,
+                    unmerged,
+                    source_generation=current_generation,
+                    target_generation=target_generation.generation_id,
+                    clock=self.clock,
                 )
-            if export_root is not None:
-                destination = Path(export_root)
-                if destination.exists() and any(destination.iterdir()):
-                    raise Invalid("rollback export destination must be empty")
-            else:
-                stamp = iso_utc(self.clock.now()).replace(":", "").replace("-", "")
-                destination = self.workspace / CHAPTERWHALE_DIR / ROLLBACK_EXPORT_DIR / stamp
-                if destination.exists():
-                    suffix = 1
-                    while (destination.parent / f"{stamp}-{suffix}").exists():
-                        suffix += 1
-                    destination = destination.parent / f"{stamp}-{suffix}"
-            export_receipt = _export_unmerged_chapters(
-                current_root,
-                destination,
-                unmerged,
-                source_generation=current_generation,
-                target_generation=target_generation.generation_id,
-                clock=self.clock,
-            )
-        entry: Dict[str, Any] = {
-            "generation": current["generation"],
-            "rolledBackAt": iso_utc(self.clock.now()),
-        }
-        if unmerged:
-            entry["unmergedChapters"] = unmerged
-            entry["export"] = export_receipt
-        payload = {
-            "schema": 1,
-            "generation": target_generation.generation_id,
-            "fence": _fence(current["fence"]) + 1,
-            "previous": current["generation"],
-            "history": list(current.get("history") or []) + [entry],
-            "updatedUtc": iso_utc(self.clock.now()),
-            "rolledBack": True,
-        }
-        _atomic_write(self.marker, payload)
-        return payload
+            entry: Dict[str, Any] = {
+                "generation": current["generation"],
+                "rolledBackAt": iso_utc(self.clock.now()),
+            }
+            if unmerged:
+                entry["unmergedChapters"] = unmerged
+                entry["export"] = export_receipt
+            payload = {
+                "schema": 1,
+                "generation": target_generation.generation_id,
+                "fence": _fence(current["fence"]) + 1,
+                "previous": current["generation"],
+                "history": list(current.get("history") or []) + [entry],
+                "updatedUtc": iso_utc(self.clock.now()),
+                "rolledBack": True,
+            }
+            _atomic_write(self.marker, payload)
+            return payload
 
     def assert_writable(self, generation_id: str, fence: int) -> None:
         current = self.require_current()

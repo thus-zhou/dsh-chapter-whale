@@ -18,6 +18,9 @@ from ..timeutil import iso_utc
 from .pricing import format_money
 
 DEFAULT_RESERVE = {"CNY": Decimal("1.00"), "USD": Decimal("0.15")}
+DEFAULT_UNKNOWN_RESERVE_CNY = Decimal("1.00")
+STALE_RESERVATION_MINUTES = 120
+STALE_RECOVERY_INTERVAL_SECONDS = 600
 CAP_KEYS = ("maxCny", "maxUsd", "dailyCny", "dailyUsd")
 OPEN_STATES = ("reserved", "unknown", "settled")
 UNKNOWN_RESERVATION_TTL_SECONDS = 15 * 60
@@ -67,13 +70,19 @@ def normalize_budget(budget: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     calls = _optional_calls(budget)
     if calls is not None:
         out["maxCalls"] = calls
-    for key in ("group", "reserveCny", "reserveUsd"):
+    for key in ("group", "reserveCny", "reserveUsd", "unknownReserveCny"):
         if budget.get(key) is not None:
             out[key] = budget[key]
     if "reserveCny" in out:
         out["reserveCny"] = _decimal(out["reserveCny"], "reserveCny")
     if "reserveUsd" in out:
         out["reserveUsd"] = _decimal(out["reserveUsd"], "reserveUsd")
+    if "unknownReserveCny" in out:
+        out["unknownReserveCny"] = _decimal(out["unknownReserveCny"], "unknownReserveCny")
+    if budget.get("countOnly") is not None:
+        if not isinstance(budget["countOnly"], bool):
+            raise Invalid("budget.countOnly must be a boolean")
+        out["countOnly"] = budget["countOnly"]
     if "group" in out and not isinstance(out["group"], str):
         raise Invalid("budget.group must be a string")
     return out
@@ -219,10 +228,49 @@ class BudgetService:
         """Bound unknown holds without pretending that their charge was zero."""
         cutoff = iso_utc(self.clock.now() - timedelta(seconds=UNKNOWN_RESERVATION_TTL_SECONDS))
         cursor = self.db.execute(
-            "UPDATE budget_reservations SET state='released' WHERE state='unknown' AND created_utc<?",
+            "UPDATE budget_reservations SET state='released', release_reason='unknown_ttl_expired'"
+            " WHERE state='unknown' AND created_utc<?",
             (cutoff,),
         )
         return int(cursor.rowcount)
+
+    @staticmethod
+    def _has_monetary_cap(normalized: Dict[str, Any]) -> bool:
+        return any(normalized.get(key) is not None for key in CAP_KEYS)
+
+    def _reserve_amount(self, normalized: Dict[str, Any], price) -> tuple[Decimal, str]:
+        currency = getattr(price, "currency", None)
+        if currency not in ("CNY", "USD"):
+            currency = (
+                "USD"
+                if normalized.get("maxUsd") is not None and normalized.get("maxCny") is None
+                else "CNY"
+            )
+        if price is None and normalized.get("countOnly") is True:
+            if self._has_monetary_cap(normalized):
+                if currency == "USD":
+                    amount = normalized.get("reserveUsd", DEFAULT_RESERVE["USD"])
+                else:
+                    amount = normalized.get(
+                        "unknownReserveCny",
+                        normalized.get("reserveCny", DEFAULT_UNKNOWN_RESERVE_CNY),
+                    )
+                return Decimal(str(amount)), currency
+            return Decimal(0), currency
+        if price is None:
+            if currency == "USD":
+                amount = normalized.get("reserveUsd", DEFAULT_RESERVE["USD"])
+            else:
+                amount = normalized.get(
+                    "unknownReserveCny",
+                    normalized.get("reserveCny", DEFAULT_RESERVE["CNY"]),
+                )
+            return Decimal(str(amount)), currency
+        if currency == "USD":
+            base = normalized.get("reserveUsd", DEFAULT_RESERVE["USD"])
+        else:
+            base = normalized.get("reserveCny", DEFAULT_RESERVE["CNY"])
+        return max(Decimal(str(base)), self._worst_case(price)), currency
 
     def preflight(self, run_id: str, budget: Optional[Dict[str, Any]], price) -> Dict[str, Any]:
         """Reject an impossible run before HTTP 202 without creating a reservation."""
@@ -230,15 +278,7 @@ class BudgetService:
         if not normalized:
             return {"ok": True}
         group = self.group_for(run_id, normalized)
-        currency = getattr(price, "currency", None) or "CNY"
-        if currency == "CNY":
-            amount = normalized.get("reserveCny", DEFAULT_RESERVE["CNY"])
-        elif currency == "USD":
-            amount = normalized.get("reserveUsd", DEFAULT_RESERVE["USD"])
-        else:
-            amount = DEFAULT_RESERVE["CNY"]
-            currency = "CNY"
-        amount = max(Decimal(str(amount)), self._worst_case(price))
+        amount, currency = self._reserve_amount(normalized, price)
         return self._check(group=group, budget=normalized, amount=amount, currency=currency,
                            calls=self._calls(group), day=iso_utc(self.clock.now())[:10])
 
@@ -247,15 +287,7 @@ class BudgetService:
         self.release_expired_unknown()
         normalized = normalize_budget(budget if budget is not None else self.run_budget(run_id))
         group = self.group_for(run_id, normalized)
-        currency = getattr(price, "currency", None) or "CNY"
-        if currency == "CNY":
-            amount = normalized.get("reserveCny", DEFAULT_RESERVE["CNY"])
-        elif currency == "USD":
-            amount = normalized.get("reserveUsd", DEFAULT_RESERVE["USD"])
-        else:
-            amount = DEFAULT_RESERVE["CNY"]
-            currency = "CNY"
-        amount = max(Decimal(str(amount)), self._worst_case(price))
+        amount, currency = self._reserve_amount(normalized, price)
         day = iso_utc(self.clock.now())[:10]
         self._check(group=group, budget=normalized, amount=amount, currency=currency,
                     calls=self._calls(group), day=day)
@@ -330,15 +362,56 @@ class BudgetService:
         if reservation is None:
             return
         self.db.execute(
-            "UPDATE budget_reservations SET amount=?, state='settled' WHERE reservation_id=?",
+            "UPDATE budget_reservations SET amount=?, state='settled', release_reason=NULL"
+            " WHERE reservation_id=?",
             (format_money(total), reservation["reservation_id"]),
         )
 
-    def release_attempt(self, attempt_id: str) -> None:
+    def release_attempt(self, attempt_id: str, *, reason: str = "cancelled") -> None:
         self.db.execute(
-            "UPDATE budget_reservations SET state='released' WHERE attempt_id=? AND state IN ('reserved','unknown')",
-            (attempt_id,),
+            "UPDATE budget_reservations SET state='released', release_reason=?"
+            " WHERE attempt_id=? AND state IN ('reserved','unknown')",
+            (reason, attempt_id),
         )
+
+    def unreconciled_unknown(self, *, group: str = "") -> Dict[str, Any]:
+        """List unknown/TTL-released holds that still lack a billed settlement."""
+        clauses = [
+            "(br.state='unknown' OR (br.state='released' AND br.release_reason='unknown_ttl_expired'))",
+            "NOT EXISTS (SELECT 1 FROM charge_entries ce WHERE ce.attempt_id=br.attempt_id AND ce.charge_kind='billed')",
+        ]
+        params: list[Any] = []
+        if group:
+            clauses.append("br.budget_group=?")
+            params.append(group)
+        rows = self.db.query(
+            "SELECT br.attempt_id, br.currency, br.amount, br.state, br.release_reason"
+            " FROM budget_reservations br WHERE " + " AND ".join(clauses) + " ORDER BY br.created_utc, br.reservation_id",
+            params,
+        )
+        by_currency: Dict[str, Decimal] = {}
+        active_count = 0
+        expired_count = 0
+        attempt_ids: list[str] = []
+        for row in rows:
+            attempt_ids.append(str(row["attempt_id"]))
+            if row["state"] == "unknown":
+                active_count += 1
+            else:
+                expired_count += 1
+            currency = str(row["currency"] or "CNY")
+            try:
+                value = Decimal(str(row["amount"]))
+            except (InvalidOperation, ValueError):
+                value = Decimal(0)
+            by_currency[currency] = by_currency.get(currency, Decimal(0)) + value
+        return {
+            "count": len(rows),
+            "activeUnknownCount": active_count,
+            "expiredUnknownCount": expired_count,
+            "byCurrency": {k: format_money(v) for k, v in by_currency.items()},
+            "attemptIds": attempt_ids,
+        }
 
     def status(self, *, run_id: str = "", group: str = "") -> Dict[str, Any]:
         scope = group or (f"run:{run_id}" if run_id else "default")
@@ -361,7 +434,11 @@ class BudgetService:
         for currency, bucket in by_currency.items():
             rendered[currency] = {key: (format_money(value) if isinstance(value, Decimal) else value)
                                   for key, value in bucket.items()}
-        return {"group": scope, "byCurrency": rendered}
+        return {
+            "group": scope,
+            "byCurrency": rendered,
+            "unreconciledUnknown": self.unreconciled_unknown(group=scope),
+        }
 
 
 def enforce_budget(run_id: str, budget: Optional[Dict[str, Any]], cost: Any, *, ledger) -> Dict[str, Any]:

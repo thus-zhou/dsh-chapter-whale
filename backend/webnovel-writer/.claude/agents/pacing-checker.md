@@ -33,16 +33,11 @@ tools: Read, Grep
 2. `{project_root}/.webnovel/state.json` (strand_tracker history)
 3. `大纲/` (to understand intended arc structure)
 
-**Optional: Use status_reporter for automated analysis**:
-```bash
-# 获取 Strand Weave 详细分析（推荐）
-python -m scripts.status_reporter --focus strand --project-root "${PROJECT_ROOT}"
-
-# 输出包含:
-# - Quest/Fire/Constellation 占比统计
-# - 违规检测（连续Quest>5章等）
-# - 章节列表与主导Strand
-```
+**Optional: Read host-provided Strand Weave snapshot**:
+Use `Read` / `Grep` on the host-generated read-only report `{project_root}/.webnovel/strand_report.json` (if present), which pre-computes:
+- Quest/Fire/Constellation 占比统计
+- 违规检测（连续Quest>5章等）
+- 章节列表与主导Strand
 
 ### Step 2: Classify Chapter Strands
 

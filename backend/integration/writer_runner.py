@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import sys
@@ -19,6 +20,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -35,6 +37,148 @@ except ImportError:
     from bridge import creative_contract_hash, now_iso, parse_chapter_name, safe_dir_name, review_eligible, body_digest
 from integration import costs
 from . import concurrent_engine, publication_state
+
+
+_CW_BRIDGE: ContextVar[Optional[Dict[str, Any]]] = ContextVar("writer_runner_cw_bridge", default=None)
+
+
+@contextmanager
+def cw_bridge_scope(
+    *,
+    policy_engine=None,
+    ledger=None,
+    principal: str = "legacy:writer_runner",
+    book_id: Optional[str] = None,
+    run_id: str = "",
+    require_policy: bool = False,
+):
+    """Attach optional cw policy/ledger governance to legacy writer_runner calls."""
+    state: Dict[str, Any] = {
+        "policy_engine": policy_engine,
+        "ledger": ledger,
+        "principal": principal,
+        "book_id": book_id,
+        "run_id": run_id,
+        "require_policy": require_policy,
+        "checks": [],
+        "attempt_id": None,
+    }
+    token = _CW_BRIDGE.set(state)
+    try:
+        yield state
+    finally:
+        _CW_BRIDGE.reset(token)
+
+
+def _enforce_cw_policy(
+    action: str,
+    risk: int,
+    args: Dict[str, Any],
+    *,
+    book_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    bridge = _CW_BRIDGE.get() or {}
+    engine = bridge.get("policy_engine")
+    eff_book = book_id if book_id is not None else bridge.get("book_id")
+    if engine is None:
+        if bridge.get("require_policy"):
+            raise PermissionError(f"cw policy engine required for legacy action {action}")
+        logging.getLogger(__name__).warning(
+            "legacy writer_runner bypassing cw policy engine for %s (risk=R%d)",
+            action,
+            risk,
+        )
+        record = {"policy_checked": False, "bypassed": True, "action": action}
+        if isinstance(bridge.get("checks"), list):
+            bridge["checks"].append(record)
+        return record
+
+    scope = {"bookId": eff_book} if eff_book else {}
+    if callable(engine) and not hasattr(engine, "check"):
+        res = engine(
+            subject=bridge.get("principal", "legacy:writer_runner"),
+            tool_id=action,
+            risk=risk,
+            args=args,
+            scope=scope,
+        )
+    else:
+        res = engine.check(
+            subject=bridge.get("principal", "legacy:writer_runner"),
+            tool_id=action,
+            risk=risk,
+            args=args,
+            scope=scope,
+        )
+    if isinstance(res, dict):
+        decision = res.get("decision")
+        allowed = decision == "allow" or res.get("allowed") is True
+    else:
+        decision = getattr(res, "decision", None)
+        allowed = decision == "allow" or getattr(res, "allowed", False) is True
+    if not allowed:
+        raise PermissionError(f"cw policy blocked legacy action {action}: {decision or 'denied'}")
+    record = {"policy_checked": True, "bypassed": False, "action": action, "decision": "allow"}
+    if isinstance(bridge.get("checks"), list):
+        bridge["checks"].append(record)
+    return record
+
+
+@contextmanager
+def _cw_ledger_attempt(
+    scene: str,
+    *,
+    book_id: Optional[str] = None,
+    chapter_id: Optional[int] = None,
+):
+    bridge = _CW_BRIDGE.get() or {}
+    ledger = bridge.get("ledger")
+    if ledger is None:
+        yield None
+        return
+    eff_book = book_id if book_id is not None else bridge.get("book_id")
+    logical_call_id = f"legacy:wr:{uuid.uuid4().hex}"
+    attempt = ledger.reserve(
+        logical_call_id=logical_call_id,
+        ordinal=1,
+        scope="book" if eff_book else "workspace",
+        scene=scene,
+        provider_id="legacy",
+        model_id="writer_runner",
+        config_rev=0,
+        effort_requested="auto",
+        effort_effective="auto",
+        run_id=str(bridge.get("run_id") or ""),
+        book_id=eff_book,
+        chapter_id=None if chapter_id is None else f"ch:{chapter_id}",
+    )
+    attempt_id = attempt["attemptId"]
+    bridge["attempt_id"] = attempt_id
+    ledger.dispatch(attempt_id)
+    try:
+        with costs.scope(external_ledger_owner=attempt_id):
+            yield attempt_id
+    except BaseException as exc:
+        try:
+            ledger.settle(
+                attempt_id,
+                usage=None,
+                status="failed",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        except Exception:
+            pass
+        raise
+    else:
+        try:
+            ledger.settle(
+                attempt_id,
+                usage=None,
+                status="unknown_charge",
+                error="legacy writer_runner completed without normalized usage",
+            )
+        except Exception:
+            pass
 
 
 def _prepare_world_context(project_root: Path, chapter_id: int) -> Dict[str, Any]:
@@ -832,6 +976,29 @@ async def _repair_approved_artifacts(project_root: Path, before_chapter: int, ex
 
 
 async def _generate_and_review(
+    project_root: Path,
+    chapter_id: int,
+    word_count: int,
+    max_revisions: int,
+    scenes: int = 0,
+) -> Dict[str, Any]:
+    _enforce_cw_policy(
+        "legacy.writer.invoke",
+        2,
+        {
+            "project": str(project_root),
+            "chapterId": chapter_id,
+            "wordCount": word_count,
+            "maxRevisions": max_revisions,
+        },
+    )
+    with _cw_ledger_attempt("draft", chapter_id=chapter_id):
+        return await _generate_and_review_inner(
+            project_root, chapter_id, word_count, max_revisions, scenes
+        )
+
+
+async def _generate_and_review_inner(
     project_root: Path,
     chapter_id: int,
     word_count: int,
@@ -1638,6 +1805,15 @@ async def _generate_chapter_locked(
     # the matching version marker can turn it into an eligible receipt.
     from . import chapter_editor, chapter_versions
     op_id = generation_op_id or f"writer-{selected_chapter}-{uuid.uuid4().hex}"
+    _enforce_cw_policy(
+        "legacy.chapter.write",
+        1,
+        {
+            "project": str(project_root),
+            "chapterId": selected_chapter,
+            "destination": str(destination),
+        },
+    )
     with chapter_editor._locked(project_root, selected_chapter):
         if selected_chapter in existing_chapter_ids(project_root):
             raise FileExistsError(f"第{selected_chapter}章在生成期间已被保存")
@@ -1671,6 +1847,8 @@ async def _generate_chapter_locked(
     _save_progress(project_root, selected_chapter)
     post_save = await _finish_generation_artifacts(
         project_root, selected_chapter, content, receipt, generated["executor"])
+    bridge = _CW_BRIDGE.get() or {}
+    checks = list(bridge.get("checks") or [])
     result.update(
         {
             "status": "generated",
@@ -1680,6 +1858,12 @@ async def _generate_chapter_locked(
             "review": generated["review"],
             "post_save": post_save,
             "generated_at": now_iso(),
+            "cw_governance": {
+                "policy_checked": bool(checks) and all(c.get("policy_checked") for c in checks),
+                "bypassed": any(c.get("bypassed") for c in checks),
+                "attempt_id": bridge.get("attempt_id"),
+                "checks": checks,
+            },
         }
     )
     return result

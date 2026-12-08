@@ -6,13 +6,15 @@ import functools
 import json
 import sqlite3
 import threading
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..errors import Conflict, Invalid, NotFound
 from ..ids import new_id
 from ..timeutil import iso_utc
-from .budget import BudgetService
+from .budget import BudgetService, STALE_RECOVERY_INTERVAL_SECONDS, STALE_RESERVATION_MINUTES
 from .pricing import PriceBook, Usage, format_money, usage_charge
 
 TERMINAL_STATUSES = ("success", "failed", "cancelled", "unknown_charge")
@@ -44,6 +46,7 @@ class UsageLedger:
         self.prices = prices
         self.budget = BudgetService(db, clock)
         self._settle_lock = threading.RLock()
+        self._last_stale_recovery_ts: Optional[float] = None
 
     def reserve(
         self,
@@ -62,6 +65,7 @@ class UsageLedger:
         book_id: Optional[str] = None,
         chapter_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        self._maybe_recover()
         attempt_id = new_id("at")
         price = self.prices.resolve(provider_id, model_id)
         with self.db.tx():
@@ -238,6 +242,66 @@ class UsageLedger:
                     (iso_utc(self.clock.now()), run_id),
                 )
         return out
+
+    def recover_stale_reservations(
+        self, *, older_than_minutes: int = STALE_RESERVATION_MINUTES, run_id: str = ""
+    ) -> Dict[str, int]:
+        """Release orphaned reserved attempts and flag stale dispatched attempts."""
+        minutes = max(1, int(older_than_minutes))
+        cutoff = iso_utc(self.clock.now() - timedelta(minutes=minutes))
+        clauses = ["status IN ('reserved','dispatched')", "started_utc<?"]
+        params: List[Any] = [cutoff]
+        if run_id:
+            clauses.append("run_id=?")
+            params.append(run_id)
+        rows = self.db.query(
+            "SELECT attempt_id, run_id, status FROM model_attempts WHERE " + " AND ".join(clauses),
+            params,
+        )
+        released = 0
+        unknown_charge = 0
+        affected_runs: set[str] = set()
+        for row in rows:
+            if row["status"] == "reserved":
+                with self.db.tx():
+                    self.db.execute(
+                        "UPDATE model_attempts SET status='cancelled', finished_utc=? WHERE attempt_id=?",
+                        (iso_utc(self.clock.now()), row["attempt_id"]),
+                    )
+                    self.budget.release_attempt(row["attempt_id"], reason="stale_reserved")
+                released += 1
+            else:
+                self.interrupt(row["attempt_id"], error="stale dispatched reservation recovered")
+                unknown_charge += 1
+                if row["run_id"]:
+                    affected_runs.add(str(row["run_id"]))
+        if affected_runs:
+            with self.db.tx():
+                for rid in affected_runs:
+                    self.db.execute(
+                        "UPDATE runs SET state='needs_reconciliation', updated_utc=?"
+                        " WHERE run_id=? AND state='running'",
+                        (iso_utc(self.clock.now()), rid),
+                    )
+        return {"released": released, "unknown_charge": unknown_charge}
+
+    def _maybe_recover(self) -> None:
+        """Periodically sweep stale reservations without blocking normal requests."""
+        try:
+            now_ts = self.clock.now().timestamp()
+            if (
+                self._last_stale_recovery_ts is not None
+                and now_ts - self._last_stale_recovery_ts < STALE_RECOVERY_INTERVAL_SECONDS
+            ):
+                return
+            self._last_stale_recovery_ts = now_ts
+            self.recover_stale_reservations()
+        except Exception:
+            return
+
+    def reconciliation_status(self, *, group: str = "") -> Dict[str, Any]:
+        """Report unknown/TTL-released holds that still await bill reconciliation."""
+        return self.budget.unreconciled_unknown(group=group)
 
     def _append_charge(self, *, attempt_id: str, charge_kind: str, amount: Optional[str], currency: Optional[str],
                        source_ref: str, price_id: Optional[str], adjustment: str = "charge") -> str:
@@ -613,6 +677,239 @@ class UsageLedger:
             "limit": page_limit,
             "nextCursor": next_cursor,
             "pendingAttribution": self._pending_attribution(),
+            "unreconciledUnknown": self.reconciliation_status(),
+        }
+
+    def import_legacy_costs(
+        self,
+        legacy_db_path: Any,
+        *,
+        book_map: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Idempotently import legacy ``usage_events`` / ``request_budget`` and reconcile totals."""
+        legacy_path = Path(legacy_db_path).resolve()
+        if not legacy_path.is_file():
+            raise NotFound(f"legacy cost db {legacy_path} not found")
+        conn = sqlite3.connect(f"file:{legacy_path.as_posix()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            tables = {
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            event_rows = (
+                conn.execute("SELECT id, created_at, project, chapter, stage, model, payload FROM usage_events ORDER BY created_at, id").fetchall()
+                if "usage_events" in tables
+                else []
+            )
+            budget_rows = (
+                conn.execute("SELECT id, created_at, project, chapter, stage, day, state, tokens, cost_cny, unknown_cost, operation FROM request_budget ORDER BY created_at, id").fetchall()
+                if "request_budget" in tables
+                else []
+            )
+        finally:
+            conn.close()
+
+        imported_events = 0
+        skipped_duplicates = 0
+        imported_budgets = 0
+        skipped_budget_duplicates = 0
+        legacy_cost_by_currency: Dict[str, Decimal] = {}
+        legacy_budget_states: Dict[str, int] = {}
+        mapping = book_map or {}
+
+        with self.db.tx():
+            for row in event_rows:
+                event_id = str(row["id"])
+                payload = json.loads(row["payload"]) if row["payload"] else {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                logical_call_id = f"legacy:event:{event_id}"
+                existing = self.db.one(
+                    "SELECT attempt_id FROM model_attempts WHERE logical_call_id=? AND ordinal=1",
+                    (logical_call_id,),
+                )
+                price = payload.get("price") if isinstance(payload.get("price"), dict) else None
+                metering = str(payload.get("metering") or "unknown")
+                currency = None
+                amount_str = None
+                if payload.get("cost") is not None and isinstance(price, dict) and price.get("currency") in ("CNY", "USD"):
+                    currency = str(price["currency"])
+                    amount_str = str(payload["cost"])
+                elif payload.get("cost_cny") is not None:
+                    currency = "CNY"
+                    amount_str = str(payload["cost_cny"])
+                charge_kind = (
+                    "rated"
+                    if metering == "reported" and amount_str is not None
+                    else "estimated"
+                    if metering == "estimated" and amount_str is not None
+                    else "unknown"
+                )
+                if charge_kind != "unknown" and amount_str is not None and currency is not None:
+                    legacy_cost_by_currency[currency] = (
+                        legacy_cost_by_currency.get(currency, Decimal(0)) + _entry_amount(amount_str)
+                    )
+                if existing is not None:
+                    skipped_duplicates += 1
+                    continue
+
+                attempt_id = f"at_legacy_{event_id}"
+                project = str(payload.get("project") or row["project"] or "")
+                book_id = mapping.get(project)
+                chapter_num = payload.get("chapter", row["chapter"])
+                chapter_id = None if not chapter_num else f"ch:{chapter_num}"
+                raw_status = str(payload.get("status") or "failed")
+                mapped_status = {
+                    "success": "success",
+                    "interrupted": "unknown_charge",
+                    "pending": "unknown_charge",
+                    "failed": "failed",
+                }.get(raw_status, "failed")
+                usage_state = {
+                    "reported": "reported",
+                    "estimated": "estimated",
+                    "partial": "partial",
+                }.get(metering, "unknown")
+                provider_id = str(payload.get("provider_id") or payload.get("base_url") or "legacy")
+                model_id = str(payload.get("model") or row["model"] or "legacy")
+                scene = str(payload.get("stage") or row["stage"] or "other")
+                started_utc = str(payload.get("created_at") or row["created_at"])
+
+                self.db.execute(
+                    "INSERT INTO model_attempts (attempt_id, logical_call_id, ordinal, run_id, step_id, scope, book_id,"
+                    " chapter_id, scene, provider_id, model_id, config_rev, price_id, effort_requested, effort_effective,"
+                    " started_utc, finished_utc, status, usage_state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        attempt_id,
+                        logical_call_id,
+                        1,
+                        "",
+                        "",
+                        "book" if book_id else "workspace",
+                        book_id,
+                        chapter_id,
+                        scene,
+                        provider_id,
+                        model_id,
+                        0,
+                        None,
+                        "auto",
+                        "auto",
+                        started_utc,
+                        started_utc,
+                        mapped_status,
+                        usage_state,
+                    ),
+                )
+                self.db.execute(
+                    "INSERT OR REPLACE INTO usage_parts (attempt_id, uncached_input, cache_read, cache_write,"
+                    " output_total, reasoning, reasoning_included_in_output, protocol, source, raw_json)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        attempt_id,
+                        payload.get("input_tokens"),
+                        payload.get("cached_tokens"),
+                        payload.get("cache_write_tokens"),
+                        payload.get("output_tokens"),
+                        payload.get("reasoning_tokens"),
+                        None,
+                        "legacy",
+                        metering,
+                        json.dumps(
+                            {
+                                "legacyEventId": event_id,
+                                "operation": payload.get("operation", ""),
+                                "project": project,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    ),
+                )
+                self._append_charge(
+                    attempt_id=attempt_id,
+                    charge_kind=charge_kind,
+                    amount=format_money(_entry_amount(amount_str)) if charge_kind != "unknown" and amount_str is not None else None,
+                    currency=currency if charge_kind != "unknown" else None,
+                    source_ref=f"legacy:event:{event_id}:op:{payload.get('operation', '')}",
+                    price_id=None,
+                )
+                imported_events += 1
+
+            for row in budget_rows:
+                rb_id = str(row["id"])
+                reservation_id = f"br_legacy_{rb_id}"
+                mapped_state = {
+                    "reserved": "reserved",
+                    "dispatched": "reserved",
+                    "settled": "settled",
+                    "unknown_charge": "unknown",
+                    "released": "released",
+                }.get(str(row["state"]), "unknown")
+                legacy_budget_states[mapped_state] = legacy_budget_states.get(mapped_state, 0) + 1
+                existing_br = self.db.one(
+                    "SELECT reservation_id FROM budget_reservations WHERE reservation_id=?",
+                    (reservation_id,),
+                )
+                if existing_br is not None:
+                    skipped_budget_duplicates += 1
+                    continue
+                amount_val = format_money(_entry_amount(row["cost_cny"] if row["cost_cny"] is not None else "0"))
+                release_reason = "legacy_released" if mapped_state == "released" else None
+                self.db.execute(
+                    "INSERT OR IGNORE INTO budget_reservations (reservation_id, budget_group, attempt_id, amount,"
+                    " currency, state, created_utc, release_reason) VALUES (?,?,?,?,?,?,?,?)",
+                    (
+                        reservation_id,
+                        f"legacy:{row['project'] or 'default'}",
+                        f"at_legacy_rb_{rb_id}",
+                        amount_val,
+                        "CNY",
+                        mapped_state,
+                        str(row["created_at"]),
+                        release_reason,
+                    ),
+                )
+                imported_budgets += 1
+
+        imported_cost_by_currency: Dict[str, Decimal] = {}
+        for crow in self.db.query(
+            "SELECT ce.currency, ce.amount FROM charge_entries ce"
+            " JOIN model_attempts ma ON ma.attempt_id=ce.attempt_id"
+            " WHERE ma.logical_call_id LIKE 'legacy:event:%' AND ce.charge_kind!='unknown' AND ce.amount IS NOT NULL"
+        ):
+            cur = str(crow["currency"] or "CNY")
+            imported_cost_by_currency[cur] = imported_cost_by_currency.get(cur, Decimal(0)) + _entry_amount(crow["amount"])
+
+        imported_budget_states: Dict[str, int] = {}
+        for brow in self.db.query(
+            "SELECT state, COUNT(*) AS cnt FROM budget_reservations WHERE reservation_id LIKE 'br_legacy_%' GROUP BY state"
+        ):
+            imported_budget_states[str(brow["state"])] = int(brow["cnt"])
+
+        total_imported_events = int(
+            self.db.scalar("SELECT COUNT(*) FROM model_attempts WHERE logical_call_id LIKE 'legacy:event:%'") or 0
+        )
+        legacy_fmt = {k: format_money(v) for k, v in sorted(legacy_cost_by_currency.items())}
+        imported_fmt = {k: format_money(v) for k, v in sorted(imported_cost_by_currency.items())}
+        reconciled = (
+            len(event_rows) == total_imported_events
+            and legacy_fmt == imported_fmt
+            and legacy_budget_states == imported_budget_states
+        )
+        return {
+            "reconciled": reconciled,
+            "legacyEvents": len(event_rows),
+            "importedEvents": imported_events,
+            "totalImportedEvents": total_imported_events,
+            "skippedDuplicates": skipped_duplicates,
+            "legacyBudgets": len(budget_rows),
+            "importedBudgets": imported_budgets,
+            "skippedBudgetDuplicates": skipped_budget_duplicates,
+            "legacyCostByCurrency": legacy_fmt,
+            "importedCostByCurrency": imported_fmt,
+            "legacyBudgetStates": legacy_budget_states,
+            "importedBudgetStates": imported_budget_states,
         }
 
     def _pending_attribution(self) -> Dict[str, Any]:

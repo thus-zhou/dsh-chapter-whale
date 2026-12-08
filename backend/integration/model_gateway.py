@@ -197,7 +197,8 @@ class ModelGateway:
                      logical_call_id: str = "", attempt_id: str = "", config_rev: int = 0,
                      effort: str = "auto", scene: str = "", book_id: Optional[str] = None,
                      chapter_id: Optional[str] = None, metadata: Optional[Mapping[str, Any]] = None,
-                     return_response: bool = False, **kwargs: Any) -> Any:
+                     return_response: bool = False,
+                     external_ledger_owner: Optional[str] = None, **kwargs: Any) -> Any:
         if role not in model_roles.ROLES:
             raise GatewayError("invalid_role")
         op_id = str(op_id or logical_call_id or attempt_id or "").strip()
@@ -253,6 +254,7 @@ class ModelGateway:
             with costs.scope(stage=stage, project=self.project, chapter=chapter, role=role,
                              operation=op_id, directive=directive_id, directive_guard=directive_guard,
                              agent_role=agent_role, budget_owner=token, resource_limits=policy,
+                             external_ledger_owner=external_ledger_owner,
                              db=str(self.db_path) if self.db_path is not None else None):
                 tool_calls: List[Dict[str, Any]] = []
                 if tools is not None:

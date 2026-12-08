@@ -47,6 +47,7 @@ class GatewayModelPort:
             "chapter_id": request.chapter_id,
             "max_tokens": request.max_output_tokens or 4096,
             "metadata": dict(request.metadata or {}),
+            "external_ledger_owner": request.attempt_id or op_id,
         }
         try:
             if request.tools:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-WORKSPACE_SCHEMA = 2
+WORKSPACE_SCHEMA = 3
 WORKSPACE_MIGRATIONS = {
     1: """
 CREATE TABLE books (
@@ -399,4 +399,5 @@ CREATE TABLE outbox (
 );
 """,
     2: "ALTER TABLE runs ADD COLUMN run_mode TEXT NOT NULL DEFAULT 'interactive';",
+    3: "ALTER TABLE budget_reservations ADD COLUMN release_reason TEXT;",
 }

@@ -970,6 +970,12 @@ class Attempt:
         self.event=None
         self.reservation=None
         if not self.db_path: return
+        meta = META.get()
+        if str(meta.get("external_ledger_owner") or "").strip() and meta.get("directive_guard") is None:
+            # An external UsageLedger already owns reservation and settlement for
+            # this call; skip legacy costs.db double-accounting while still
+            # collecting token usage via observe().
+            return
         capped = True  # A policy-read failure must not disable the budget.
         try:
             policy = META.get().get("resource_limits") or budget_limits()

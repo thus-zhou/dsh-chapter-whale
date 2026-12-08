@@ -1,5 +1,35 @@
 # PR6 修复交接
 
+## 2026-12-08 续接 · Draft PR #7（F18 + B08 + B12 本仓收尾）
+
+**继续在 `fix/pr6-security-wave1` 工作。当前仍为 Draft，真机/上游/发行冻结未完成前不可合并或发行。** 本轮基于 `a96bd12` 继续追加修复并完成本地回归（不含新 `manifest/buildId`）。
+
+### 本轮新增落地（F18 / B08 / B12）
+
+| 范围 | 实施内容与证据 |
+|---|---|
+| B03 / F18 统一账本与兜底 | `schema.py` 升至 `WORKSPACE_SCHEMA = 3`（`budget_reservations.release_reason`）。`budget.py` 补齐 `countOnly`、`unknownReserveCny`、`release_expired_unknown` 的 `unknown_ttl_expired` 标记以及 `unreconciled_unknown()` 独立对账视图（`status()` / `costs()` 均暴露）。`ledger.py` 新增 `recover_stale_reservations()`、`_maybe_recover()` 周期回收与幂等只读迁移对账 `import_legacy_costs()`。`costs.py` / `model_gateway.py` / `agent_v1.py` 通过 `external_ledger_owner` 消除 DSH 网关路径双预留与双结算。回归见 `tests/test_pr6_f18_unified_ledger.py`。 |
+| B08 并发切换与崩溃恢复 | `cutover.py` 改用 `mkstemp` + Windows 重试原子写、`cleanup_stale_temps()`、以及无 `threading` 依赖的 OS 级 `_cutover_lock` 串行化 `switch`/`rollback`。`_changed_nonchapter_state` 扩展至动态扫描全部用户表并支持新增默认列/空表 schema 演进。新增 8 线程并发切换、schema 演进、真实子进程 `proc.kill()` 强杀恢复测试，见 `tests/migration/test_pr6_b08_concurrency_crash.py`。 |
+| B12 遗留写作器集成 seam | `writer_runner.py` 新增 `cw_bridge_scope`、`_enforce_cw_policy` 与 `_cw_ledger_attempt`（接通 `external_ledger_owner` 防双预留，未配置策略时发 warning 并记录 `cw_governance`）。`skill_executor.py` 补齐 4 条实体写路径统一 containment 校验（F220）、`_EntityWriteJournal` 失败全量回滚（F221）、`parse_claude_frontmatter` / `enforce_claude_tool_policy`（F200，同步 `routers/ai.py` 与 `pacing-checker.md`）、上下文来源与可信度标注（F202，同步 `context-agent.md` / `data-agent.md` / `entity-management-spec.md`）。回归见 `tests/test_pr6_b12_legacy_seam.py`。 |
+
+### 本轮实测回归结果（2026-12-08）
+
+- `tests.test_pr6_f18_unified_ledger` + `tests.migration.test_pr6_b08_concurrency_crash` + `tests.test_pr6_b12_legacy_seam`：**14/14 通过**。
+- `tests/migration` 全量：**108 项，107 通过、1 跳过**（含 `test_dependency_boundary`）。
+- `integration.test_model_gateway` + `integration.test_writer_runner` + `integration.test_workbench_db_adversarial`：**127 项，126 通过、1 跳过**。
+- `python -B -X utf8 -m unittest discover -s tests -t .`：**394 项，388 通过、6 跳过、0 失败/0 错误**。
+- `npm test`：**233 项，232 通过、1 跳过、0 失败**。
+- `python -B -X utf8 -m cw_app.acceptance --phase all`：**6 阶段 23 项，22 通过、1 物理 DSH 跳过（`status: pass`）**。
+- `git diff --check`：无空白/行尾错误。
+
+### 仍开放的外部与冻结门禁
+
+- **真实环境验证**：真实 DSH 宿主启动与模型调用、正常 Windows 用户配置下 DPAPI、macOS 真机安装与钥匙串、真实番茄发布外部回执对账。
+- **上游 / 外部闭环**：F19 / F101 / F102 上游可重建来源与外部凭据轮换/处置证明（保持开放）。
+- **发行冻结**：代码未冻结，刻意保留原 `manifest/buildId`；待上述外部项闭环并冻结代码后再生成最终 `manifest/buildId`。
+
+---
+
 ## 2026-12-08 交接 · Draft PR #7
 
 **继续在 `fix/pr6-security-wave1` 工作。当前不可合并或发行。** 起点为 `98f648d`，最新完整本地回归对应 `735ff18669cb2eda5bfd394da5b637e488b66932`。文末保留起点记录供追溯。

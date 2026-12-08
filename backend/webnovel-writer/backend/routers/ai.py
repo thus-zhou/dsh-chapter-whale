@@ -454,13 +454,20 @@ async def get_genres():
 @router.get("/skills")
 async def list_skills():
     """列出所有可用的 Skills"""
+    from services.skill_executor import parse_claude_frontmatter
+
     skills_dir = SCRIPTS_PATH.parent / "skills"
     skills = []
     if skills_dir.exists():
         for d in skills_dir.iterdir():
             if d.is_dir() and (d / "SKILL.md").exists():
-                skill_md = (d / "SKILL.md").read_text(encoding="utf-8")[:500]
-                skills.append({"id": d.name, "preview": skill_md[:200]})
+                raw_md = (d / "SKILL.md").read_text(encoding="utf-8")
+                meta = parse_claude_frontmatter(raw_md)
+                skills.append({
+                    "id": d.name,
+                    "preview": raw_md[:200],
+                    "allowed_tools": meta.get("allowed_tools", []),
+                })
     return {"skills": skills}
 
 
