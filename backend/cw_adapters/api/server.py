@@ -60,6 +60,12 @@ class ControlBody(BaseModel):
     amendment: Optional[Dict[str, Any]] = None
 
 
+class AgentSettingsBody(BaseModel):
+    providerId: Optional[str] = None
+    modelId: Optional[str] = None
+    effort: Optional[str] = None
+
+
 class PriceBody(BaseModel):
     opId: str = ""
     modelId: str
@@ -227,6 +233,28 @@ def create_app(
     @app.get(PREFIX + "/models")
     def models():
         return {"models": application.model.list_models()}
+
+    @app.get(PREFIX + "/tasks")
+    def tasks(projectId: str = "", active: bool = False):
+        engine = getattr(application, "engine", None)
+        if engine is None:
+            return {"tasks": []}
+        return engine.tasks(project_id=projectId, active=active)
+
+    @app.get(PREFIX + "/settings/agent")
+    def agent_settings():
+        return application.agent_settings()
+
+    @app.put(PREFIX + "/settings/agent")
+    def update_agent_settings(body: AgentSettingsBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.update_agent_settings(provider_id=body.providerId, model_id=body.modelId,
+                                                 effort=body.effort)
+
+    @app.post(PREFIX + "/projects/{project_id}/session")
+    def project_session(project_id: str):
+        return application.project_session(project_id)
 
     @app.post(PREFIX + "/sessions")
     def create_session(body: SessionBody):

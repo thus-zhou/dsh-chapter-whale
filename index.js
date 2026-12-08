@@ -31,6 +31,7 @@ import {
   readSync,
   readdirSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
@@ -81,8 +82,8 @@ export const Config = Schema.object({
   ),
   upstreamTimeoutMs: Schema.natural().min(1_000).max(600_000).default(DEFAULT_UPSTREAM_TIMEOUT_MS),
   maxBodyBytes: Schema.natural().min(1_024).default(DEFAULT_MAX_BODY_BYTES),
-  agentV1: Schema.boolean().default(false).description(
-    '候选开关：注册对话式 Agent v1 语义工具（chapter_whale_run）。默认关闭，失败可回退旧工具。',
+  agentV1: Schema.boolean().default(true).description(
+    '对话式 Agent：在码章鲸面板里直接和 AI 对话，由 AI 建书、写章、排日更。关闭后回退旧版按钮式工具。',
   ),
 });
 
@@ -149,7 +150,7 @@ export function resolveConfig(config = {}) {
     stopOnDispose: config.stopOnDispose === true,
     upstreamTimeoutMs: Number(config.upstreamTimeoutMs) || DEFAULT_UPSTREAM_TIMEOUT_MS,
     maxBodyBytes: Number(config.maxBodyBytes) || DEFAULT_MAX_BODY_BYTES,
-    agentV1: config.agentV1 === true,
+    agentV1: config.agentV1 !== false,
   };
 }
 
@@ -588,7 +589,10 @@ async function probe(config, signal) {
         }
       }
     }
-    if (running && config.managed && body.release_id !== expectedManagerRelease()) {
+    // A manager started without the agent switch (older plugin build, or the
+    // switch was off) must be restarted once, or every agent call 404s.
+    const agentMissing = config.agentV1 && body?.agent_v1?.status === 'disabled';
+    if (running && config.managed && (body.release_id !== expectedManagerRelease() || agentMissing)) {
       return { running: false, backendAlive: true, upgradeRequired: true, health: body, hint,
         error: '旧版后端仍在运行；将核验活动任务后安全升级，尚未就绪。' };
     }
@@ -713,6 +717,7 @@ async function ensureStarted(config, signal) {
       fdOut = openSync(outPath, 'a');
       fdErr = openSync(errPath, 'a');
       const childEnv = managedEnvironment(config);
+      if (config.agentV1) childEnv.CW_AGENT_V1 = '1';
       if (config.agentAuthorToken) childEnv.CW_AUTHOR_TOKEN = config.agentAuthorToken;
       child = spawn(config.python, args, {
         cwd: config.rootDir,
@@ -1032,6 +1037,13 @@ async function forward(request, response, config, context, targetPath, search) {
   // at the proxy made every proxied workbench request look anonymous.
   const authorization = request.headers.authorization;
   if (typeof authorization === 'string' && authorization) headers.authorization = authorization;
+  // The panel itself is the author's UI (it already proved the plugin token at
+  // gate 3), so its agent calls carry the author token without ever exposing
+  // it to page script.  Model tools never reach this path: assertToolPath
+  // refuses /api/v1 for them.
+  const isAgentPath = context.segments[0] === 'api' && context.segments[1] === 'v1';
+  const agentToken = process.env.CW_AUTHOR_TOKEN || config.agentAuthorToken;
+  if (isAgentPath && agentToken && !headers.authorization) headers.authorization = `Bearer ${agentToken}`;
   const authorChannel = request.headers['x-author-channel'];
   if (typeof authorChannel === 'string' && authorChannel) headers['x-author-channel'] = authorChannel;
   // The manager refuses writes without its own marker. The marker is not a
@@ -1734,6 +1746,25 @@ async function requestApproval(ctx, exec, path) {
   }
 }
 
+/** Read or create the workspace's agent author token (owner-only file). */
+export function persistentAgentToken(rootDir) {
+  const file = join(rootDir, 'integration_data', '.agent-author-token');
+  try {
+    const value = readFileSync(file, 'utf8').trim();
+    if (/^[A-Za-z0-9_-]{32,128}$/.test(value)) return value;
+  } catch {
+    /* first run */
+  }
+  const value = randomBytes(32).toString('base64url');
+  try {
+    mkdirSync(join(rootDir, 'integration_data'), { recursive: true });
+    writeFileSync(file, `${value}\n`, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    /* read-only workspace: fall back to a per-process token */
+  }
+  return value;
+}
+
 /* -------------------------------------------------------------------- apply */
 
 export function apply(ctx, config = {}) {
@@ -1751,8 +1782,10 @@ export function apply(ctx, config = {}) {
   if (resolved.agentV1 && !process.env.CW_AUTHOR_TOKEN) {
     // The host and its spawned manager share this high-entropy value through
     // the child environment.  It is never registered as a model-visible tool
-    // argument or returned by an anonymous auth/session endpoint.
-    resolved.agentAuthorToken = randomBytes(32).toString('base64url');
+    // argument or returned by an anonymous auth/session endpoint.  It is kept
+    // in the workspace so a manager that outlives a DSH restart (it is
+    // detached on purpose) still accepts the next host's calls.
+    resolved.agentAuthorToken = persistentAgentToken(resolved.rootDir);
   }
   if (!resolved.agentV1) {
     ctx.effect(() => {

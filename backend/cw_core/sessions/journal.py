@@ -36,6 +36,11 @@ class SessionJournal:
         self.append("session.created", {"session": session}, session_id=session_id, book_id=book_id)
         return session
 
+    def session_by_label(self, label: str) -> Optional[Dict[str, Any]]:
+        row = self.db.one("SELECT session_id FROM sessions WHERE workspace_id=? AND label=?"
+                          " ORDER BY created_utc DESC LIMIT 1", (self.workspace_id, label))
+        return self.session(row["session_id"]) if row is not None else None
+
     def session(self, session_id: str) -> Dict[str, Any]:
         row = self.db.one("SELECT * FROM sessions WHERE session_id=?", (session_id,))
         if row is None:

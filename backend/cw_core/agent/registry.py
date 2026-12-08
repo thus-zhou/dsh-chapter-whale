@@ -47,6 +47,9 @@ class ToolRegistry:
             raise ValueError(f"duplicate tool id {tool.spec.id}")
         self._tools[tool.spec.id] = tool
 
+    def unregister(self, tool_id: str) -> bool:
+        return self._tools.pop(tool_id, None) is not None
+
     def get(self, tool_id: str) -> Tool:
         tool = self._tools.get(tool_id)
         if tool is None:

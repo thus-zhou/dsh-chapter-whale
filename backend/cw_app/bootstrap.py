@@ -62,6 +62,8 @@ class Application:
         host: Optional[HostCapabilities] = None,
         fanqie=None,
         host_policy: Optional[HostPolicy] = None,
+        auto_allow=None,
+        system_prompt: Optional[str] = None,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -76,7 +78,8 @@ class Application:
                                         authorizer=lambda **_: True)
         self.host = host or HostCapabilities()
         self.host_policy = host_policy or HostPolicy(allowedRoots=(str(self.root),))
-        self.policy = PolicyEngine(self.grants, self.approvals, self.clock, host_policy=self.host_policy)
+        self.policy = PolicyEngine(self.grants, self.approvals, self.clock, host_policy=self.host_policy,
+                                   auto_allow=auto_allow)
         self.prices = PriceBook(self.db, self.clock)
         self.ledger = UsageLedger(self.db, self.clock, self.prices)
         self.config = ConfigService(self.db, self.clock)
@@ -123,7 +126,8 @@ class Application:
         self.loop = AgentLoop(model=self.model, tools=self.tools, policy=self.policy, journal=self.journal,
                               store=self.store, clock=self.clock, ledger=self.ledger,
                               router=self._route, services=self.services,
-                              limits=LoopLimits(max_rounds=16, max_calls=32))
+                              limits=LoopLimits(max_rounds=16, max_calls=32),
+                              system_prompt=system_prompt)
         self._turn_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="chapterwhale-turn")
         # A new Application owns a freshly opened workspace: recover provider
         # attempts left by a previous process before any new reservation.
@@ -189,7 +193,57 @@ class Application:
                                 default_effort=config["defaultEffort"])
         return binding, effort["effective"], scene
 
+    # -- agent model settings ---------------------------------------------
+    def agent_settings(self) -> Dict[str, Any]:
+        """Model and thinking-effort choices for the chat window."""
+        from cw_core.models.routing import EFFORTS
+
+        try:
+            config = self.config.snapshot()
+        except NotFound:
+            config = {"defaultBinding": {"providerId": self.binding.provider_id,
+                                         "modelId": self.binding.model_id},
+                      "defaultEffort": "auto", "revision": 0}
+        try:
+            models = list(self.model.list_models())
+        except Exception:  # noqa: BLE001 - discovery is optional
+            models = []
+        current = dict(config.get("defaultBinding") or {})
+        known = {(m.get("providerId"), m.get("modelId")) for m in models}
+        if models and (current.get("providerId"), current.get("modelId")) not in known:
+            first = next((m for m in models if m.get("default")), models[0])
+            current = {"providerId": first.get("providerId"), "modelId": first.get("modelId")}
+        return {"models": models, "current": {**current, "effort": config.get("defaultEffort") or "auto"},
+                "efforts": list(EFFORTS), "revision": config.get("revision", 0)}
+
+    def update_agent_settings(self, *, provider_id: Optional[str] = None, model_id: Optional[str] = None,
+                              effort: Optional[str] = None) -> Dict[str, Any]:
+        diff: Dict[str, Any] = {}
+        if provider_id or model_id:
+            if not (provider_id and model_id):
+                raise Invalid("providerId and modelId must be set together")
+            known = {(m.get("providerId"), m.get("modelId")) for m in (self.model.list_models() or [])}
+            if known and (provider_id, model_id) not in known:
+                raise Invalid(f"model {provider_id}/{model_id} is not available")
+            diff["defaultBinding"] = {"providerId": provider_id, "modelId": model_id}
+        if effort is not None:
+            diff["defaultEffort"] = effort
+        if not diff:
+            return self.agent_settings()
+        revision = int(self.config.snapshot().get("revision", 0))
+        proposal = self.config.propose(diff=diff, expected_rev=revision, op_id=new_id("op"))
+        self.config.apply(proposal["proposalId"])
+        return self.agent_settings()
+
     # -- sessions and turns -----------------------------------------------
+    def project_session(self, project_id: str) -> Dict[str, Any]:
+        """The one main conversation of an engine book (created on first use)."""
+        project_id = str(project_id or "").strip()
+        if not project_id or len(project_id) > 64 or not all(ch.isalnum() or ch in "-_" for ch in project_id):
+            raise Invalid("invalid projectId")
+        label = f"project:{project_id}"
+        return self.journal.session_by_label(label) or self.journal.create_session(label=label)
+
     def create_session(self, *, book_id: Optional[str] = None, label: str = "") -> Dict[str, Any]:
         if book_id:
             self.open_book(book_id)

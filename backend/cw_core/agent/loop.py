@@ -47,7 +47,9 @@ class AgentLoop:
         router: Optional[Callable[[str], Tuple[Binding, str, str]]] = None,
         default_binding: Binding | None = None,
         services: Optional[Dict[str, Any]] = None,
+        system_prompt: Optional[str] = None,
     ) -> None:
+        self.system_prompt = system_prompt or SYSTEM_PROMPT
         self.model = model
         self.tools = tools
         self.policy = policy
@@ -159,8 +161,18 @@ class AgentLoop:
         history = ContextBuilder(self.journal, books=self.services.get("book_store")).build(run["sessionId"], book_id=run["bookId"])
         if history and history[-1]["role"] == "user" and history[-1]["content"].strip() == user_text.strip():
             history = history[:-1]
+        focus: List[Dict[str, Any]] = []
+        try:
+            label = str(self.journal.session(run["sessionId"]).get("label") or "")
+        except Exception:  # noqa: BLE001 - a missing label only drops the hint
+            label = ""
+        if label.startswith("project:") and label != "project:home":
+            focus.append({"role": "system", "content":
+                          f"[会话上下文] 这是作品 projectId={label[len('project:'):]} 的主对话；"
+                          "作者没有指明其他作品时，所有操作都针对这本书。"})
         messages: List[Dict[str, Any]] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": self.system_prompt},
+            *focus,
             *history,
             {"role": "user", "content": user_text},
         ]

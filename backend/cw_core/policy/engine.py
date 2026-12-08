@@ -75,7 +75,12 @@ def _scope_matches(grant_scope: Dict[str, Any], required: Dict[str, Any]) -> boo
 
 
 class PolicyEngine:
-    def __init__(self, grant_store, approvals, clock, host_policy=None) -> None:
+    def __init__(self, grant_store, approvals, clock, host_policy=None, auto_allow=None) -> None:
+        # Optional autopilot rule: a predicate over the tool contract that lets
+        # routine, reversible tools run without an approval round-trip.  It is
+        # consulted after host deny rules and explicit deny grants, and never
+        # for R3 (irreversible / host-wide) tools.
+        self.auto_allow = auto_allow
         self.grants = grant_store
         self.approvals = approvals
         self.clock = clock
@@ -121,6 +126,13 @@ class PolicyEngine:
 
         if tool.risk == 0:
             return Decision("allow", "", matched_rule="r0")
+        if self.auto_allow is not None and tool.risk < 3:
+            try:
+                auto = bool(self.auto_allow(tool))
+            except Exception:  # noqa: BLE001 - a faulty rule must fail closed
+                auto = False
+            if auto:
+                return Decision("allow", "", matched_rule="autopilot")
         if run_mode == "background":
             approval = self.approvals.request(
                 subject=subject, tool=tool, scope=scope, constraints=constraints or {}, run_id=run_id

@@ -16,15 +16,60 @@ from cw_core.errors import CapabilityUnavailable
 from cw_core.ports.model import ModelEvent, ModelRequest
 
 
+DEFAULT_PROVIDER = "dsh-gateway"
+DEFAULT_MODEL = "author-default"
+
+
+def _model_ids(provider: Dict[str, Any]) -> List[str]:
+    out: List[str] = []
+    for item in provider.get("models") or []:
+        value = item.get("id") if isinstance(item, dict) else item
+        if isinstance(value, str) and value.strip() and value not in out:
+            out.append(value.strip())
+    return out
+
+
 class GatewayModelPort:
-    """Adapt gateway responses to native tool and normalized usage events."""
+    """Adapt gateway responses to native tool and normalized usage events.
+
+    ``gateway`` may be a gateway instance or a zero-argument factory.  With a
+    factory every model call reads the author's current model settings, so a
+    model configured after the service started is used immediately instead of
+    failing with "missing model or key" until a restart.
+    """
+
+    provider_id = DEFAULT_PROVIDER
+    model_id = DEFAULT_MODEL
 
     def __init__(self, gateway, role: str = "B") -> None:
-        self.gateway = gateway
+        self._gateway = gateway
         self.role = role
 
+    @property
+    def gateway(self):
+        return self._gateway() if callable(self._gateway) and not hasattr(self._gateway, "invoke_sync") \
+            else self._gateway
+
     def list_models(self) -> List[Dict[str, Any]]:
-        return [{"providerId": "dsh-gateway", "modelId": "author-default"}]
+        gateway = self.gateway
+        config = getattr(gateway, "config", None)
+        config = config if isinstance(config, dict) else {}
+        default = config.get("default_binding") or {}
+        current = str(default.get("model_id") or (config.get("model") if isinstance(config, dict) else "") or "")
+        label = f"跟随写作设置（{current}）" if current else "跟随写作设置"
+        models: List[Dict[str, Any]] = [{"providerId": DEFAULT_PROVIDER, "modelId": DEFAULT_MODEL,
+                                         "displayName": label, "default": True}]
+        providers = config.get("providers") if isinstance(config, dict) else None
+        for provider_id, provider in (providers or {}).items():
+            if not isinstance(provider, dict) or provider.get("enabled") is False:
+                continue
+            if provider.get("protocol") in ("free_pool", "ofm_standalone"):
+                continue
+            name = str(provider.get("name") or provider_id)
+            for model_id in _model_ids(provider):
+                models.append({"providerId": str(provider_id), "modelId": model_id,
+                               "displayName": model_id, "providerName": name})
+        return models
 
     def capabilities(self, binding) -> Dict[str, Any]:
         return {"toolMode": "native", "efforts": ["auto", "off", "low", "medium", "high", "max"],
@@ -36,6 +81,20 @@ class GatewayModelPort:
         if not op_id:
             yield ModelEvent("error", error="logical_call_id or attempt_id is required")
             return
+        try:
+            gateway = self.gateway
+        except Exception as exc:  # noqa: BLE001 - config errors become a typed event
+            yield ModelEvent("error", error=f"模型设置无法读取：{exc}")
+            return
+        binding = getattr(request, "binding", None)
+        override = None
+        config = getattr(gateway, "config", None)
+        providers = config.get("providers") if isinstance(config, dict) else None
+        providers = providers if isinstance(providers, dict) else {}
+        # Only a provider that exists in the author's model settings is a real
+        # choice; the kernel's placeholder bindings mean "follow the settings".
+        if binding is not None and binding.model_id and binding.provider_id in providers:
+            override = {"provider_id": binding.provider_id, "model_id": binding.model_id}
         params = {
             "op_id": op_id,
             "logical_call_id": request.logical_call_id,
@@ -49,12 +108,14 @@ class GatewayModelPort:
             "metadata": dict(request.metadata or {}),
             "external_ledger_owner": request.attempt_id or op_id,
         }
+        if override is not None:
+            params["override_binding"] = override
         try:
             if request.tools:
-                response = self.gateway.invoke_with_tools_sync(
+                response = gateway.invoke_with_tools_sync(
                     self.role, request.messages, tools=request.tools, **params)
             else:
-                response = self.gateway.invoke_sync(self.role, request.messages, return_response=True, **params)
+                response = gateway.invoke_sync(self.role, request.messages, return_response=True, **params)
         except Exception as exc:  # noqa: BLE001 - mapped to a typed event
             yield ModelEvent("error", error=str(exc))
             return
@@ -96,7 +157,8 @@ def enabled() -> bool:
     return os.environ.get("CW_AGENT_V1", "").strip().lower() in ("1", "true", "yes")
 
 
-def mount(app, *, workspace: Path, db_path: Optional[Path] = None, gateway=None) -> Any:
+def mount(app, *, workspace: Path, db_path: Optional[Path] = None, gateway=None,
+          engine_url: Optional[str] = None) -> Any:
     from cw_adapters.api.server import create_app
     from cw_app.bootstrap import Application
 
@@ -105,7 +167,19 @@ def mount(app, *, workspace: Path, db_path: Optional[Path] = None, gateway=None)
         raise RuntimeError("CW_AUTHOR_TOKEN is required when CW_AGENT_V1 is enabled")
     if gateway is None:
         raise CapabilityUnavailable("Agent v1 requires a connected model gateway")
-    application = Application(workspace, model=GatewayModelPort(gateway))
+    kwargs: Dict[str, Any] = {}
+    if engine_url:
+        from cw_adapters.novel_engine import ENGINE_SYSTEM_PROMPT, autopilot_allows
+        from cw_core.ports.host import HostPolicy
+
+        # R3 (publish to a platform, host commands) is allowed to *ask*: each
+        # call still needs one explicit author approval in the chat window.
+        kwargs.update(auto_allow=autopilot_allows, system_prompt=ENGINE_SYSTEM_PROMPT,
+                      host_policy=HostPolicy(maxRisk=3, allowedRoots=(str(Path(workspace).resolve()),)))
+    application = Application(workspace, model=GatewayModelPort(gateway), **kwargs)
+    if engine_url:
+        from cw_adapters.novel_engine import EngineClient, register_novel_engine_tools
+        application.engine = register_novel_engine_tools(application.tools, EngineClient(engine_url))
     sub = create_app(application, author_token=token, prefix="")
     app.mount("/api/v1", sub)
     try:

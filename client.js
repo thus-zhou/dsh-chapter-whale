@@ -4110,6 +4110,236 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               e(Button, { onClick: () => props.navigate('outline'), disabled: !(props.overview.projects || []).length }, '进入大纲与规划')));
         }
 
+        // BEGIN AGENT CHAT
+        /* The book's main conversation with the Agent (v1).  One session per
+           book; the agent dispatches engine work as background sub-tasks,
+           shown by AgentTasks.  Styling lives in the atelier CSS (cw-agent-*). */
+        const AGENT_ACTIVE_RUN = ['queued', 'running', 'awaiting_approval'];
+        const AGENT_ACTIVE_TASK = ['queued', 'running', 'pending', 'starting', 'awaiting_login'];
+        const AGENT_EFFORTS = [
+          { value: 'low', label: '快速' },
+          { value: 'auto', label: '标准' },
+          { value: 'high', label: '深度' },
+          { value: 'max', label: '极致' },
+        ];
+
+        function agentErrorText(error) {
+          if (error && error.status === 404) return '对话 Agent 尚未启动：请在插件设置中开启「对话式 Agent」后重启 DSH。';
+          return String((error && error.message) || error || '请求失败');
+        }
+
+        function useAgentSession(project) {
+          const [state, setState] = React.useState({ sessionId: null, error: null });
+          // Without a book the conversation still works (e.g. "start a new book").
+          const key = project ? project.id : 'home';
+          React.useEffect(() => {
+            let alive = true;
+            setState({ sessionId: null, error: null });
+            api(`/v1/projects/${encodeURIComponent(key)}/session`, { method: 'POST', body: {} })
+              .then((session) => { if (alive) setState({ sessionId: session.sessionId, error: null }); })
+              .catch((error) => { if (alive) setState({ sessionId: null, error: agentErrorText(error) }); });
+            return () => { alive = false; };
+          }, [key]);
+          return state;
+        }
+
+        function AgentSettingsBar() {
+          const [settings, setSettings] = React.useState(null);
+          const [saving, setSaving] = React.useState(false);
+          React.useEffect(() => {
+            let alive = true;
+            api('/v1/settings/agent').then((data) => { if (alive) setSettings(data); }).catch(() => {});
+            return () => { alive = false; };
+          }, []);
+          if (!settings) return null;
+          const current = settings.current || {};
+          const models = settings.models || [];
+          const save = (patch) => {
+            setSaving(true);
+            api('/v1/settings/agent', { method: 'PUT', body: patch })
+              .then(setSettings).catch(() => {}).finally(() => setSaving(false));
+          };
+          const modelKey = `${current.providerId}::${current.modelId}`;
+          return e('div', { className: 'cw-agent-settings', 'aria-busy': saving },
+            e('select', {
+              className: 'nh-select cw-agent-model', 'aria-label': '对话模型', value: modelKey, disabled: saving,
+              onChange: (event) => {
+                const [providerId, modelId] = String(event.target.value).split('::');
+                save({ providerId, modelId });
+              },
+            }, models.map((m) => e('option', { key: `${m.providerId}::${m.modelId}`, value: `${m.providerId}::${m.modelId}` },
+              m.displayName || m.modelId))),
+            e('div', { className: 'cw-agent-effort', role: 'radiogroup', 'aria-label': '思考强度' },
+              AGENT_EFFORTS.map((item) => e('button', {
+                key: item.value, type: 'button', role: 'radio', disabled: saving,
+                'aria-checked': (current.effort || 'auto') === item.value,
+                className: `cw-agent-effort-step${(current.effort || 'auto') === item.value ? ' is-active' : ''}`,
+                onClick: () => save({ effort: item.value }),
+              }, item.label))));
+        }
+
+        function AgentApproval(props) {
+          const { approval, onDone } = props;
+          const [busy, setBusy] = React.useState(false);
+          const toast = useToast();
+          let preview = approval.preview;
+          try { preview = JSON.stringify(JSON.parse(approval.preview), null, 1); } catch { /* keep raw */ }
+          const decide = (decision) => {
+            setBusy(true);
+            api(`/v1/approvals/${encodeURIComponent(approval.approvalId)}/decision`, {
+              method: 'POST', body: { decision, scopeChoice: 'once' },
+            }).then(() => onDone && onDone())
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setBusy(false));
+          };
+          return e('div', { className: 'cw-agent-approval', role: 'alert' },
+            e('strong', null, approval.destination === 'novel.publish' ? '需要你确认：发布到番茄'
+              : approval.destination === 'novel.schedule_daily_publish' ? '需要你确认：开启自动发布的日更'
+                : `需要你确认：${approval.destination}`),
+            e('pre', { className: 'cw-agent-approval-preview' }, String(preview || '')),
+            e('div', { className: 'nh-row cw-agent-approval-actions' },
+              e(Button, { size: 'sm', kind: 'primary', busy, onClick: () => decide('allow') }, '确认执行'),
+              e(Button, { size: 'sm', kind: 'ghost', disabled: busy, onClick: () => decide('deny') }, '不要执行')));
+        }
+
+        function AgentChat(props) {
+          const { project, onChanged } = props;
+          const toast = useToast();
+          const session = useAgentSession(project);
+          const [input, setInput] = React.useState('');
+          const [sending, setSending] = React.useState(false);
+          const [pending, setPending] = React.useState(null);
+          const [snap, setSnap] = React.useState(null);
+          const streamRef = React.useRef(null);
+          const runStatus = snap && snap.run ? snap.run.status : null;
+          const busy = sending || AGENT_ACTIVE_RUN.includes(runStatus);
+
+          const reload = React.useCallback(() => {
+            if (!session.sessionId) return Promise.resolve(null);
+            return api(`/v1/sessions/${encodeURIComponent(session.sessionId)}/snapshot`)
+              .then((data) => { setSnap(data); return data; })
+              .catch(() => null);
+          }, [session.sessionId]);
+
+          React.useEffect(() => { setSnap(null); reload(); }, [reload]);
+          React.useEffect(() => {
+            if (!AGENT_ACTIVE_RUN.includes(runStatus) && !sending) return undefined;
+            const timer = setInterval(() => { reload(); }, 1200);
+            return () => clearInterval(timer);
+          }, [runStatus, sending, reload]);
+          const wasBusy = React.useRef(false);
+          React.useEffect(() => {
+            if (wasBusy.current && !busy && onChanged) onChanged();
+            wasBusy.current = busy;
+          }, [busy]);
+          const messages = (snap && snap.messages) || [];
+          React.useEffect(() => {
+            const el = streamRef.current;
+            if (el) el.scrollTop = el.scrollHeight;
+          }, [messages.length, pending, runStatus]);
+
+          const send = async (raw) => {
+            const text = String(raw || '').trim();
+            if (!text || !session.sessionId || busy) return;
+            setInput('');
+            setSending(true);
+            setPending(text);
+            try {
+              await api(`/v1/sessions/${encodeURIComponent(session.sessionId)}/turns`, {
+                method: 'POST',
+                body: { text, clientMessageId: `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}` },
+              });
+              await reload();
+            } catch (error) {
+              toast.push(agentErrorText(error), 'err');
+              setInput(text);
+            } finally {
+              setSending(false);
+              setPending(null);
+            }
+          };
+
+          const suggestions = [
+            '帮我看看这本书现在写到哪了，接下来该做什么',
+            '按大纲续写下一章',
+            '帮我安排每天早上 8 点自动写一章',
+            '搜一下最近番茄同题材的热门套路，给我改进建议',
+          ];
+          const approvals = (snap && snap.approvals) || [];
+          return e('section', { className: 'cw-pane cw-chat-pane cw-agent-chat', 'aria-label': 'AI 对话' },
+            e('div', { className: 'cw-pane-head' },
+              e('div', { className: 'cw-pane-title' }, e(Icon, { name: 'spark', size: 15 }), e('h2', null, '码章鲸 AI')),
+              e(AgentSettingsBar)),
+            e('div', { className: 'cw-chat-stream cw-agent-stream', ref: streamRef, 'aria-live': 'polite' },
+              session.error ? e('div', { className: 'cw-agent-error' }, session.error) : null,
+              messages.length === 0 && !pending
+                ? e('div', { className: 'cw-chat-welcome' },
+                    e('h3', null, project ? `正在创作《${project.title}》` : '想写一本什么样的书？'),
+                    e('p', null, '直接说你想要什么：写章、改大纲、排日更、查资料、发番茄……我会自己安排好，后台任务的进度在右侧。'),
+                    e('div', { className: 'cw-quick-prompts' }, suggestions.map((text) => e('button', {
+                      key: text, type: 'button', className: 'cw-prompt-chip', disabled: busy || !session.sessionId,
+                      onClick: () => send(text),
+                    }, text))))
+                : messages.map((msg) => e('div', { key: msg.messageId, className: `cw-msg cw-msg-${msg.role === 'user' ? 'user' : 'assistant'}` },
+                    e('div', { className: 'cw-msg-role' }, msg.role === 'user' ? '你' : '码章鲸'),
+                    e('div', { className: 'cw-msg-body' }, msg.text))),
+              pending ? e('div', { className: 'cw-msg cw-msg-user is-pending' },
+                e('div', { className: 'cw-msg-role' }, '你'), e('div', { className: 'cw-msg-body' }, pending)) : null,
+              AGENT_ACTIVE_RUN.includes(runStatus) && runStatus !== 'awaiting_approval'
+                ? e('div', { className: 'cw-agent-thinking', role: 'status' }, e('span', { className: 'cw-agent-thinking-dot' }), '正在思考和安排…')
+                : null,
+              runStatus === 'failed' ? e('div', { className: 'cw-agent-error' }, '这一轮没有完成，可以换个说法再试，或检查模型设置。') : null,
+              approvals.filter((a) => a.status === 'pending').map((approval) => e(AgentApproval, {
+                key: approval.approvalId, approval, onDone: reload,
+              }))),
+            e('form', {
+              className: 'cw-chat-composer',
+              onSubmit: (event) => { event.preventDefault(); send(input); },
+            },
+              e('textarea', {
+                className: 'cw-chat-input', rows: 3, value: input,
+                placeholder: '比如：“新开一本都市修仙，先写三章给我看”',
+                disabled: !session.sessionId,
+                onChange: (event) => setInput(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    send(input);
+                  }
+                },
+              }),
+              e('div', { className: 'cw-chat-composer-foot' },
+                e('span', { className: 'nh-muted' }, 'Enter 发送 · Shift+Enter 换行'),
+                e(Button, { kind: 'primary', size: 'sm', type: 'submit', busy, disabled: !input.trim() || !session.sessionId }, busy ? '处理中…' : '发送'))));
+        }
+
+        function AgentTasks(props) {
+          const { project } = props;
+          const tasks = usePoll(
+            () => (project ? api(`/v1/tasks?projectId=${encodeURIComponent(project.id)}`).catch(() => ({ tasks: [] })) : Promise.resolve({ tasks: [] })),
+            [project && project.id],
+            3000,
+          );
+          const rows = ((tasks.data && tasks.data.tasks) || []).slice(0, 8);
+          const active = rows.filter((task) => AGENT_ACTIVE_TASK.includes(task.status));
+          return e('section', { className: 'cw-pane cw-agent-tasks', 'aria-label': '子任务进度' },
+            e('div', { className: 'cw-pane-head' },
+              e('div', { className: 'cw-pane-title' }, e('h2', null, '子任务'),
+                e('span', { className: 'nh-badge', 'data-tone': active.length ? 'warn' : 'ok' }, active.length ? `${active.length} 项进行中` : '空闲'))),
+            rows.length === 0
+              ? e('p', { className: 'nh-muted cw-agent-tasks-empty' }, '还没有任务。你在左边说一句，AI 会把写章、审查等工作派到这里执行。')
+              : e('ol', { className: 'cw-agent-task-list' }, rows.map((task) => {
+                const pct = Math.max(0, Math.min(100, Number(task.percent) || (task.status === 'success' ? 100 : 0)));
+                return e('li', { key: task.taskId, className: 'cw-agent-task', 'data-status': task.status },
+                  e('div', { className: 'cw-agent-task-head' },
+                    e('strong', null, task.label + (task.chapter ? ` · 第 ${task.chapter} 章` : '')),
+                    e('span', { className: 'cw-agent-task-state' }, task.stageLabel || task.status)),
+                  e('div', { className: 'cw-agent-task-bar', role: 'progressbar', 'aria-valuenow': pct, 'aria-valuemin': 0, 'aria-valuemax': 100 },
+                    e('span', { className: 'cw-agent-task-fill', style: { width: `${pct}%` } })),
+                  task.error ? e('div', { className: 'cw-agent-task-error' }, task.error) : null);
+              })));
+        }
+        // END AGENT CHAT
         function DashboardPage(props) {
           const { overview } = props;
           const toast = useToast();
@@ -4124,9 +4354,6 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const rev = project && project.chapters_revision ? project.chapters_revision : 0;
 
           const [selectedCh, setSelectedCh] = React.useState(0);
-          const [chatInput, setChatInput] = React.useState('');
-          const [chatSending, setChatSending] = React.useState(false);
-          const [localTurns, setLocalTurns] = React.useState([]);
 
           const chapters = usePoll(() => project ? api(`/projects/${project.id}/chapters`) : Promise.resolve({ chapters: [] }), [project && project.id, rev, isRunning], isRunning ? LIVE_POLL_MS : POLL_MS);
           const rows = [...((chapters.data && chapters.data.chapters) || [])].sort((a, b) => Number(b.id) - Number(a.id));
@@ -4135,12 +4362,6 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const current = rows.find(row => Number(row.id) === Number(chapter));
           const body = usePoll(() => project && current ? api(`/projects/${project.id}/chapters/${chapter}`) : Promise.resolve(null), [project && project.id, chapter, Boolean(current), rev], isRunning ? LIVE_POLL_MS : 0);
           const flow = usePoll(() => project ? api(`/projects/${project.id}/workflow`) : Promise.resolve(null), [project && project.id, rev], POLL_MS);
-          const chiefChat = usePoll(
-            () => (project ? Promise.resolve(api(`/projects/${project.id}/chief/messages`)).catch(() => ({ events: [] })) : Promise.resolve({ events: [] })),
-            [project && project.id],
-            isRunning ? LIVE_POLL_MS : 0,
-          );
-
           const savedBody = body.data && Number(body.data.id) === Number(chapter) ? body.data : null;
           const words = savedBody ? Number(savedBody.words) : current ? Number(current.words) : null;
           const wordTarget = Number(job && (job.effective_quota || {}).word_count || job && job.word_count || props.studio.wordCount) || 3500;
@@ -4148,84 +4369,12 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const rawParagraphs = paragraphText.split(/\n+/).map(text => text.trim()).filter(Boolean);
           const paragraphs = (rawParagraphs[0] && /^#{1,6}\s+/.test(rawParagraphs[0]) ? rawParagraphs.slice(1) : rawParagraphs).slice(0, 18);
 
-          const serverEvents = Array.isArray(chiefChat.data?.events) ? chiefChat.data.events : [];
-          const messages = [
-            ...serverEvents.filter(ev => ev && (ev.summary || ev.text)).map((ev, idx) => ({
-              id: ev.event_id || ev.seq || `srv-${idx}`,
-              role: (ev.role || ev.sender_role) === 'author' ? 'user' : 'assistant',
-              text: String(ev.summary || ev.text || ''),
-            })),
-            ...localTurns,
-          ];
-
           const stageNames = ['规划', '初稿', '润色', '审查', '交付'];
           const streamPct = stage.complete ? 100 : stage.active ? 42 : 0;
 
-          const sendWritingPrompt = async (rawPrompt, actionHint) => {
-            const text = String(rawPrompt || '').trim();
-            if (!text || !project || chatSending) return;
-            setChatInput('');
-            setChatSending(true);
-            const userMsgId = `u-${Date.now()}`;
-            setLocalTurns(prev => [...prev, { id: userMsgId, role: 'user', text }]);
-            try {
-              await api(`/projects/${project.id}/chief/messages`, {
-                method: 'POST',
-                body: { sender_role: 'author', summary: text, channel: 'chief_chat', kind: 'message' },
-              }).catch(() => null);
-
-              let reply = '';
-              if (actionHint === 'generate' || /续写|写下一章|生成新章|开写/.test(text)) {
-                await api(`/projects/${project.id}/generate`, {
-                  method: 'POST',
-                  body: { count: 1, word_count: wordTarget, max_revisions: Number(props.studio.maxRevisions) || 1 },
-                });
-                reply = `已提交「续写下一章」创作任务（目标 ${wordTarget} 字），生成结果将实时同步至右侧稿纸。`;
-              } else if ((actionHint === 'polish' || /润色|文笔|精修/.test(text)) && current) {
-                await api(`/projects/${project.id}/chapters/${chapter}/polish`, {
-                  method: 'POST',
-                  body: { instruction: text },
-                });
-                reply = `已对《${current.title || `第 ${chapter} 章`}》提交 AI 润色，完成后可在右侧对比修订。`;
-              } else if ((actionHint === 'review' || /审查|检查|质检|漏洞/.test(text)) && current) {
-                await api(`/projects/${project.id}/chapters/${chapter}/review`, {
-                  method: 'POST',
-                  body: {},
-                });
-                reply = `已对《${current.title || `第 ${chapter} 章`}》发起质量与连续性审查。`;
-              } else {
-                const res = await api(`/projects/${project.id}/chief/directives`, {
-                  method: 'POST',
-                  body: { title: text.slice(0, 24), instruction: text, autonomy: 'step_confirm' },
-                }).catch(() => null);
-                reply = res ? '已记录创作指令并接入 AI 主编流程，你可以继续补充要求，或点击右侧「精修编辑」直接调整正文。' : '已发送指令。';
-              }
-              setLocalTurns(prev => [...prev, { id: `a-${Date.now()}`, role: 'assistant', text: reply }]);
-              props.refreshOverview?.();
-              chapters.reload?.(true);
-            } catch (error) {
-              const errMsg = `执行失败：${error.message}`;
-              setLocalTurns(prev => [...prev, { id: `e-${Date.now()}`, role: 'assistant', text: errMsg, error: true }]);
-              toast.push(errMsg, 'err');
-            } finally {
-              setChatSending(false);
-            }
-          };
-
-          const quickPrompts = [
-            { label: '续写下一章', hint: 'generate', prompt: '按当前大纲与文风续写下一章' },
-            ...(current ? [
-              { label: '润色当前章', hint: 'polish', prompt: `润色第 ${chapter} 章的文笔节奏与感官细节` },
-              { label: '审查连续性', hint: 'review', prompt: `审查第 ${chapter} 章的设定一致性与剧情张力` },
-            ] : []),
-            { label: '查看大纲设定', hint: 'outline', prompt: '' },
-          ];
-
           return e('div', { className: 'nh-page cw-dashboard', 'data-running': stage.active, 'data-tone': work.tone },
-            !project ? e(Card, { title: '欢迎使用码章鲸', hint: '先创建或选择一部小说作品，即可开始 AI 对话写作' },
-              e('div', { className: 'nh-row', style: { gap: 10, flexWrap: 'wrap' } },
-                e(Button, { kind: 'primary', icon: 'plus', onClick: () => props.openNewBook && props.openNewBook() }, '新建小说作品'),
-                e(Button, { onClick: () => props.navigate('ai') }, '配置 AI 模型'))) : null,
+            !project ? e('div', { className: 'cw-ai-workspace cw-agent-home' },
+                e(AgentChat, { project: null, onChanged: () => props.refreshOverview?.() })) : null,
             humanPendingRows.length ? e('div', { className: 'cw-review-banner' },
               e('div', null,
                 e('strong', null, `有 ${humanPendingRows.length} 章待人工复核`),
@@ -4242,61 +4391,9 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               e('div', { className: 'nh-col', style: { gap: 8, marginTop: 6 } },
                 globalOps.map(op => e(TaskProgressBar, { key: op.id, op })))) : null,
             project ? e('div', { className: 'cw-ai-workspace' },
-              e('section', { className: 'cw-pane cw-chat-pane', 'aria-label': 'AI 对话写小说' },
-                e('div', { className: 'cw-pane-head' },
-                  e('div', { className: 'cw-pane-title' },
-                    e(Icon, { name: 'spark', size: 15 }),
-                    e('h2', null, 'AI 写作助手')),
-                  e('div', { className: 'nh-row', style: { gap: 6 } },
-                    e('span', { className: 'nh-badge', 'data-tone': overview.ai?.configured ? 'ok' : 'warn' }, overview.ai?.configured ? '模型已连接' : '未配置模型'),
-                    !overview.ai?.configured ? e(Button, { size: 'sm', kind: 'ghost', onClick: () => props.navigate('ai') }, '去配置') : null)),
-                e('div', { className: 'cw-chat-stream' },
-                  messages.length === 0
-                    ? e('div', { className: 'cw-chat-welcome' },
-                        e('h3', null, `正在创作《${project.title}》`),
-                        e('p', null, '直接告诉我你想写什么剧情、修改哪一段、或要求润色与审查，我会结合大纲和记忆库协同完成。'),
-                        e('div', { className: 'cw-quick-prompts' },
-                          quickPrompts.map((item) => e('button', {
-                            key: item.label,
-                            type: 'button',
-                            className: 'cw-prompt-chip',
-                            onClick: () => item.hint === 'outline' ? props.navigate('outline') : sendWritingPrompt(item.prompt, item.hint),
-                          }, item.label))))
-                    : messages.map((msg) => e('div', { key: msg.id, className: `cw-msg cw-msg-${msg.role}${msg.error ? ' is-error' : ''}` },
-                        e('div', { className: 'cw-msg-role' }, msg.role === 'user' ? '作者' : '码章鲸 AI'),
-                        e('div', { className: 'cw-msg-body' }, msg.text)))),
-                messages.length > 0 ? e('div', { className: 'cw-quick-bar' },
-                  quickPrompts.slice(0, 3).map((item) => e('button', {
-                    key: item.label,
-                    type: 'button',
-                    className: 'cw-prompt-chip is-compact',
-                    disabled: chatSending,
-                    onClick: () => sendWritingPrompt(item.prompt, item.hint),
-                  }, item.label))) : null,
-                e('form', {
-                  className: 'cw-chat-composer',
-                  onSubmit: (event) => {
-                    event.preventDefault();
-                    sendWritingPrompt(chatInput);
-                  },
-                },
-                  e('textarea', {
-                    className: 'cw-chat-input',
-                    rows: 3,
-                    value: chatInput,
-                    placeholder: '输入写作要求，例如：“把第 2 章开头的压迫感再加重一些，并续写下一段”…',
-                    disabled: chatSending,
-                    onChange: (event) => setChatInput(event.target.value),
-                    onKeyDown: (event) => {
-                      if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                        event.preventDefault();
-                        sendWritingPrompt(chatInput);
-                      }
-                    },
-                  }),
-                  e('div', { className: 'cw-chat-composer-foot' },
-                    e('span', { className: 'nh-muted' }, 'Enter 发送 · Shift+Enter 换行'),
-                    e(Button, { kind: 'primary', size: 'sm', type: 'submit', busy: chatSending, disabled: !chatInput.trim() }, chatSending ? '执行中…' : '发送指令')))),
+              e(AgentChat, { project, onChanged: () => { props.refreshOverview?.(); chapters.reload?.(true); } }),
+              e('div', { className: 'cw-agent-side' },
+              e(AgentTasks, { project }),
               e('section', { className: 'cw-pane cw-manuscript-pane', 'aria-label': '正文画布' },
                 e('div', { className: 'cw-pane-head' },
                   e('div', { className: 'cw-pane-title' },
@@ -4328,13 +4425,13 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                         body.error ? e('p', null, '正文读取失败，请刷新重试。') : !savedBody ? e(Skeleton, { height: 120 }) : paragraphs.map((text, index) => e('p', { key: index }, text)))
                     : e('div', { className: 'cw-reader-empty' },
                         e('p', null, '当前还没有已保存的章节'),
-                        e('span', null, '在左侧与 AI 对话，或点击「续写下一章」开始创作。'))),
+                        e('span', null, '在左侧告诉 AI 你想写什么，它会自己安排。'))),
                 e('div', { className: 'cw-manuscript-footer' },
                   e('span', null, `${rows.length} 章已保存 · 目标 ${num(wordTarget)} 字/章`),
                   e('div', { className: 'nh-row', style: { gap: 12 } },
                     e('button', { type: 'button', className: 'nh-link', onClick: () => props.navigate('outline') }, '大纲与约定'),
                     e('button', { type: 'button', className: 'nh-link', onClick: () => props.navigate('memory') }, '设定记忆'),
-                    e('button', { type: 'button', className: 'nh-link', onClick: () => props.navigate('jobs') }, '自动日更'))))) : null);
+                    e('button', { type: 'button', className: 'nh-link', onClick: () => props.navigate('jobs') }, '自动日更')))))) : null);
         }
 
 

@@ -1,0 +1,466 @@
+"""Novel-engine tools: let the conversational agent drive the proven writing engine.
+
+The agent kernel (cw_core) is the "brain"; the existing manager service
+(integration/, webnovel-writer/, fanqie_auto_publish/) is the "hands".  These
+tools talk to that service over its loopback HTTP API instead of importing its
+internals, so the same tool set keeps working when the engine later runs inside
+a standalone desktop host.
+
+Every tool takes the engine's project id explicitly (``projectId``) and works on
+the author's real book library -- the same books the panel shows.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable, Dict, Optional
+
+from cw_core.agent.registry import Tool, ToolContext, ToolRegistry
+from cw_core.errors import CapabilityUnavailable, Conflict, CwError, Invalid, NotFound
+from cw_core.policy.engine import ToolSpec
+
+# Tools the agent may run on its own (autopilot).  Anything with an external,
+# irreversible effect (publishing to a platform, running host commands) still
+# needs one explicit author approval per call.
+AUTOPILOT_PREFIXES = ("novel.",)
+AUTOPILOT_TOOLS = frozenset({
+    "web.search", "web.fetch", "fs.list", "fs.read", "fs.stat", "fs.mkdir", "fs.write", "fs.copy",
+    "fs.move", "fs.trash", "doc.import", "doc.export", "model.list", "model.test", "cost.query",
+})
+# Kernel tools that operate on the kernel's own, separate book store.  In engine
+# mode they would show the model a second, empty library, so they are hidden.
+KERNEL_BOOK_TOOLS = (
+    "book.list_chapters", "chapter.create", "chapter.read", "chapter.draft", "chapter.commit",
+    "outline.read", "outline.commit", "memory.search", "memory.add", "quality.check", "jobs.create",
+    "publish.prepare", "publish.submit", "publish.reconcile", "readers.brief",
+)
+MAX_TEXT = 12000
+FINISHED = {"success", "failed", "cancelled", "interrupted", "completed"}
+
+
+def autopilot_allows(spec: ToolSpec) -> bool:
+    if spec.risk >= 3:
+        return False
+    return spec.id.startswith(AUTOPILOT_PREFIXES) or spec.id in AUTOPILOT_TOOLS
+
+
+class EngineError(CwError):
+    code = "engine_error"
+    status = 502
+
+
+class EngineClient:
+    """Tiny JSON client for the manager's loopback API."""
+
+    def __init__(self, base_url: str, *, timeout: float = 60.0,
+                 opener: Optional[Callable[..., Any]] = None) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self._open = opener or urllib.request.urlopen
+
+    def request(self, method: str, path: str, body: Any = None, *, query: Optional[Dict[str, Any]] = None) -> Any:
+        url = self.base_url + path
+        if query:
+            url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
+        headers = {"accept": "application/json"}
+        data = None
+        if method not in ("GET", "HEAD"):
+            headers["content-type"] = "application/json"
+            headers["x-novel-helper"] = "1"
+            data = json.dumps(body if body is not None else {}, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with self._open(request, timeout=self.timeout) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            detail = _error_detail(exc.read())
+            if exc.code == 404:
+                raise NotFound(detail or "not found") from None
+            if exc.code == 409:
+                raise Conflict(detail or "conflict") from None
+            if exc.code in (400, 422):
+                raise Invalid(detail or "invalid request") from None
+            raise EngineError(f"写作引擎返回 {exc.code}：{detail}") from None
+        except (urllib.error.URLError, OSError) as exc:
+            raise CapabilityUnavailable(f"写作引擎暂不可用：{exc}") from None
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return {"text": raw.decode("utf-8", "replace")}
+
+    def get(self, path: str, **query: Any) -> Any:
+        return self.request("GET", path, query=query or None)
+
+    def post(self, path: str, body: Any = None) -> Any:
+        return self.request("POST", path, body)
+
+    def put(self, path: str, body: Any = None) -> Any:
+        return self.request("PUT", path, body)
+
+
+def _error_detail(raw: bytes) -> str:
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return raw[:300].decode("utf-8", "replace")
+    if isinstance(payload, dict):
+        detail = payload.get("detail") or payload.get("message") or payload.get("code") or ""
+        if isinstance(detail, list):  # pydantic validation errors
+            detail = "；".join(str(item.get("msg") or item) for item in detail if item)
+        return str(detail)
+    return str(payload)[:300]
+
+
+def _pid(args: Dict[str, Any]) -> str:
+    value = str(args.get("projectId") or "").strip()
+    if not value or not all(ch.isalnum() or ch in "-_" for ch in value):
+        raise Invalid("projectId 必填：先调用 novel__list_books 找到作品 ID")
+    return urllib.parse.quote(value, safe="")
+
+
+def _clip(text: Any, limit: int = MAX_TEXT) -> str:
+    value = str(text or "")
+    if len(value) <= limit:
+        return value
+    return value[:limit] + f"\n…[已截断，共 {len(value)} 字]"
+
+
+def _summary_op(op: Dict[str, Any]) -> Dict[str, Any]:
+    keep = ("id", "kind", "status", "error", "progress", "created_at", "finished_at", "result", "chapter")
+    out = {key: op.get(key) for key in keep if op.get(key) not in (None, "", {})}
+    tail = str(op.get("log_tail") or "").strip()
+    if tail:
+        out["logTail"] = tail[-1500:]
+    return out
+
+
+class NovelEngineTools:
+    def __init__(self, client: EngineClient, *, poll_seconds: float = 2.0,
+                 sleep: Callable[[float], None] = time.sleep, monotonic: Callable[[], float] = time.monotonic) -> None:
+        self.client = client
+        self.poll_seconds = poll_seconds
+        self._sleep = sleep
+        self._now = monotonic
+
+    # -- helpers ---------------------------------------------------------
+    def _wait(self, op: Dict[str, Any], ctx: ToolContext, wait_seconds: float) -> Dict[str, Any]:
+        """Wait for an engine operation; return early (still running) at the budget."""
+        if not isinstance(op, dict) or not op.get("id"):
+            return {"operation": op}
+        deadline = self._now() + max(0.0, wait_seconds)
+        current = op
+        while str(current.get("status")) not in FINISHED and self._now() < deadline:
+            cancel = getattr(ctx, "cancel", None)
+            if cancel is not None and getattr(cancel, "cancelled", False):
+                break
+            self._sleep(self.poll_seconds)
+            current = self.client.get(f"/api/operations/{urllib.parse.quote(str(op['id']), safe='')}")
+        result = {"operation": _summary_op(current)}
+        status = str(current.get("status"))
+        if status not in FINISHED:
+            result["note"] = ("任务仍在后台运行，可稍后用 novel__operation_status 查询；"
+                              "不要重复提交同一任务。")
+        elif status != "success":
+            result["note"] = "任务没有成功，请根据 error/logTail 判断原因，修正后再试，不要原样重试。"
+        return result
+
+    def _dispatch(self, op: Dict[str, Any], ctx: ToolContext, args: Dict[str, Any], label: str) -> Dict[str, Any]:
+        """Hand work to a background sub-task; wait only when asked to."""
+        if args.get("wait"):
+            return self._wait(op, ctx, float(args.get("waitSeconds") or 1500))
+        out = {"task": _summary_op(op) if isinstance(op, dict) else op, "label": label,
+               "note": "已派给后台子任务执行，进度会显示在任务面板。后续步骤依赖它的结果时，"
+                       "用 novel__operation_status 加 waitSeconds 等它完成。"}
+        return out
+
+    def tasks(self, project_id: str = "", active: bool = False) -> Dict[str, Any]:
+        query = {"limit": 30}
+        if project_id:
+            query["project_id"] = project_id
+        if active:
+            query["active"] = "true"
+        rows = (self.client.get("/api/operations", **query) or {}).get("operations") or []
+        return {"tasks": [task_view(row) for row in rows]}
+
+    # -- library ---------------------------------------------------------
+    def list_books(self, args, ctx):
+        books = self.client.get("/api/projects")
+        return {"books": [{key: item.get(key) for key in (
+            "id", "title", "genre", "chapters", "words", "latest_chapter_id", "outline_count",
+            "ready", "error")} for item in (books or [])]}
+
+    def create_book(self, args, ctx):
+        title = str(args.get("title") or "").strip()
+        if not title:
+            raise Invalid("title 必填")
+        body = {"title": title, "genre": str(args.get("genre") or "玄幻"),
+                "outline": str(args.get("outline") or ""), "premise": str(args.get("premise") or "")}
+        return {"book": self.client.post("/api/projects/create", body)}
+
+    def book_status(self, args, ctx):
+        pid = _pid(args)
+        books = {item.get("id"): item for item in (self.client.get("/api/projects") or [])}
+        flow = self.client.get(f"/api/projects/{pid}/workflow")
+        chapters = self.client.get(f"/api/projects/{pid}/chapters")
+        rows = chapters.get("chapters") if isinstance(chapters, dict) else chapters
+        rows = rows or []
+        return {"book": books.get(urllib.parse.unquote(pid)), "workflow": flow,
+                "chapterCount": len(rows),
+                "recentChapters": [{key: row.get(key) for key in ("id", "title", "words", "status", "review")}
+                                   for row in rows[-10:]]}
+
+    def read_chapter(self, args, ctx):
+        pid = _pid(args)
+        number = int(args.get("chapter") or 0)
+        if number <= 0:
+            raise Invalid("chapter 必须是正整数")
+        data = self.client.get(f"/api/projects/{pid}/chapters/{number}")
+        text = data.get("content") if isinstance(data, dict) else ""
+        offset = max(0, int(args.get("offset") or 0))
+        out = {key: data.get(key) for key in ("title", "words", "status", "revision") if isinstance(data, dict)}
+        out["text"] = _clip(str(text or "")[offset:])
+        return out
+
+    def read_outline(self, args, ctx):
+        data = self.client.get(f"/api/projects/{_pid(args)}/outline")
+        return {"content": _clip(data.get("content"), 20000), "revision": data.get("revision"),
+                "editable": data.get("editable"), "files": data.get("files")}
+
+    def write_outline(self, args, ctx):
+        pid = _pid(args)
+        content = str(args.get("content") or "")
+        if not content.strip():
+            raise Invalid("content 不能为空")
+        current = self.client.get(f"/api/projects/{pid}/outline")
+        saved = self.client.put(f"/api/projects/{pid}/outline", {
+            "content": content, "project_id": urllib.parse.unquote(pid), "revision": current.get("revision")})
+        return {"saved": True, "revision": (saved or {}).get("revision")}
+
+    def read_settings(self, args, ctx):
+        return {"creative": self.client.get(f"/api/projects/{_pid(args)}/creative")}
+
+    def write_settings(self, args, ctx):
+        pid = _pid(args)
+        updates = args.get("brief")
+        if not isinstance(updates, dict) or not updates:
+            raise Invalid("brief 必须是非空对象，例如 {\"premise\": \"…\", \"style\": \"…\"}")
+        current = self.client.get(f"/api/projects/{pid}/creative")
+        brief = dict(current.get("brief") or {})
+        brief.update({str(k): str(v) for k, v in updates.items()})
+        saved = self.client.put(f"/api/projects/{pid}/creative",
+                                {"brief": brief, "revision": int(current.get("revision") or 0)})
+        return {"saved": True, "revision": (saved or {}).get("revision")}
+
+    # -- long-running engine work ----------------------------------------
+    def plan_chapters(self, args, ctx):
+        count = min(30, max(1, int(args.get("count") or 5)))
+        op = self.client.post(f"/api/projects/{_pid(args)}/plan", {"count": count})
+        return self._dispatch(op, ctx, args, f"规划后续 {count} 章细纲")
+
+    def write_chapters(self, args, ctx):
+        count = min(30, max(1, int(args.get("count") or 1)))
+        words = min(10000, max(500, int(args.get("wordCount") or 3500)))
+        body = {"count": count, "word_count": words,
+                "max_revisions": min(3, max(0, int(args.get("maxRevisions") if args.get("maxRevisions") is not None else 1)))}
+        if ctx.op_id:
+            key = "".join(ch for ch in ctx.op_id if ch.isalnum() or ch in "-_")[-64:]
+            if len(key) >= 8:
+                body["operation_key"] = key
+        op = self.client.post(f"/api/projects/{_pid(args)}/generate", body)
+        return self._dispatch(op, ctx, args, f"续写 {count} 章（每章约 {words} 字）")
+
+    def review_chapter(self, args, ctx):
+        number = int(args.get("chapter") or 0)
+        op = self.client.post(f"/api/projects/{_pid(args)}/chapters/{number}/review", {})
+        return self._dispatch(op, ctx, args, f"审查第 {number} 章")
+
+    def polish_chapter(self, args, ctx):
+        number = int(args.get("chapter") or 0)
+        op = self.client.post(f"/api/projects/{_pid(args)}/chapters/{number}/polish", {})
+        return self._dispatch(op, ctx, args, f"润色第 {number} 章")
+
+    def operation_status(self, args, ctx):
+        op_id = str(args.get("operationId") or "").strip()
+        if not op_id:
+            raise Invalid("operationId 必填")
+        op = self.client.get(f"/api/operations/{urllib.parse.quote(op_id, safe='')}")
+        return self._wait(op, ctx, float(args.get("waitSeconds") or 0))
+
+    # -- platform --------------------------------------------------------
+    def list_accounts(self, args, ctx):
+        return {"accounts": self.client.get("/api/accounts"), "jobs": self.client.get("/api/jobs")}
+
+    def fanqie_login(self, args, ctx):
+        name = str(args.get("account") or "default").strip()
+        return {"login": self.client.post("/api/accounts/login", {"name": name}),
+                "note": "已在电脑上打开番茄登录窗口，请作者扫码；扫码后再调用 novel__list_accounts 确认。"}
+
+    def _publish_body(self, args) -> Dict[str, Any]:
+        return {"project_id": urllib.parse.unquote(_pid(args)),
+                "account": str(args.get("account") or "").strip(),
+                "book": str(args.get("platformBook") or "").strip(),
+                "count": min(50, max(1, int(args.get("count") or 1))), "ai_used": True}
+
+    def publish_preview(self, args, ctx):
+        return {"preview": self.client.post("/api/publish/preview", self._publish_body(args)),
+                "note": "这是发布前预检，没有发出任何章节。"}
+
+    def publish(self, args, ctx):
+        body = self._publish_body(args)
+        preview = self.client.post("/api/publish/preview", body)
+        if isinstance(preview, dict) and preview.get("revision"):
+            body["preview_revision"] = preview["revision"]
+        op = self.client.post("/api/publish", body)
+        return self._wait(op, ctx, float(args.get("waitSeconds") or 900))
+
+    def _schedule(self, args, publication_mode: str):
+        pid = _pid(args)
+        books = {item.get("id"): item for item in (self.client.get("/api/projects") or [])}
+        book = books.get(urllib.parse.unquote(pid))
+        if not book:
+            raise NotFound("作品不存在")
+        times = args.get("dailyTimes") or [str(args.get("dailyTime") or "08:00")]
+        body = {"name": str(args.get("name") or f"{book.get('title')} 日更"),
+                "project": book.get("path"), "book": str(args.get("platformBook") or book.get("title")),
+                "account": str(args.get("account") or ""), "daily_times": [str(t) for t in times][:8],
+                "daily_time": str(times[0]), "timezone": str(args.get("timezone") or "Asia/Shanghai"),
+                "chapters_per_run": min(50, max(1, int(args.get("chaptersPerRun") or 1))),
+                "word_count": min(10000, max(500, int(args.get("wordCount") or 3500))),
+                "publication_mode": publication_mode}
+        return {"job": self.client.post("/api/jobs", body)}
+
+    def schedule_daily(self, args, ctx):
+        return self._schedule(args, "draft_only")
+
+    def schedule_daily_publish(self, args, ctx):
+        mode = str(args.get("publicationMode") or "publish_now")
+        if mode not in ("publish_now", "platform_scheduled"):
+            raise Invalid("publicationMode 只能是 publish_now 或 platform_scheduled")
+        return self._schedule(args, mode)
+
+
+TASK_LABELS = {"generate": "写章", "plan": "规划细纲", "review": "审查", "polish": "润色", "publish": "发布",
+               "daily": "日更", "stage": "分段写作", "ai_test": "模型测试", "login": "番茄登录"}
+
+
+def task_view(op: Dict[str, Any]) -> Dict[str, Any]:
+    """Stable, UI-friendly shape of one engine operation (a sub-agent task)."""
+    progress = op.get("progress") if isinstance(op.get("progress"), dict) else {}
+    kind = str(op.get("kind") or "")
+    return {"taskId": op.get("id"), "kind": kind, "label": TASK_LABELS.get(kind, kind),
+            "projectId": op.get("project_id"), "book": op.get("book"),
+            "status": op.get("status"), "percent": progress.get("percent"),
+            "stage": progress.get("stage"), "stageLabel": progress.get("label"),
+            "current": progress.get("current"), "total": progress.get("total"),
+            "chapter": progress.get("chapter") or op.get("chapter"),
+            "error": op.get("error") or None,
+            "createdAt": op.get("created_at"), "finishedAt": op.get("finished_at")}
+
+
+_DISPATCH = {"wait": {"type": "boolean", "description": "true 时等待完成再返回；默认 false，派给后台子任务"}}
+_PROJECT = {"projectId": {"type": "string", "description": "作品 ID（novel__list_books 返回的 id）"}}
+_WAIT = {"waitSeconds": {"type": "integer", "description": "最多等待秒数；超时任务会继续在后台运行"}}
+_PUBLISH = {**_PROJECT,
+            "account": {"type": "string", "description": "番茄账号名（novel__list_accounts）"},
+            "platformBook": {"type": "string", "description": "番茄作家后台里的书名"},
+            "count": {"type": "integer", "description": "发布章节数"}}
+_SCHEDULE = {**_PROJECT,
+             "name": {"type": "string"},
+             "dailyTimes": {"type": "array", "items": {"type": "string"}, "description": "每天运行时间，如 [\"08:00\"]"},
+             "timezone": {"type": "string"},
+             "chaptersPerRun": {"type": "integer"},
+             "wordCount": {"type": "integer"},
+             "account": {"type": "string"},
+             "platformBook": {"type": "string"}}
+
+
+def _spec(tool_id: str, risk: int, effect: str, description: str, properties: Dict[str, Any],
+          required=(), *, timeout_ms: int = 60000, idempotency: str = "pure") -> ToolSpec:
+    schema: Dict[str, Any] = {"type": "object", "properties": properties}
+    if required:
+        schema["required"] = list(required)
+    return ToolSpec(id=tool_id, version="1.0.0", risk=risk, effect=effect, idempotency=idempotency,
+                    timeout_ms=timeout_ms, scope_fields=(), description=description, input_schema=schema)
+
+
+def register_novel_engine_tools(registry: ToolRegistry, client: EngineClient, *,
+                                hide_kernel_book_tools: bool = True, **kwargs: Any) -> NovelEngineTools:
+    tools = NovelEngineTools(client, **kwargs)
+    if hide_kernel_book_tools and hasattr(registry, "unregister"):
+        for tool_id in KERNEL_BOOK_TOOLS:
+            registry.unregister(tool_id)
+    long_ms = 30 * 60 * 1000
+    entries = [
+        (_spec("novel.list_books", 0, "read", "列出作者的全部作品（书名、章节数、字数、作品 ID）", {}),
+         tools.list_books),
+        (_spec("novel.create_book", 1, "write_local", "新建作品：书名、题材、一句话梗概、可选初始大纲",
+               {"title": {"type": "string"}, "genre": {"type": "string", "description": "如 玄幻/都市/仙侠/悬疑"},
+                "premise": {"type": "string"}, "outline": {"type": "string", "description": "Markdown 大纲，可空"}},
+               ("title",), idempotency="operation_key"), tools.create_book),
+        (_spec("novel.book_status", 0, "read", "查看作品进度：工作流状态、章节数、最近章节", _PROJECT,
+               ("projectId",)), tools.book_status),
+        (_spec("novel.read_chapter", 0, "read", "读取某一章正文",
+               {**_PROJECT, "chapter": {"type": "integer"}, "offset": {"type": "integer"}},
+               ("projectId", "chapter")), tools.read_chapter),
+        (_spec("novel.read_outline", 0, "read", "读取作品大纲", _PROJECT, ("projectId",)), tools.read_outline),
+        (_spec("novel.write_outline", 1, "write_local", "整体改写作品大纲（Markdown，会自动备份旧版）",
+               {**_PROJECT, "content": {"type": "string"}}, ("projectId", "content"),
+               idempotency="operation_key"), tools.write_outline),
+        (_spec("novel.read_settings", 0, "read", "读取创作约定（梗概、主角、风格、禁忌等）", _PROJECT,
+               ("projectId",)), tools.read_settings),
+        (_spec("novel.write_settings", 1, "write_local", "更新创作约定中的若干字段",
+               {**_PROJECT, "brief": {"type": "object", "description": "要更新的字段，值为文本"}},
+               ("projectId", "brief"), idempotency="operation_key"), tools.write_settings),
+        (_spec("novel.plan_chapters", 2, "model_call", "让写作引擎按大纲规划接下来 N 章的细纲",
+               {**_PROJECT, "count": {"type": "integer"}, **_DISPATCH, **_WAIT}, ("projectId",), timeout_ms=long_ms,
+               idempotency="operation_key"), tools.plan_chapters),
+        (_spec("novel.write_chapters", 2, "model_call",
+               "派后台子任务用写作引擎续写 N 章（含初稿、润色、审查，写入正文）",
+               {**_PROJECT, "count": {"type": "integer"}, "wordCount": {"type": "integer"},
+                "maxRevisions": {"type": "integer"}, **_DISPATCH, **_WAIT}, ("projectId",), timeout_ms=long_ms,
+               idempotency="operation_key"), tools.write_chapters),
+        (_spec("novel.review_chapter", 2, "model_call", "对已写好的某一章做质量与连续性审查",
+               {**_PROJECT, "chapter": {"type": "integer"}, **_DISPATCH, **_WAIT}, ("projectId", "chapter"),
+               timeout_ms=long_ms, idempotency="operation_key"), tools.review_chapter),
+        (_spec("novel.polish_chapter", 2, "model_call", "润色已写好的某一章",
+               {**_PROJECT, "chapter": {"type": "integer"}, **_DISPATCH, **_WAIT}, ("projectId", "chapter"),
+               timeout_ms=long_ms, idempotency="operation_key"), tools.polish_chapter),
+        (_spec("novel.operation_status", 0, "read", "查询后台任务进度",
+               {"operationId": {"type": "string"}, **_WAIT}, ("operationId",), timeout_ms=long_ms),
+         tools.operation_status),
+        (_spec("novel.list_accounts", 0, "read", "列出已登录的番茄账号和已有日更计划", {}), tools.list_accounts),
+        (_spec("novel.fanqie_login", 2, "platform_read", "在作者电脑上打开番茄作家后台登录窗口（需作者扫码）",
+               {"account": {"type": "string", "description": "给这个账号起的名字"}}), tools.fanqie_login),
+        (_spec("novel.publish_preview", 1, "read", "番茄发布预检：核对目标书、待发章节，不会发出",
+               _PUBLISH, ("projectId", "account", "platformBook")), tools.publish_preview),
+        (_spec("novel.schedule_daily", 2, "write_local", "创建日更计划：每天定时自动写章，只存稿不发布",
+               _SCHEDULE, ("projectId",), idempotency="operation_key"), tools.schedule_daily),
+        (_spec("novel.publish", 3, "platform_write", "把已写好的章节真正发布到番茄（不可撤回，需作者确认）",
+               {**_PUBLISH, **_WAIT}, ("projectId", "account", "platformBook"), timeout_ms=long_ms,
+               idempotency="reconcile_required"), tools.publish),
+        (_spec("novel.schedule_daily_publish", 3, "platform_write",
+               "创建会自动发布到番茄的日更计划（需作者确认）",
+               {**_SCHEDULE, "publicationMode": {"type": "string", "enum": ["publish_now", "platform_scheduled"]}},
+               ("projectId", "account", "platformBook"), idempotency="operation_key"),
+         tools.schedule_daily_publish),
+    ]
+    for spec, handler in entries:
+        registry.register(Tool(spec, handler))
+    return tools
+
+
+ENGINE_SYSTEM_PROMPT = """你是「码章鲸」，一个专精网络小说创作与连载运营的 AI 助手，同时具备通用助手能力（联网搜索、读写文件、运行电脑工具）。
+作者只需要用一句话说出想法，你负责把事情全部办好：
+1. 主动推进，不要把选择题丢回给作者。信息不足时按网文常识和作者已有设定做出合理默认（题材、字数默认 3500 字/章、日更时间默认 08:00），做完再简短说明你的假设，作者不满意可以再改。
+2. 先用 novel__list_books 了解作者已有的作品；作者提到的书如果不存在就用 novel__create_book 新建，并补齐梗概、主角、风格等创作约定和至少前 10 章的大纲。
+3. 你是主编，具体活交给后台子任务：写章用 novel__write_chapters（引擎自带初稿、润色、审查），大纲不够时先 novel__plan_chapters，再用 novel__operation_status 加 waitSeconds 等规划完成后再写章。子任务进度会自动显示在作者右侧的任务面板，派发后告诉作者你派了哪些任务即可，不要自己在对话里写整章正文。
+4. 需要题材调研、热门套路、平台规则时用 web__search / web__fetch。
+5. 真正发布到番茄、运行系统命令属于不可撤回操作，系统会请作者确认；其余操作直接执行，不需要询问。
+6. 工具出错时读懂错误再调整，不要用相同参数重复失败的调用；不能声称未执行的操作已经完成。
+7. 回复用简短中文：先说结果，再列出做了什么、还在后台跑的任务和需要作者知道的事。"""
