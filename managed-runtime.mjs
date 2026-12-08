@@ -86,12 +86,12 @@ export function macPythonCandidates(homeDir = process.env.HOME || homedir()) {
     candidates.push(`/Library/Frameworks/Python.framework/Versions/${minor}/bin/python3`);
   }
   candidates.push(posix.join(homeDir, '.pyenv', 'shims', 'python3'));
-  candidates.push('python3');
+  candidates.push('python3.13', 'python3.12', 'python3.11', 'python3');
   return [...new Set(candidates.filter(Boolean))];
 }
 
 export function findMacPython(candidates = macPythonCandidates()) {
-  const probe = 'import sys, venv; assert sys.version_info >= (3, 11); print(sys.executable)';
+  const probe = 'import sys, venv; assert (3, 11) <= sys.version_info[:2] <= (3, 13); print(sys.executable)';
   for (const candidate of candidates) {
     if (candidate.startsWith('/') && !existsSync(candidate)) continue;
     try {
@@ -102,10 +102,10 @@ export function findMacPython(candidates = macPythonCandidates()) {
       }).trim();
       if (resolved) return resolved;
     } catch {
-      /* continue searching Python 3.11+ candidates */
+      /* continue searching Python 3.11-3.13 candidates */
     }
   }
-  throw new Error('未检测到 macOS 所需的 Python 3.11+ 环境。请先执行 brew install python@3.13 或从 https://www.python.org/downloads/macos/ 安装 Python 3.11+ 后重启 DSH（或在插件配置中填写 python 路径）。');
+  throw new Error('未检测到 macOS 所需的 Python 3.11–3.13 环境。请先执行 brew install python@3.13 或从 https://www.python.org/downloads/macos/ 安装 Python 3.13 后重启 DSH（或在插件配置中填写 python 路径）。');
 }
 
 // 没有签名清单与可信公钥，自动跟随新版本的能力保持关闭。

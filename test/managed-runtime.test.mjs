@@ -368,6 +368,10 @@ test('cross-platform path helpers resolve Windows and macOS layouts', async () =
   assert.ok(candidates.includes('/opt/homebrew/bin/python3'));
   assert.ok(candidates.includes('/usr/local/bin/python3'));
   assert.ok(candidates.includes('/Users/tester/.pyenv/shims/python3'));
+  assert.ok(candidates.includes('python3.13'));
+  assert.throws(() => mod.findMacPython(['/nonexistent/python3.14']), /Python 3\.11–3\.13/);
+  const pyExe = mod.findMacPython(['/nonexistent/python3.14', process.platform === 'win32' ? 'python' : 'python3']);
+  assert.ok(pyExe.length > 0);
 });
 
 test('P01 macOS 首装隔离 venv、清理旧代码且保留作者数据', { skip: process.platform !== 'darwin' }, async () => {

@@ -7,6 +7,7 @@
 - **集成测试对齐 OFM 退役**：更新 `backend/integration/free_pool.py`（补齐 `PoolWait` 与 `next_day` 兼容签名）及 `test_audit_fix_d.py`、`test_model_gateway.py`、`test_secrets.py` 中对已移除 OFM/free-pool 能力的测试预期（保留全部付费主模型隔离、允许项目白名单与凭据加密保护断言）。
 - **门禁脚本容错**：`scripts/check-release.mjs` 的 `scanSecretsWalk` 对本机不可读目录做 `try/catch` 跳过并记录 note，不再因遗留无权限临时目录中断本地门禁。
 - **清单与合规文档同步**：同步更新 `runtime-manifest.json`、`runtime-download.json`、`RELEASE_STATUS.md` 与 `docs/license-decision.md`。
+- **CI 复核与 macOS Python 版本边界修复**：`72119c6` 上 `Agent candidate`（`48003059593`）已全绿通过；`Source checks`（`48003051829`）11/12 作业通过（含 `macos-first-start (macos-15-intel)`），仅 `macos-first-start (macos-latest)`（`macos-26-arm64`）因 `findMacPython()` 选中 Homebrew Python 3.14 与 3.11–3.13 wheel 锁不匹配失败。已将 `managed-runtime.mjs::findMacPython()` 约束为 `(3, 11) <= sys.version_info[:2] <= (3, 13)` 并补齐候选列表与回归测试。
 - **仍待真机验收**：真实 `DeepSeek Harness 44.7.0` 桌面端挂载与端到端调用、macOS 真机钥匙串安装、真实番茄账号外部发布。
 
 ---
