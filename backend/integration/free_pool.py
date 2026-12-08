@@ -1,20 +1,42 @@
 """Retired free-pool channel client stub."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, Iterable, List
+from typing import Any, Dict, Iterable, List, Optional
+from zoneinfo import ZoneInfo
 
 from . import bridge
 
+ZONE = ZoneInfo("Asia/Shanghai")
 _RETIRED_MESSAGE = "免费渠道池功能已移出发行包，请改用自有 API 或 DSH 宿主模型"
 
 
+def now() -> datetime:
+    return datetime.now(ZONE)
+
+
+def next_day() -> datetime:
+    return (now() + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
+
+
 class PoolWait(RuntimeError):
-    def __init__(self, message: str, *, next_retry_at: str, model: str) -> None:
+    failure_kind = "free_pool_wait"
+    retryable = True
+
+    def __init__(
+        self,
+        message: str = "模型暂不可用，等待恢复",
+        target: Optional[datetime] = None,
+        *,
+        next_retry_at: Optional[str] = None,
+        model: str = "",
+    ) -> None:
         super().__init__(message)
-        self.failure_kind = "free_pool_wait"
-        self.retryable = True
-        self.next_retry_at = next_retry_at
+        if next_retry_at is not None:
+            self.next_retry_at = next_retry_at
+        else:
+            self.next_retry_at = (target or (now() + timedelta(minutes=30))).isoformat()
         self.model = model
 
 

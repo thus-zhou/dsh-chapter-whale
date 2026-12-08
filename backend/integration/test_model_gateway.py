@@ -268,26 +268,8 @@ class ProbeAuthorizationTest(unittest.TestCase):
             },
             "multi_model": False,
         }
-        client = free_pool.FreePoolClient("B", config, lambda binding: None)
-        with mock.patch("integration.ofm_runtime.ensure_started",
-                        return_value={"url": "http://127.0.0.1:9"}), \
-                mock.patch("integration.ofm_runtime.persist_service_url"), \
-                mock.patch("integration.ofm_runtime.HOME", self.dsh_home), \
-                mock.patch("integration.free_channels.ofm_token_saver_enabled",
-                           return_value=False):
-            for stage in ("probe", "draft"):
-                with costs.scope(project=str(self.book_b.resolve()), stage=stage):
-                    with self.assertRaises(ValueError):
-                        client._choices()
-            with costs.scope(project=str(self.book_a.resolve()), stage="probe"):
-                project, rows = client._choices()
-                self.assertEqual(project, str(self.book_a.resolve()))
-                self.assertTrue(rows)
-            with costs.scope(stage="probe"):
-                client._choices()
-            with costs.scope(stage="draft"):
-                with self.assertRaises(ValueError):
-                    client._choices()
+        with self.assertRaisesRegex(ValueError, "已移出发行包"):
+            free_pool.FreePoolClient("B", config, lambda binding: None)
 
     def test_project_less_probe_cannot_carry_large_prose(self):
         client = ProviderClient("B", self.dsh_config(), object(), lambda binding: object())
@@ -322,19 +304,8 @@ class ProbeAuthorizationTest(unittest.TestCase):
             },
             "multi_model": False,
         }
-        client = free_pool.FreePoolClient("B", config, lambda binding: None)
-        with mock.patch("integration.ofm_runtime.ensure_started",
-                        return_value={"url": "http://127.0.0.1:9"}), \
-                mock.patch("integration.ofm_runtime.persist_service_url"), \
-                mock.patch("integration.ofm_runtime.HOME", self.dsh_home), \
-                mock.patch("integration.free_channels.ofm_token_saver_enabled",
-                           return_value=False):
-            with costs.scope(stage="probe"):
-                client._choices([{"role": "user", "content": "仅回复：连接成功"}])
-                with self.assertRaises(ValueError):
-                    client._choices([{"role": "user", "content": "密" * 2000}])
-            with costs.scope(stage="probe", project=str(self.book_a.resolve())):
-                client._choices([{"role": "user", "content": "密" * 2000}])
+        with self.assertRaisesRegex(ValueError, "已移出发行包"):
+            free_pool.FreePoolClient("B", config, lambda binding: None)
 
     def test_case_distinct_projects_do_not_share_provider_or_pool_authorization(self):
         other = self.root / self.book_a.name.upper()
@@ -343,35 +314,27 @@ class ProbeAuthorizationTest(unittest.TestCase):
             self.skipTest("case-insensitive filesystem")
         standard = ProviderClient("B", self.dsh_config(), object(), lambda binding: object())
         provider = self.dsh_config()["providers"]["dsh"]
-        pool = free_pool.FreePoolClient("B", {"providers": {
-            "free-pool": {"base_url": "http://127.0.0.1:9/v1", "allowed_projects": [str(self.book_a)],
-                          "pool_members": [{"model_id": "first/free", "roles": ["B"]}]},
-            "ofm-standalone": {"base_url": "http://127.0.0.1:9/v1"},
-        }}, lambda binding: None)
         with mock.patch("integration.ofm_runtime.ensure_started", return_value={"url": "http://127.0.0.1:9"}), \
                 mock.patch("integration.free_channels.ofm_token_saver_enabled", return_value=False):
             with costs.scope(project=str(self.book_a), stage="probe"):
                 standard._authorize_project(provider, [], "project denied")
-                self.assertEqual(pool._choices([])[0], str(self.book_a))
             with costs.scope(project=str(other), stage="probe"):
                 with self.assertRaisesRegex(ValueError, "project denied"):
                     standard._authorize_project(provider, [], "project denied")
-                with self.assertRaisesRegex(ValueError, "未授权"):
-                    pool._choices([])
+        with self.assertRaisesRegex(ValueError, "已移出发行包"):
+            free_pool.FreePoolClient("B", {"providers": {
+                "free-pool": {"base_url": "http://127.0.0.1:9/v1", "allowed_projects": [str(self.book_a)],
+                              "pool_members": [{"model_id": "first/free", "roles": ["B"]}]},
+                "ofm-standalone": {"base_url": "http://127.0.0.1:9/v1"},
+            }}, lambda binding: None)
 
     def test_free_pool_probe_size_includes_tools(self):
-        pool = free_pool.FreePoolClient("B", {"providers": {
-            "free-pool": {"base_url": "http://127.0.0.1:9/v1",
-                          "pool_members": [{"model_id": "first/free", "roles": ["B"]}]},
-            "ofm-standalone": {"base_url": "http://127.0.0.1:9/v1"},
-        }}, lambda binding: None)
-        with mock.patch("integration.ofm_runtime.ensure_started", return_value={"url": "http://127.0.0.1:9"}), \
-                mock.patch("integration.free_channels.ofm_token_saver_enabled", return_value=False), \
-                mock.patch.object(pool, "_client") as call, costs.scope(stage="probe"):
-            with self.assertRaisesRegex(ValueError, "小型探测请求"):
-                asyncio.run(pool.chat_with_tools([{"role": "user", "content": "检测"}],
-                                                [{"description": "字段" * 1000}]))
-        call.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "已移出发行包"):
+            free_pool.FreePoolClient("B", {"providers": {
+                "free-pool": {"base_url": "http://127.0.0.1:9/v1",
+                              "pool_members": [{"model_id": "first/free", "roles": ["B"]}]},
+                "ofm-standalone": {"base_url": "http://127.0.0.1:9/v1"},
+            }}, lambda binding: None)
 
     def test_gateway_guard_without_directive_is_rejected(self):
         with tempfile.TemporaryDirectory() as folder:

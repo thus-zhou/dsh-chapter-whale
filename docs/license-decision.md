@@ -114,7 +114,7 @@ GNU 的判定标准（引文来自 https://www.gnu.org/licenses/gpl-faq.en.html#
 | Python 依赖锁定 | `requirements-runtime.lock`（35 行 `name==version --hash=sha256:…`） | `build-runtime.py:85-88` 以 `--require-hashes` 安装，保证与发行包一致 |
 | Node 依赖锁定 | `package-lock.json` | `npm ci` 复现安装器依赖 |
 | 运行时清单 | `runtime-manifest.json`（`buildId`、逐文件 sha256、`pythonSha256`） | 校验重建结果与发行包逐字节一致 |
-| 上游来源锁定 | 写作器提交 `2dc4359e162bb2d165e6f4458dac8bab41475be9`；vendor 修订 `25151bab43ff28bfc0eef5a3dbec4443ecc6d2f2`（`backend/vendor/ofm-source-lock.json:2-3`） | 证明内嵌来源与修改基线 |
+| 上游来源锁定 | 写作器提交 `2dc4359e162bb2d165e6f4458dac8bab41475be9`（`our-free-model` 已永久移出发行包，不再随包分发） | 证明内嵌写作器来源与修改基线 |
 
 恢复构建命令（Windows / PowerShell 7，可直接复制）：
 
@@ -136,7 +136,7 @@ python scripts/build-runtime.py           # 下载 CPython 3.13.17 + 按 require
 python scripts/pack-bundle.py             # 产物：.tmp/bundle/dsh-chapter-whale-runtime-win32-x64-<version>.tgz
 ```
 
-对照目标发行包内清单，逐项校验文件哈希及 buildId。PR #7 尚在修复，仓内旧清单只记录历史基线（runtime 0.7.0，buildId `cfcbcfc17156a69d80a7b40f71eef407ca95e503812b60c27f645ea460ac4076`）。冻结后的候选需要独立重建与验证。GPL 写作器随包提供 Python 源码。OFM 的本地校验依据 revision 与分发字节的哈希锁，可复现构建及上游验收仍待取证。
+对照目标发行包内清单，逐项校验文件哈希及 buildId。PR #7 候选分支已移除 `our-free-model` 并基于 v0.7.0 固定运行时重算清单（`buildId = b659bd80619f22c9433d7f97d2b5562ca0324f7813a42b7c86d7acb4af0c6394`，3456 项）。GPL 写作器随包提供 Python 源码。OFM 免费渠道及相关第三方产物已从发行包彻底移除，不再保留上游编译与随包分发需求。
 
 ## 7. 修改说明（GPLv3 §4/§5）
 
@@ -156,13 +156,13 @@ python scripts/pack-bundle.py             # 产物：.tmp/bundle/dsh-chapter-wha
 
 **修改性质**（抽样）：`backend/webnovel-writer/backend/dependencies.py:8` 定义 `_validate_project_root()`（`backend/webnovel-writer/backend/dependencies.py:56`、`:63` 调用），拒绝盘符根、用户目录、系统目录与过浅路径；`backend/webnovel-writer/backend/main.py:29` 把 CORS 从 `allow_origins=["*"]` 收紧为 `allow_origin_regex`，`:34` 加入 `TrustedHostMiddleware`；其余为本地集成、路径解析与安全加固。修改日期统记为 2026-11（v0.5.0–v0.6.0 开发期）。
 
-**未修改部分**：`backend/webnovel-writer/` 下其余 930 个文件按原样内嵌分发；上游 `LICENSE` 文件由本项目补齐（同上）。`backend/vendor/` 相对锁定修订有 4 项本地补丁，已在 `backend/vendor/ofm-source-lock.json:4-9` 逐条登记（DPAPI 凭据、原始提示词且无 LAN 中继、可选自动签到、移除内置 Gemini OAuth 默认客户端凭据），并保留 MIT 声明（见 `THIRD_PARTY_NOTICES.md`）。
+**未修改部分**：`backend/webnovel-writer/` 下其余 930 个文件按原样内嵌分发；上游 `LICENSE` 文件由本项目补齐（同上）。原 `backend/vendor/our-free-model-source/` 第三方产物及 `backend/vendor/ofm-source-lock.json` 已从候选发行包彻底移除，不再随包分发。
 
 ## 8. 其他许可族的最小合规动作
 
 | 许可族 | 义务要点 | 本项目落点 |
 | --- | --- | --- |
-| MIT（自有、vendor） | 保留版权与许可文本 | `LICENSES/MIT-chapter-whale.txt`、`LICENSES/MIT-our-free-model.txt`；vendor 目录内 LICENSE 原样保留 |
+| MIT（自有） | 保留版权与许可文本 | `LICENSES/MIT-chapter-whale.txt`（`our-free-model` 已移出发行包，对应 MIT 副本已同步清理） |
 | OFL-1.1（3 款字体） | 保留版权与许可、修改版不得用保留字体名 | `assets/fonts/*-OFL.txt` 原样保留；字体已改名 `Whale Geometric` / `Whale Text` / `Whale Editorial`（`assets/fonts/README.md:7-11`） |
 | Apache-2.0（aiohttp、playwright、requests 等） | 附许可与 NOTICE，标明修改 | 各包 `dist-info` 自带 LICENSE；Playwright driver 目录内 `NOTICE`、`ThirdPartyNotices.txt` 原样保留 |
 | MPL-2.0（certifi） | 文件级 copyleft，未修改即原样分发即可 | 未修改，随包 `certifi-2026.10.23.dist-info` |

@@ -70,24 +70,16 @@ class SecretStoreTests(unittest.TestCase):
         app_config = self.root / "ai.json"
         original = json.loads(app_config.read_text(encoding="utf-8"))
         with patch.object(model_roles, "config_path", return_value=app_config):
-            with patch.object(ofm_runtime.bridge, "write_json_atomic", side_effect=OSError("fixture")):
-                self.assertFalse(ofm_runtime.persist_service_url(live_url))
-            before_retry = json.loads(app_config.read_text(encoding="utf-8"))
-            self.assertEqual(before_retry, original)
-            self.assertEqual(secret_store.load(self.root, before_retry, pair)["providers"]["ofm"]["api_key"],
-                             "fixture-ofm")
-            self.assertTrue(ofm_runtime.persist_service_url(live_url))
+            self.assertFalse(ofm_runtime.persist_service_url(live_url))
         current = json.loads(app_config.read_text(encoding="utf-8"))
-        self.assertNotEqual(current[secret_store.GENERATION], original[secret_store.GENERATION])
+        self.assertEqual(current, original)
         self.assertTrue(all(not item["api_key"] for item in current["providers"].values()))
         loaded = secret_store.load(self.root, current, pair)["providers"]
-        self.assertEqual(loaded["ofm"]["base_url"], live_url)
-        self.assertEqual(loaded["free"]["base_url"], live_url)
+        self.assertEqual(loaded["ofm"]["base_url"], old_url)
+        self.assertEqual(loaded["free"]["base_url"], old_url)
         self.assertEqual(loaded["other"]["base_url"], "https://fixture.invalid/v1")
         self.assertEqual({key: item["api_key"] for key, item in loaded.items()},
                          {"ofm": "fixture-ofm", "free": "fixture-free", "other": "fixture-other"})
-        previous = secret_store.load(self.root, original, pair)["providers"]
-        self.assertEqual(previous["free"]["api_key"], "fixture-free")
 
     def test_unavailable_protection_keeps_plaintext_and_says_so(self):
         config = {"api_key": "sk-keep-me"}

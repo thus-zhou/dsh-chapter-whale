@@ -1,5 +1,16 @@
 # PR6 修复交接
 
+## 2026-12-08 续接 · Draft PR #7（集成测试对齐 OFM 移除 + 清单重算）
+
+**继续在 `fix/pr6-security-wave1` 工作。本轮已修复 OFM 移除后的遗留集成测试回归，并基于 v0.7.0 固定运行时重算候选 `runtime-manifest.json`（`buildId = b659bd80619f22c9433d7f97d2b5562ca0324f7813a42b7c86d7acb4af0c6394`，共 `3456` 项，其中受管源码 `1203` 项、v0.7.0 `runtime/` `2253` 项）。**
+
+- **集成测试对齐 OFM 退役**：更新 `backend/integration/free_pool.py`（补齐 `PoolWait` 与 `next_day` 兼容签名）及 `test_audit_fix_d.py`、`test_model_gateway.py`、`test_secrets.py` 中对已移除 OFM/free-pool 能力的测试预期（保留全部付费主模型隔离、允许项目白名单与凭据加密保护断言）。
+- **门禁脚本容错**：`scripts/check-release.mjs` 的 `scanSecretsWalk` 对本机不可读目录做 `try/catch` 跳过并记录 note，不再因遗留无权限临时目录中断本地门禁。
+- **清单与合规文档同步**：同步更新 `runtime-manifest.json`、`runtime-download.json`、`RELEASE_STATUS.md` 与 `docs/license-decision.md`。
+- **仍待真机验收**：真实 `DeepSeek Harness 44.7.0` 桌面端挂载与端到端调用、macOS 真机钥匙串安装、真实番茄账号外部发布。
+
+---
+
 ## 2026-12-08 续接 · Draft PR #7（工程/CI 尾项 + OFM 免费渠道移除）
 
 **继续在 `fix/pr6-security-wave1` 工作。当前仍为 Draft，待代码冻结重算 `manifest/buildId` 与真机端到端验收后方可合并或发行。** 本轮在 `77d81e6` 之后完成以下收口：

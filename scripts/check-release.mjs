@@ -333,7 +333,14 @@ for (const rel of ['backend/vendor/our-free-model-source', 'backend/vendor/ofm-s
 const scanSecretsWalk = (dirRel) => {
   const full = join(root, dirRel);
   if (!existsSync(full)) return;
-  for (const entry of readdirSync(full, { withFileTypes: true })) {
+  let entries;
+  try {
+    entries = readdirSync(full, { withFileTypes: true });
+  } catch (error) {
+    notes.push(`跳过无法读取的目录：${dirRel}（${error.code || error.message}）`);
+    return;
+  }
+  for (const entry of entries) {
     const rel = `${dirRel}/${entry.name}`;
     if (entry.isDirectory()) {
       if (entry.name === '__pycache__' || entry.name === 'node_modules' || entry.name === '.git') continue;
