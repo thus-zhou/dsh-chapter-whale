@@ -189,6 +189,12 @@ class AgentLoop:
             *history,
             {"role": "user", "content": user_text},
         ]
+        # Resuming (after a pause, an approval or a crash): the model context is
+        # rebuilt from the conversation, which does not hold this run's tool
+        # results.  Without this note the model redid finished steps.
+        done_note = self._finished_calls_note(run_id)
+        if done_note:
+            messages.append({"role": "system", "content": done_note})
         calls_used = 0
         no_progress = 0
         last_signature: Optional[str] = None
@@ -229,6 +235,9 @@ class AgentLoop:
                     if outcome == "awaiting":
                         state = self.store.run(run_id)
                         return {"run": state, "events": [], "awaiting": True}
+                    if outcome not in ("cancelled", "unknown"):
+                        resumed = self.store.call(call["callId"])
+                        messages.append({"role": "system", "content": self._call_line(resumed, prefix="[刚恢复执行] ")})
                     if outcome == "cancelled":
                         self.store.transition(run_id, "cancelled")
                         return self._finish(run_id, "cancelled", "已取消", messages, fence)
@@ -457,6 +466,26 @@ class AgentLoop:
             self.store.release_lease(run_id, owner)
             self.current_fence.pop(run_id, None)
             self.cancel_tokens.pop(run_id, None)
+
+    @staticmethod
+    def _call_line(call: Dict[str, Any], prefix: str = "") -> str:
+        ok = call["status"] == "succeeded"
+        body = call["result"] if ok else (call["error"] or {})
+        text = json.dumps(body, ensure_ascii=False)
+        if len(text) > 1500:
+            text = text[:1500] + "…"
+        return f"{prefix}{call['toolId']} {'成功' if ok else '失败'}：{text}"
+
+    def _finished_calls_note(self, run_id: str) -> str:
+        try:
+            calls = [c for c in self.store.calls(run_id) if c["status"] in ("succeeded", "failed")]
+        except Exception:  # noqa: BLE001 - a note must never block a run
+            return ""
+        if not calls:
+            return ""
+        lines = [self._call_line(c) for c in calls[-12:]]
+        return ("[本任务已完成的步骤] 这个任务之前已经执行过下面这些操作（暂停、确认或中断后继续），"
+                "不要重复执行，接着往下做：\n" + "\n".join(lines))[:8000]
 
     def _route(self, scene: str) -> Tuple[Binding, str, str]:
         if self.router is not None:

@@ -4434,6 +4434,41 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               e(Button, { size: 'sm', disabled: disabled || !valid || clean === initial, onClick: () => onSave(clean === '' ? null : clean) }, '保存')));
         }
 
+        function AgentGrants() {
+          const toast = useToast();
+          const [rows, setRows] = React.useState(null);
+          const [busy, setBusy] = React.useState('');
+          const load = React.useCallback(() => api('/v1/grants')
+            .then((data) => {
+              const now = new Date().toISOString();
+              setRows((data.grants || []).filter((g) => g.effect !== 'deny' && g.family !== 'approval_once'
+                && (!g.expiresAt || g.expiresAt > now) && (g.usesRemaining === null || g.usesRemaining > 0)));
+            }).catch(() => setRows([])), []);
+          React.useEffect(() => { load(); }, [load]);
+          const revoke = (grantId) => {
+            setBusy(grantId);
+            api(`/v1/grants/${encodeURIComponent(grantId)}/revoke`, { method: 'POST', body: {} })
+              .then(() => { toast.push('已撤销，下次会重新问你', 'ok'); return load(); })
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setBusy(''));
+          };
+          if (!rows || rows.length === 0) {
+            return e('div', { className: 'cw-agent-grants' },
+              e('h4', null, '已允许的操作'),
+              e('p', { className: 'cw-agent-setting-hint' }, rows ? '还没有。你在确认卡片上点“以后都允许”后，会出现在这里，可以随时撤销。' : '正在读取…'));
+          }
+          return e('div', { className: 'cw-agent-grants' },
+            e('h4', null, '已允许的操作'),
+            e('ul', { className: 'cw-agent-grant-list' }, rows.map((g) => e('li', { key: g.grantId, className: 'cw-agent-grant' },
+              e('div', { className: 'cw-agent-setting-text' },
+                e('div', { className: 'cw-agent-setting-label' }, AGENT_TOOL_LABELS[g.toolPattern] || g.toolPattern),
+                e('div', { className: 'cw-agent-setting-hint' }, [
+                  (g.scope && g.scope.bookId) ? '仅这本书' : '所有作品',
+                  g.expiresAt ? `到 ${String(g.expiresAt).slice(0, 10)} 为止` : '',
+                ].filter(Boolean).join(' · '))),
+              e(Button, { size: 'sm', kind: 'ghost', className: 'cw-agent-grant-revoke', busy: busy === g.grantId, disabled: Boolean(busy), onClick: () => revoke(g.grantId) }, '撤销')))));
+        }
+
         function AgentSettingsPage(props) {
           const { settings, onSettings, onClose, initialSection } = props;
           const toast = useToast();
@@ -4518,7 +4553,8 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 label: '发布到番茄前必须确认', checked: true, disabled: true,
                 hint: '为了安全，这一项始终开启。', onChange: () => {},
               }),
-              e(AgentBudgetRow, { value: prefs.dailyBudgetCny, disabled: saving === 'prefs', onSave: (value) => savePrefs({ dailyBudgetCny: value }) })),
+              e(AgentBudgetRow, { value: prefs.dailyBudgetCny, disabled: saving === 'prefs', onSave: (value) => savePrefs({ dailyBudgetCny: value }) }),
+              e(AgentGrants)),
           };
           return e('div', { className: 'cw-agent-dialog-backdrop' },
             e('div', { className: 'cw-agent-dialog cw-agent-settings-page', role: 'dialog', 'aria-modal': true, 'aria-label': '设置', ref },
@@ -4819,16 +4855,18 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
 
           const [stopping, setStopping] = React.useState(false);
           const run = snap && snap.run;
-          const stoppable = Boolean(run && run.runId && AGENT_ACTIVE_RUN.includes(runStatus));
-          const stop = () => {
-            if (!stoppable) return;
-            setStopping(true);
+          const paused = runStatus === 'paused';
+          const stoppable = Boolean(run && run.runId && (AGENT_ACTIVE_RUN.includes(runStatus) || paused));
+          const pausable = Boolean(run && run.runId && ['queued', 'running'].includes(runStatus));
+          const control = (action, done) => {
+            setStopping(action);
             api(`/v1/runs/${encodeURIComponent(run.runId)}/controls`, {
-              method: 'POST', body: { action: 'cancel', opId: `stop-${run.runId}-${Date.now().toString(36)}` },
-            }).then(() => { toast.push('已停止', 'ok'); return reload(); })
+              method: 'POST', body: { action, opId: `${action}-${run.runId}-${Date.now().toString(36)}` },
+            }).then(() => { toast.push(done, 'ok'); return reload(); })
               .catch((error) => toast.push(agentErrorText(error), 'err'))
               .finally(() => setStopping(false));
           };
+          const stop = () => { if (stoppable) control('cancel', '已停止'); };
 
           const suggestions = [
             '帮我看看这本书现在写到哪了，接下来该做什么',
@@ -4859,6 +4897,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               AGENT_ACTIVE_RUN.includes(runStatus) && runStatus !== 'awaiting_approval'
                 ? e('div', { className: 'cw-agent-thinking', role: 'status' }, e('span', { className: 'cw-agent-thinking-dot' }), '正在思考和安排…')
                 : null,
+              paused ? e('div', { className: 'cw-agent-paused', role: 'status' }, '已暂停。做完的步骤都保留着，点“继续”从这里接着做。') : null,
               runStatus === 'failed' ? e('div', { className: 'cw-agent-error' }, '这一轮没有完成，可以换个说法再试，或检查模型设置。') : null,
               approvals.filter((a) => a.status === 'pending').map((approval) => e(AgentApproval, {
                 key: approval.approvalId, approval, onDone: reload,
@@ -4889,7 +4928,10 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                   }, item.label))),
                 e('span', { className: 'nh-muted cw-agent-composer-hint' }, 'Enter 发送 · Shift+Enter 换行'),
                 stoppable
-                  ? e(Button, { kind: 'ghost', size: 'sm', type: 'button', className: 'cw-agent-stop', busy: stopping, onClick: stop }, '停止')
+                  ? e('div', { className: 'nh-row cw-agent-run-controls' },
+                      pausable ? e(Button, { kind: 'ghost', size: 'sm', type: 'button', className: 'cw-agent-pause', busy: stopping === 'pause', disabled: Boolean(stopping), onClick: () => control('pause', '会在当前这一步做完后暂停') }, '暂停') : null,
+                      paused ? e(Button, { kind: 'primary', size: 'sm', type: 'button', className: 'cw-agent-resume', busy: stopping === 'resume', disabled: Boolean(stopping), onClick: () => control('resume', '继续执行') }, '继续') : null,
+                      e(Button, { kind: 'ghost', size: 'sm', type: 'button', className: 'cw-agent-stop', busy: stopping === 'cancel', disabled: Boolean(stopping), onClick: stop }, '停止'))
                   : e(Button, { kind: 'primary', size: 'sm', type: 'submit', busy, disabled: !input.trim() || !session.sessionId }, busy ? '处理中…' : '发送'))));
         }
 

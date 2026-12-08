@@ -637,6 +637,48 @@ class Application:
                                      text=f"好的，你没有同意「{what}」，这一步没有执行，这一轮也停下了。需要的话换个做法告诉我。")
         return {**result, "runId": run_id}
 
+    def control_run(self, run_id: str, *, action: str, op_id: str, expected_rev: Optional[int] = None,
+                    amendment: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Pause / resume / cancel / amend.  Pause takes effect at the next safe
+        point (before a model step or a tool call); resume continues from the
+        persisted steps on a worker instead of leaving the run queued forever."""
+        from cw_core.agent.controls import RunControls
+
+        if action == "resume" and self.store.run(run_id)["state"] != "paused":
+            raise Conflict("只有暂停中的任务可以继续；等待确认的任务请在确认卡片上操作")
+        result = RunControls(self.store).apply(run_id, action=action, op_id=op_id,
+                                               expected_rev=expected_rev, amendment=amendment)
+        run = self.store.run(run_id)
+        if action == "cancel":
+            self.loop.cancel(run_id)
+        self.journal.append("run.state", {"run": self._run_dto(run_id)},
+                            session_id=run["sessionId"], book_id=run["bookId"])
+        if action == "resume":
+            self._turn_executor.submit(self._resume_in_background, run_id)
+        return result
+
+    def _resume_in_background(self, run_id: str) -> None:
+        import time as _time
+
+        try:
+            # The paused worker may still be finishing its current step and
+            # holding the run; wait for it instead of leaving the run queued.
+            for _ in range(600):
+                result = self.resume_run(run_id)
+                if not result.get("blocked") or self.store.run(run_id)["state"] != "queued":
+                    break
+                _time.sleep(0.1)
+        except Exception as exc:  # noqa: BLE001 - must become an observable run state
+            logging.getLogger(__name__).exception("resume failed: %s", run_id)
+            try:
+                run = self.store.run(run_id)
+                if run["state"] not in ("completed", "failed", "cancelled", "needs_reconciliation", "paused"):
+                    self.store.transition(run_id, "failed")
+                self.journal.append("run.error", {"runId": run_id, "message": str(exc)},
+                                    session_id=run["sessionId"], book_id=run["bookId"])
+            except Exception:  # noqa: BLE001
+                logging.getLogger(__name__).exception("could not record resume failure: %s", run_id)
+
     def resume_run(self, run_id: str) -> Dict[str, Any]:
         run = self.store.run(run_id)
         self.loop.recover(run_id)

@@ -398,13 +398,8 @@ def create_app(
     def controls(run_id: str, body: ControlBody, request: Request):
         if not _authorized(request):
             raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
-        from cw_core.agent.controls import RunControls
-
-        result = RunControls(application.store).apply(run_id, action=body.action, op_id=body.opId,
-                                                    expected_rev=body.expectedRev, amendment=body.amendment)
-        if body.action == "cancel":
-            application.loop.cancel(run_id)
-        return result
+        return application.control_run(run_id, action=body.action, op_id=body.opId,
+                                       expected_rev=body.expectedRev, amendment=body.amendment)
 
     @app.post(PREFIX + "/runs/{run_id}/recover")
     def recover(run_id: str, request: Request):

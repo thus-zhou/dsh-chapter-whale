@@ -186,6 +186,36 @@ def save(config, identity, payload):
     return doc, identity
 
 
+def detach(doc, identity):
+    """Move the engine default off a provider that is being deleted.
+
+    A default bound to it moves to another usable provider; when none is
+    left the default is cleared, so the engine says "请先配置 AI 模型" rather
+    than trapping the author with a key they cannot remove.  Explicit role
+    (sub-agent) bindings and fallback chains still have to be undone first."""
+    default = doc.get('default_binding') or {}
+    if default.get('provider_id') != identity:
+        return
+    for other_id, item in doc.get('providers', {}).items():
+        if other_id == identity or not item.get('enabled', True):
+            continue
+        if not (item.get('api_key') or item.get('protocol') in {'dsh_local', 'dsh_channel'}):
+            continue
+        models = [m.get('id') if isinstance(m, dict) else m for m in item.get('models') or []]
+        models = [m for m in models if m]
+        if not models:
+            continue
+        value = {'provider_id': other_id, 'model_id': models[0], 'fallbacks': []}
+        try:
+            doc.update(resolve(doc, value))
+        except ValueError:
+            continue
+        doc['default_binding'] = value
+        return
+    doc['default_binding'] = {'provider_id': '', 'model_id': '', 'fallbacks': []}
+    doc['api_key'] = ''
+
+
 def referenced(doc, identity):
     if identity=='ofm-standalone' and 'free-pool' in doc.get('providers',{}):return True
     for binding in [doc.get('default_binding', {}), *doc.get('roles', {}).values()]:

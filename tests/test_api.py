@@ -161,6 +161,43 @@ class ApiTests(unittest.TestCase):
         self.assertIn("没有同意", snapshot["messages"][-1]["text"])
         self.assertEqual("assistant", snapshot["messages"][-1]["role"])
 
+    def test_pause_then_resume_continues_without_redoing_steps(self):
+        target = self.app._books[self.book_id].root / "pause.txt"
+        target.write_text("暂停测试", encoding="utf-8")
+        app = self.app
+
+        def first(request, requests):
+            run_id = app.db.one("SELECT run_id FROM runs ORDER BY created_utc DESC, rowid DESC LIMIT 1")["run_id"]
+            app.control_run(run_id, action="pause", op_id="op_pause")
+            return {"toolCalls": [{"name": "fs.read", "args": {"path": str(target)}}]}
+
+        self.app.loop.model = FakeModel([first, {"text": "继续完成"}])
+        self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={"clientMessageId": "pause-1", "text": "读文件"})
+        deadline = time.monotonic() + 3
+        snapshot = {}
+        while time.monotonic() < deadline:
+            snapshot = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()
+            if snapshot["run"] and snapshot["run"]["status"] == "paused":
+                break
+            time.sleep(0.02)
+        run_id = snapshot["run"]["runId"]
+        self.assertEqual("paused", snapshot["run"]["status"])
+        # Resume right away: the worker may still hold the run; resume must wait for it.
+        resumed = self.client.post(f"/api/v1/runs/{run_id}/controls", json={"opId": "op_resume", "action": "resume"})
+        self.assertEqual(200, resumed.status_code, resumed.text)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            snapshot = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()
+            if snapshot["run"]["status"] == "completed":
+                break
+            time.sleep(0.02)
+        self.assertEqual("completed", snapshot["run"]["status"])
+        notes = [m["content"] for m in self.app.loop.model.requests[-1].messages if m["role"] == "system"]
+        self.assertTrue(any("本任务已完成的步骤" in n and "fs.read" in n for n in notes))
+        # Resume only applies to paused runs.
+        again = self.client.post(f"/api/v1/runs/{run_id}/controls", json={"opId": "op_resume2", "action": "resume"})
+        self.assertEqual(409, again.status_code)
+
     def test_snapshot_keeps_older_pending_approval(self):
         target = str(self.app._books[self.book_id].root / "pending.txt")
         self.app.loop.model = FakeModel([

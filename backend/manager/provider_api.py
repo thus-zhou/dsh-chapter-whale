@@ -108,8 +108,9 @@ def install(app, load, config_path, *, costs_db=None):
     @app.delete('/api/ai/providers/{identity}')
     def remove(identity:str):
         def change(doc):
-            if providers.referenced(doc,identity):raise ValueError('请先解除模型和备选链绑定')
             if identity not in doc['providers']:raise KeyError('供应商不存在')
+            providers.detach(doc,identity)
+            if providers.referenced(doc,identity):raise ValueError('请先解除模型和备选链绑定')
             del doc['providers'][identity]
         transaction(change);return listing()
     @app.post('/api/ai/providers/{identity}/models')
