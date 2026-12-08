@@ -119,26 +119,8 @@ class ProviderClient:
     @contextmanager
     def _scope(self,binding,fallback,messages,max_tokens,client=None):
         item=self._config['providers'][binding['provider_id']]
-        if item.get('protocol')=='ofm_standalone':
-            from . import ofm_runtime
-            from .free_channels import ofm_token_saver_enabled
-            from pathlib import Path
-            info=ofm_runtime.ensure_started()
-            live_base = info['url'] + '/v1'
-            if item['base_url'] != live_base:
-                item['base_url'] = live_base
-                # Only the binding being called may be re-pointed. ``_call``
-                # already set ``_client`` to this binding's client before
-                # entering the scope; touching ``_primary`` here would rewrite
-                # a *paid* primary to the OFM port and send its key there.
-                live = client if client is not None else self._client
-                if live is not None and getattr(live, 'base_url', None) != live_base:
-                    live.base_url = live_base
-                ofm_runtime.persist_service_url(live_base)
-            if ofm_token_saver_enabled(ofm_runtime.HOME/'settings.json'):
-                raise ValueError('独立服务提示词压缩已开启，已停止发送原始创作材料')
-            project=costs.META.get().get('project')
-            self._authorize_project(item,messages,'此作品未授权独立免费渠道处理正文与记忆')
+        if item.get('protocol') in {'ofm_standalone', 'free_pool'}:
+            raise ValueError('免费渠道功能已移出发行包，请在模型设置中切换到自有 API 或 DSH 宿主模型')
         if item.get('protocol') in {'dsh_local','dsh_channel'}:
             if item.get('protocol')=='dsh_channel':
                 from .free_channels import verify_endpoint

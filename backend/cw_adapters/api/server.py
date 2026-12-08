@@ -7,6 +7,8 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
+import time
 from typing import Any, Dict, Literal, Optional
 from urllib.parse import urlsplit
 
@@ -17,6 +19,7 @@ from pydantic import BaseModel, Field
 from cw_core.errors import CwError
 
 AUTHOR_HEADER = "x-author-channel"
+BOOTSTRAP_HEADER = "X-ChapterWhale-Bootstrap"
 
 
 class BookBody(BaseModel):
@@ -92,15 +95,36 @@ def _error(exc: CwError) -> JSONResponse:
     return JSONResponse(status_code=exc.status, content=exc.to_dict())
 
 
-def create_app(application, author_token: Optional[str] = None, prefix: str = "/api/v1") -> FastAPI:
+def create_app(
+    application,
+    author_token: Optional[str] = None,
+    prefix: str = "/api/v1",
+    bootstrap_ttl_seconds: float = 60.0,
+) -> FastAPI:
     app = FastAPI(title="ChapterWhale Agent v1", version="1.0.0",
                   docs_url=None, redoc_url=None, openapi_url=None)
     PREFIX = prefix.rstrip("/")
     if not author_token:
         raise ValueError("an explicit author_token is required; implicit token bootstrap is disabled")
     token = author_token
+    bootstrap_lock = threading.Lock()
+    bootstrap_codes: Dict[str, float] = {}
+
+    def issue_bootstrap_code(ttl_seconds: Optional[float] = None) -> str:
+        ttl = float(bootstrap_ttl_seconds if ttl_seconds is None else ttl_seconds)
+        code = secrets.token_urlsafe(32)
+        now = time.monotonic()
+        with bootstrap_lock:
+            expired = [key for key, exp in bootstrap_codes.items() if exp <= now]
+            for key in expired:
+                bootstrap_codes.pop(key, None)
+            bootstrap_codes[code] = now + ttl
+        return code
+
     app.state.application = application
     app.state.author_token = token
+    app.state.issue_bootstrap_code = issue_bootstrap_code
+    app.state.bootstrap_code = issue_bootstrap_code()
     allowed_hosts = {
         item.strip().lower()
         for item in os.environ.get("CW_ALLOWED_HOSTS", "127.0.0.1,localhost,::1").split(",")
@@ -125,7 +149,8 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
                                                           "details": {}, "opId": None})
         path = request.url.path.rstrip("/") or "/"
         public = path.endswith("/capabilities") or path.endswith("/health")
-        if path.startswith(PREFIX or "/") and not public and not _authorized(request):
+        has_bootstrap = path.endswith("/auth/session") and bool(request.headers.get(BOOTSTRAP_HEADER))
+        if path.startswith(PREFIX or "/") and not public and not has_bootstrap and not _authorized(request):
             return JSONResponse(status_code=403, content={"code": "forbidden",
                                                           "message": "author channel required", "retryable": False,
                                                           "details": {}, "opId": None})
@@ -152,15 +177,30 @@ def create_app(application, author_token: Optional[str] = None, prefix: str = "/
     @app.get(PREFIX + "/auth/session")
     def auth_session(request: Request):
         # Loopback and X-Novel-Helper are not identities: model-driven local
-        # requests can set both.  The explicit author credential is mandatory.
-        if not _authorized(request):
-            raise HTTPException(status_code=403, detail={"code": "forbidden",
-                                                         "message": "author channel required"})
+        # requests can set both.  Bootstrap requires a one-time code or an
+        # already-verified author credential (which never echoes the token).
         peer = request.client.host if request.client is not None else ""
         if peer not in ("127.0.0.1", "::1", "testclient"):
             raise HTTPException(status_code=403, detail={"code": "forbidden",
                                                          "message": "author bootstrap is loopback-only"})
-        return {"token": token, "header": AUTHOR_HEADER}
+        provided = (request.headers.get(BOOTSTRAP_HEADER) or "").strip()
+        if provided:
+            now = time.monotonic()
+            with bootstrap_lock:
+                expired = [key for key, exp in bootstrap_codes.items() if exp <= now]
+                for key in expired:
+                    bootstrap_codes.pop(key, None)
+                exp = bootstrap_codes.pop(provided, None)
+            if exp is None or exp <= now:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "forbidden", "message": "bootstrap code is invalid, expired, or already used"},
+                )
+            return {"token": token, "header": AUTHOR_HEADER, "bootstrapMode": "one_time"}
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden",
+                                                         "message": "author channel required"})
+        return {"authenticated": True, "header": AUTHOR_HEADER, "bootstrapMode": "verified"}
 
     @app.get(PREFIX + "/books")
     def books():

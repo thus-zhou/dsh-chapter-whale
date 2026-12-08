@@ -125,6 +125,34 @@ class AuthorBootstrapTests(unittest.TestCase):
         )
         self.assertEqual(403, response.status_code)
 
+    def test_one_time_bootstrap_code_is_consumed_and_expired_rejected(self):
+        from cw_adapters.api.server import AUTHOR_HEADER, BOOTSTRAP_HEADER, create_app
+
+        app = create_app(self.application, author_token="test-author-token")
+        client = TestClient(app, base_url="http://127.0.0.1")
+        code = app.state.bootstrap_code
+        first = client.get("/api/v1/auth/session", headers={BOOTSTRAP_HEADER: code})
+        self.assertEqual(200, first.status_code)
+        self.assertEqual("test-author-token", first.json()["token"])
+        self.assertEqual("one_time", first.json()["bootstrapMode"])
+
+        # Replaying the same one-time code must fail.
+        replay = client.get("/api/v1/auth/session", headers={BOOTSTRAP_HEADER: code})
+        self.assertEqual(403, replay.status_code)
+        self.assertNotIn("token", replay.json())
+
+        # Expired code must fail.
+        expired = app.state.issue_bootstrap_code(ttl_seconds=-1.0)
+        expired_resp = client.get("/api/v1/auth/session", headers={BOOTSTRAP_HEADER: expired})
+        self.assertEqual(403, expired_resp.status_code)
+
+        # Verified author credential does not echo the raw token back.
+        verified = client.get("/api/v1/auth/session", headers={AUTHOR_HEADER: "test-author-token"})
+        self.assertEqual(200, verified.status_code)
+        self.assertTrue(verified.json()["authenticated"])
+        self.assertEqual("verified", verified.json()["bootstrapMode"])
+        self.assertNotIn("token", verified.json())
+
 
 class OsSafetyTests(unittest.TestCase):
     def test_windows_interpreter_suffixes_are_normalized(self):

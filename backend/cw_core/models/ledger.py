@@ -39,6 +39,19 @@ def _serialize(method):
     return wrapper
 
 
+class _DecimalSumAggregate:
+    def __init__(self) -> None:
+        self.total = Decimal(0)
+
+    def step(self, value: Any) -> None:
+        if value is None:
+            return
+        self.total += _entry_amount(value)
+
+    def finalize(self) -> str:
+        return format(self.total, "f")
+
+
 class UsageLedger:
     def __init__(self, db, clock, prices: PriceBook) -> None:
         self.db = db
@@ -47,6 +60,8 @@ class UsageLedger:
         self.budget = BudgetService(db, clock)
         self._settle_lock = threading.RLock()
         self._last_stale_recovery_ts: Optional[float] = None
+        if hasattr(self.db, "create_aggregate"):
+            self.db.create_aggregate("cw_decimal_sum", 1, _DecimalSumAggregate)
 
     def reserve(
         self,
@@ -595,6 +610,82 @@ class UsageLedger:
             groups.append(rendered)
         return groups, unknown
 
+    def _sql_cost_totals(
+        self,
+        *,
+        key_expr: str,
+        clauses: List[str],
+        params: List[Any],
+    ) -> tuple[List[Dict[str, Any]], int]:
+        """Compute full grouped totals via SQL GROUP BY without materializing all attempts."""
+        where_sql = " AND ".join(clauses)
+        grp_rows = self.db.query(
+            f"SELECT {key_expr} AS grp FROM model_attempts a WHERE {where_sql}"
+            " GROUP BY grp ORDER BY MIN(a.started_utc), MIN(a.attempt_id)",
+            params,
+        )
+        buckets: Dict[str, Dict[str, Any]] = {
+            row["grp"]: {"group": row["grp"], "byCurrency": {}} for row in grp_rows
+        }
+        agg_rows = self.db.query(
+            f"SELECT {key_expr} AS grp,"
+            " ce.currency AS currency,"
+            " ce.charge_kind AS charge_kind,"
+            " CASE WHEN ce.charge_kind='billed' AND (ce.adjustment='refund' OR ce.amount LIKE '-%') THEN 1 ELSE 0 END AS is_refund,"
+            " COUNT(*) AS cnt,"
+            " cw_decimal_sum(ce.amount) AS total_amount"
+            " FROM model_attempts a"
+            " JOIN charge_entries ce ON ce.attempt_id = a.attempt_id"
+            f" WHERE {where_sql} AND ce.charge_kind IN ('billed','rated','estimated') AND ce.amount IS NOT NULL"
+            " GROUP BY grp, ce.currency, ce.charge_kind, is_refund"
+            " ORDER BY grp, ce.currency",
+            params,
+        )
+        for row in agg_rows:
+            bucket = buckets.setdefault(row["grp"], {"group": row["grp"], "byCurrency": {}})
+            currency = row["currency"]
+            target = bucket["byCurrency"].setdefault(
+                currency,
+                {"billed": Decimal(0), "rated": Decimal(0), "estimated": Decimal(0),
+                 "refund": Decimal(0), "billedGross": Decimal(0), "count": 0},
+            )
+            value = _entry_amount(row["total_amount"] or "0")
+            kind = row["charge_kind"]
+            target[kind] += value
+            if kind == "billed":
+                if int(row["is_refund"] or 0):
+                    target["refund"] += -value
+                else:
+                    target["billedGross"] += value
+            target["count"] += int(row["cnt"] or 0)
+        groups = []
+        for bucket in buckets.values():
+            rendered = {"group": bucket["group"], "byCurrency": {}}
+            for currency, entry in bucket["byCurrency"].items():
+                rendered["byCurrency"][currency] = {
+                    "billed": format_money(entry["billed"]),
+                    "rated": format_money(entry["rated"]),
+                    "estimated": format_money(entry["estimated"]),
+                    "refund": format_money(entry["refund"]),
+                    "billedGross": format_money(entry["billedGross"]),
+                    "count": entry["count"],
+                }
+            groups.append(rendered)
+        unknown_total = int(
+            self.db.scalar(
+                f"SELECT COUNT(*) FROM model_attempts a WHERE {where_sql}"
+                " AND NOT EXISTS ("
+                "   SELECT 1 FROM charge_entries ce"
+                "   WHERE ce.attempt_id = a.attempt_id"
+                "     AND ce.charge_kind IN ('billed','rated','estimated')"
+                "     AND ce.amount IS NOT NULL"
+                " )",
+                params,
+            )
+            or 0
+        )
+        return groups, unknown_total
+
     def costs(
         self,
         *,
@@ -658,12 +749,9 @@ class UsageLedger:
             last = page_rows[-1]
             next_cursor = f"{last['started_utc']}|{last['attempt_id']}"
         if has_more:
-            all_rows = self.db.query(
-                f"SELECT a.attempt_id, a.started_utc, {key_expr} AS grp FROM model_attempts a WHERE "
-                + " AND ".join(clauses) + " ORDER BY a.started_utc, a.attempt_id",
-                params,
+            totals, total_unknown = self._sql_cost_totals(
+                key_expr=key_expr, clauses=clauses, params=params
             )
-            totals, total_unknown = self._cost_aggregates(all_rows)
         else:
             totals, total_unknown = groups, page_unknown
         return {

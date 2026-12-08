@@ -1,5 +1,21 @@
 # PR6 修复交接
 
+## 2026-12-08 续接 · Draft PR #7（工程/CI 尾项 + OFM 免费渠道移除）
+
+**继续在 `fix/pr6-security-wave1` 工作。当前仍为 Draft，待代码冻结重算 `manifest/buildId` 与真机端到端验收后方可合并或发行。** 本轮在 `77d81e6` 之后完成以下收口：
+
+- **CI 缺包修复**：`.github/workflows/agent-candidate.yml` 补齐 `python-multipart`。
+- **F4 一次性 bootstrap**：`backend/cw_adapters/api/server.py` 新增 `X-ChapterWhale-Bootstrap` 一次性限时兑换码（消费即失效、过期拒绝）；已验证作者凭据访问 `/api/v1/auth/session` 不再回显明文 token。
+- **F10 SQL 下推聚合**：`backend/cw_adapters/sqlite/db.py` + `backend/cw_core/models/ledger.py` 新增 `cw_decimal_sum` 聚合函数与 `_sql_cost_totals()`，分页时按 SQL `GROUP BY` 汇总全量 `totals` 与 `unknownCount`。
+- **F19 / F101 / F102 彻底移除关闭**：删除 `backend/vendor/our-free-model-source`、`ofm-source-lock.json`、`LICENSES/MIT-our-free-model.txt`、`ofm_service.mjs`、`ofm-channel-card.*`、`free-models.*`；退役 `ofm_runtime.py`、`free_pool.py`、`free_model_api.py`（410 Gone）及 `providers.py` / `provider_client.py` 对 `ofm_standalone`/`free_pool` 的执行支持；`scripts/check-release.mjs` 新增违禁 OFM 产物与硬编码云凭据扫描硬门禁。
+
+### 仍开放项（真机验证 & 发行冻结）
+
+- **真实环境验证**：本机已检出真实 `DeepSeek Harness 44.7.0`（`%LOCALAPPDATA%\Programs\DeepSeek Harness\DeepSeek Harness.exe`）；仍需真机 DSH 宿主端到端挂载、正常 Windows 用户配置下 DPAPI、macOS 真机安装与钥匙串、真实番茄发布外部回执对账。
+- **发行冻结**：代码未冻结，刻意保留原 `manifest/buildId`（待上述真机验收后统一重算）。
+
+---
+
 ## 2026-12-08 续接 · Draft PR #7（F18 + B08 + B12 本仓收尾）
 
 **继续在 `fix/pr6-security-wave1` 工作。当前仍为 Draft，真机/上游/发行冻结未完成前不可合并或发行。** 本轮基于 `a96bd12` 继续追加修复并完成本地回归（不含新 `manifest/buildId`）。

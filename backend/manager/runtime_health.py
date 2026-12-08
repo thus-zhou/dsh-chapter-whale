@@ -13,7 +13,7 @@ def release_id():
     root=Path(__file__).resolve().parents[1]
     paths=[*sorted((root/'integration').glob('*.py')),*sorted((root/'manager').glob('*.py')),
         *sorted((root/'manager/static').glob('*.*')),root/'fanqie_auto_publish/publish.py',root/'fanqie_auto_publish/publication_safety.py',
-        *sorted((root/'integration').glob('*.mjs')),root/'vendor/ofm-source-lock.json',
+        *sorted((root/'integration').glob('*.mjs')),
         *(root/'webnovel-writer/backend/services'/name for name in ('ai_service.py','skill_executor.py'))]
     for tree in sorted(root.glob("cw_*")):
         paths.extend(sorted(tree.rglob("*.py"), key=lambda p: p.as_posix()))

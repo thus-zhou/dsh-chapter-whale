@@ -1344,11 +1344,6 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
                     load_ai(migrate=True)
                 except Exception:
                     pass
-                try:
-                    from integration import ofm_runtime
-                    ofm_runtime.restore_if_enabled()
-                except Exception:
-                    pass
             threading.Thread(target=_restore_ofm, daemon=True).start()
         yield
         for pending in (task, notify_task):

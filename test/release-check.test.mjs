@@ -27,7 +27,6 @@ const SOURCES = {
   'backend/integration/__init__.py': '\n',
   'backend/fanqie_auto_publish/publication_safety.py': 'print("safety")\n',
   'backend/webnovel-writer/skill.md': '# skill\n',
-  'backend/vendor/ofm.py': 'print("ofm")\n',
 };
 
 async function makePackage() {
@@ -93,6 +92,27 @@ test('P02 清单列了磁盘上没有的文件必须失败', async () => {
     const result = run(root, ['--local']);
     assert.equal(result.code, 1);
     assert.match(result.out, /缺失：backend\/vendor\/missing_module\.py/);
+  });
+});
+
+test('P02 禁止残留已退役的 OFM 产物与硬编码云凭据', async () => {
+  await withPackage(async (root) => {
+    const ofmDir = join(root, 'backend', 'vendor', 'our-free-model-source', 'src');
+    await mkdir(ofmDir, { recursive: true });
+    await writeFile(join(ofmDir, 'index.js'), 'export default {};\n');
+    const result = run(root, ['--local']);
+    assert.equal(result.code, 1);
+    assert.match(result.out, /已退役 OFM 产物/);
+  });
+
+  await withPackage(async (root) => {
+    await writeFile(
+      join(root, 'backend', 'integration', 'leaked.js'),
+      "const cfg = { accessKeySecret: 'fakeSecretLiteral1234567890' };\n",
+    );
+    const result = run(root, ['--local']);
+    assert.equal(result.code, 1);
+    assert.match(result.out, /疑似硬编码第三方云凭据/);
   });
 });
 

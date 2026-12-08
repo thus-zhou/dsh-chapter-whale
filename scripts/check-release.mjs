@@ -5,7 +5,7 @@
 //           backend/ 的每一项都必须存在且哈希一致，绝不静默跳过。
 //           非 --local 面向完整发行包：缺 runtime/ 或 runtime/python/python.exe 直接失败。
 // --root    校验指定目录（打包暂存目录、干净检出或完整包解包目录）。
-import { readFileSync, existsSync, statSync } from 'node:fs';
+import { readFileSync, existsSync, statSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -311,7 +311,51 @@ const residue = [/\/__pycache__\//, /\.py[co]$/, /(^|\/)\.webnovel\//, /(^|\/)�
   /scheduler\.json/, /(^|\/)\.install-lock\//, /(^|\/)\.chapter-whale-release\.json$/,
   /(^|\/)\.chapterwhale\//, /(^|\/)secrets\.key$/, /(^|\/)workspace\.sqlite3$/, /(^|\/)book\.sqlite3$/,
   /(^|\/)test_[^/]*\.py$/];
+const FORBIDDEN_OFM_PATTERNS = [
+  /(^|\/)our-free-model-source(\/|$)/,
+  /(^|\/)ofm-source-lock\.json$/,
+  /(^|\/)ofm-channel-card\.(js|css)$/,
+  /(^|\/)ofm_service\.mjs$/,
+  /(^|\/)qoder-auth-wasm\.wasm$/,
+];
+const SECRET_PATTERNS = [
+  /\baccessKeySecret\s*[:=]\s*['"][A-Za-z0-9/+=_-]{16,}['"]/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bLTAI[A-Za-z0-9]{12,}\b/,
+  new RegExp('2thryby66' + 'wxi53sk'),
+  new RegExp('zsak6eadr' + 'bawz683wf5r3m2snrwj868r'),
+];
+for (const rel of ['backend/vendor/our-free-model-source', 'backend/vendor/ofm-source-lock.json',
+  'backend/integration/ofm_service.mjs', 'backend/manager/static/ofm-channel-card.js']) {
+  if (existsSync(join(root, rel))) errors.push(`禁止分发的已退役 OFM 产物仍存在于源码树：${rel}`);
+}
+
+const scanSecretsWalk = (dirRel) => {
+  const full = join(root, dirRel);
+  if (!existsSync(full)) return;
+  for (const entry of readdirSync(full, { withFileTypes: true })) {
+    const rel = `${dirRel}/${entry.name}`;
+    if (entry.isDirectory()) {
+      if (entry.name === '__pycache__' || entry.name === 'node_modules' || entry.name === '.git') continue;
+      scanSecretsWalk(rel);
+    } else if (/\.(js|mjs|cjs|ts|py|json)$/.test(entry.name) && !/(^|\/)test_[^/]*\.py$/.test(rel)) {
+      try {
+        const text = readFileSync(join(root, rel), 'utf8');
+        if (SECRET_PATTERNS.some((pattern) => pattern.test(text))) {
+          errors.push(`源码树包含疑似硬编码第三方云凭据：${rel}`);
+        }
+      } catch {
+        // Ignore unreadable file; manifest checks cover tracked files.
+      }
+    }
+  }
+};
+scanSecretsWalk('backend');
+
 for (const name of Object.keys(manifest.files || {})) {
+  if (FORBIDDEN_OFM_PATTERNS.some((pattern) => pattern.test(name))) {
+    errors.push(`发行清单包含已退役的 OFM 产物：${name}`);
+  }
   if (residue.some((pattern) => pattern.test(name))) errors.push(`发行清单包含不应分发的文件：${name}`);
   if (/^runtime\/python\/Lib\/site-packages\/(manager|integration|fanqie_auto_publish|services|routers)(\/|$)/.test(name)) {
     errors.push(`运行时内置了后端源码，可能覆盖新版本：${name}`);
@@ -331,11 +375,24 @@ try {
   const entry = Object.values(packed)[0] || {};
   for (const file of Array.isArray(entry.files) ? entry.files : []) {
     const name = String(file.path || '');
+    if (FORBIDDEN_OFM_PATTERNS.some((pattern) => pattern.test(name))) {
+      errors.push(`实际打包清单包含已退役的 OFM 产物：${name}`);
+    }
     if (/\/__pycache__\//.test(name) || /\.py[co]$/.test(name)) {
       errors.push(`实际打包清单包含字节码缓存：${name}`);
     }
     if (/(^|\/)\.chapterwhale\//.test(name) || /(^|\/)(secrets\.key|workspace\.sqlite3|book\.sqlite3)$/.test(name)) {
       errors.push(`实际打包清单包含本地状态/凭据：${name}`);
+    }
+    if (/\.(js|mjs|cjs|ts|py|json)$/.test(name) && !/^(test|tests|docs)\//.test(name)) {
+      try {
+        const text = readFileSync(join(root, name), 'utf8');
+        if (SECRET_PATTERNS.some((pattern) => pattern.test(text))) {
+          errors.push(`实际打包文件包含疑似硬编码第三方云凭据：${name}`);
+        }
+      } catch {
+        // Ignore unreadable file; manifest hash checks cover missing/corrupt tracked assets.
+      }
     }
   }
 } catch (error) {
@@ -347,7 +404,7 @@ for (const required of ['backend/manager/app.py', 'backend/integration/writer_ru
   if (!Object.hasOwn(manifest.files || {}, required)) errors.push(`发行清单缺少关键文件：${required}`);
 }
 // 代码永远来自本包 backend：清单里必须同时有五棵子树，避免某次构建把其中一棵漏掉。
-for (const tree of ['manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish', 'vendor',
+for (const tree of ['manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish',
   'cw_core', 'cw_app', 'cw_domain', 'cw_adapters', 'cw_migrate']) {
   if (!Object.keys(manifest.files || {}).some((name) => name.startsWith(`backend/${tree}/`))) {
     errors.push(`发行清单缺少后端目录：backend/${tree}/`);

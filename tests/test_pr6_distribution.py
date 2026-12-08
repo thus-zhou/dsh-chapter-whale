@@ -15,22 +15,24 @@ BACKEND = Path(__file__).resolve().parents[1] / "backend"
 
 
 class DistributionTests(unittest.TestCase):
-    def test_each_vendor_license_is_verified(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            shutil.copytree(BACKEND / "vendor", root / "vendor")
-            source = root / "vendor" / "our-free-model-source"
-            licenses = sorted(source.rglob("LICENSE"))
-            self.assertEqual(3, len(licenses))
-            with patch.object(ofm_runtime, "ROOT", root):
-                ofm_runtime.verify_source()
-                for license_file in licenses:
-                    with self.subTest(path=license_file.relative_to(source)):
-                        original = license_file.read_bytes()
-                        license_file.write_bytes(original + b"changed")
-                        with self.assertRaises(ValueError):
-                            ofm_runtime.verify_source()
-                        license_file.write_bytes(original)
+    def test_ofm_artifacts_and_credentials_removed_and_blocked(self):
+        repo_root = BACKEND.parent
+        removed_paths = [
+            BACKEND / "vendor" / "our-free-model-source",
+            BACKEND / "vendor" / "ofm-source-lock.json",
+            BACKEND / "integration" / "ofm_service.mjs",
+            BACKEND / "manager" / "static" / "ofm-channel-card.js",
+            BACKEND / "manager" / "static" / "free-models.js",
+            repo_root / "LICENSES" / "MIT-our-free-model.txt",
+        ]
+        for path in removed_paths:
+            self.assertFalse(path.exists(), f"retired OFM artifact still exists: {path}")
+        status = ofm_runtime.status()
+        self.assertTrue(status["removed"])
+        self.assertFalse(status["running"])
+        self.assertFalse(ofm_runtime.restore_if_enabled())
+        with self.assertRaises(RuntimeError):
+            ofm_runtime.ensure_started(start=True)
 
     def test_manager_identity_changes_for_each_agent_tree(self):
         with tempfile.TemporaryDirectory() as tmp:

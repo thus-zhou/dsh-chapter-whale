@@ -52,7 +52,7 @@ def write_manifest(runtime_version=None, source_only=False):
     mac_lock = ROOT / 'deploy/macos/requirements-macos.txt'
     files = {'deploy/macos/requirements-macos.txt': hashlib.sha256(mac_lock.read_bytes()).hexdigest()}
     roots = [ROOT / 'backend' / name for name in
-             ('manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish', 'vendor',
+             ('manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish',
               'cw_core', 'cw_domain', 'cw_adapters', 'cw_migrate', 'cw_app')]
     roots += [ROOT / 'contracts' / 'v1', ROOT / 'packages' / 'workbench' / 'dist', ROOT / 'packages' / 'host-dsh' / 'dist']
     runtime_roots = [runtime / 'python', runtime / 'browsers']

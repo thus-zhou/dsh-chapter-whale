@@ -77,6 +77,10 @@ class Database:
             return default
         return row[0]
 
+    def create_aggregate(self, name: str, num_params: int, aggregate_class: Any) -> None:
+        with self._lock:
+            self._conn.create_aggregate(name, num_params, aggregate_class)
+
     @contextmanager
     def tx(self, *, immediate: bool = True) -> Iterator[sqlite3.Connection]:
         with self._lock:

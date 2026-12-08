@@ -94,7 +94,7 @@ def install(app, load, config_path, *, costs_db=None):
         transaction(lambda doc:None);return listing()
     @app.post('/api/ai/providers')
     def add(payload:dict):
-        if payload.get('protocol') in {'free_pool','ofm_standalone'}:raise ValueError('请在免费额度工作台创建此托管连接')
+        if payload.get('protocol') in {'free_pool','ofm_standalone'}:raise ValueError('免费渠道功能已移出发行包，请改用自有 API 或 DSH 宿主模型')
         def change(doc):
             updated,identity=providers.save(doc,None,payload);doc.clear();doc.update(updated);return identity
         return {'id':transaction(change),**listing()}
@@ -102,7 +102,7 @@ def install(app, load, config_path, *, costs_db=None):
     def update(identity:str,payload:dict):
         def change(doc):
             if identity not in doc['providers']:raise KeyError('供应商不存在')
-            if doc['providers'][identity].get('protocol') in {'free_pool','ofm_standalone'} or payload.get('protocol') in {'free_pool','ofm_standalone'}:raise ValueError('请在免费额度工作台管理此连接')
+            if doc['providers'][identity].get('protocol') in {'free_pool','ofm_standalone'} or payload.get('protocol') in {'free_pool','ofm_standalone'}:raise ValueError('免费渠道功能已移出发行包，请移除该旧连接并改用自有 API 或 DSH 宿主模型')
             updated,_=providers.save(doc,identity,payload);doc.clear();doc.update(updated)
         transaction(change);return listing()
     @app.delete('/api/ai/providers/{identity}')

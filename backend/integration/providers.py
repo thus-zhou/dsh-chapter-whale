@@ -7,7 +7,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-PROTOCOLS = {'openai_compatible', 'dsh_local', 'dsh_channel','ofm_standalone','free_pool'}
+PROTOCOLS = {'openai_compatible', 'dsh_local', 'dsh_channel'}
+RETIRED_PROTOCOLS = {'ofm_standalone', 'free_pool'}
 
 
 def permits_project(provider, project):
@@ -99,6 +100,8 @@ def resolve(config, binding):
     provider = pool.get(identity)
     if not isinstance(provider, dict) or not provider.get('enabled', True):
         raise ValueError('模型供应商不存在或已停用')
+    if provider.get('protocol') in RETIRED_PROTOCOLS:
+        raise ValueError('免费渠道功能已移出发行包，请在模型设置中切换到自有 API 或 DSH 宿主模型')
     if provider.get('protocol') not in PROTOCOLS:
         raise ValueError('暂不支持此原生协议，请使用 OpenAI 兼容接口')
     from .model_roles import validate_url
@@ -136,8 +139,10 @@ def save(config, identity, payload):
         models_payload = list(dict.fromkeys(x.strip() for x in models_payload))
     url = validate_url(payload.get('base_url', old.get('base_url', '')))
     protocol = payload.get('protocol', old.get('protocol', 'openai_compatible'))
+    if protocol in RETIRED_PROTOCOLS:
+        raise ValueError('免费渠道功能已移出发行包，请改用自有 API 或 DSH 宿主模型')
     if protocol not in PROTOCOLS:raise ValueError('不支持的供应商协议')
-    if protocol in {'dsh_local','dsh_channel','ofm_standalone','free_pool'}:
+    if protocol in {'dsh_local','dsh_channel'}:
         from urllib.parse import urlsplit
         if urlsplit(url).hostname not in {'127.0.0.1', 'localhost', '::1'}:
             raise ValueError('dsh 网关必须是本机地址')
@@ -188,13 +193,8 @@ def discover(config, identity):
     item = config.get('providers', {}).get(identity)
     if not item:raise KeyError('供应商不存在')
     if not item.get('api_key'):raise ValueError('此供应商尚未保存密钥，不会借用环境或其他供应商凭据')
-    if item.get('protocol')=='free_pool':return {'models':['auto'],'count':1}
-    if item.get('protocol')=='ofm_standalone':
-        from . import ofm_runtime
-        value=ofm_runtime.request('/api/management/summary')
-        models=[r['id'] for r in value.get('catalog',[]) if r.get('routable')]
-        item.update(models=models,last_check={'at':datetime.now(timezone.utc).isoformat(),'status':'models_read','count':len(models)})
-        return {'models':models,'count':len(models)}
+    if item.get('protocol') in RETIRED_PROTOCOLS:
+        raise ValueError('免费渠道功能已移出发行包，请改用自有 API 或 DSH 宿主模型')
     if item.get('protocol')=='dsh_channel':
         from . import free_channels
         from urllib.parse import urlsplit

@@ -46,7 +46,6 @@ const CODE = {
   'integration/writer_runner.py': `${NEW_MARKER}\nprint("integration")\n`,
   'webnovel-writer/skill.md': `${NEW_MARKER}\n`,
   'fanqie_auto_publish/publish.py': `${NEW_MARKER}\n`,
-  'vendor/ofm.py': `${NEW_MARKER}\n`,
   'cw_core/__init__.py': `${NEW_MARKER}\n`,
   'cw_domain/__init__.py': `${NEW_MARKER}\n`,
   'cw_adapters/__init__.py': `${NEW_MARKER}\n`,

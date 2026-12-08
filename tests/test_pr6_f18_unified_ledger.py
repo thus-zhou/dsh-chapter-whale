@@ -417,6 +417,75 @@ class UnifiedLedgerF18Tests(unittest.TestCase):
         finally:
             lconn.close()
 
+    def test_costs_sql_totals_matches_full_aggregation_at_scale(self):
+        from cw_core.models.pricing import Usage
+
+        clock = FixedClock()
+        app = self.app(FakeModel([{"text": "ok"}]), clock=clock)
+        app.prices.upsert("p1", "m1", expected_rev=0, rate={"currency": "CNY", "input": "1", "output": "2"})
+        app.prices.upsert("p2", "m2", expected_rev=0, rate={"currency": "USD", "input": "2", "output": "4"})
+
+        # Create 600 attempts across scenes, currencies, refunds, and unknowns.
+        for i in range(600):
+            if i % 5 == 0:
+                provider_id, model_id = "p2", "m2"
+                usage = Usage(uncached_input=1000, cache_read=0, cache_write=0, output_total=500)
+            elif i % 7 == 0:
+                provider_id, model_id = "p1", "m1"
+                usage = None
+            else:
+                provider_id, model_id = "p1", "m1"
+                usage = Usage(uncached_input=2000, cache_read=0, cache_write=0, output_total=1000)
+            att = app.ledger.reserve(
+                logical_call_id=f"lc_scale_{i}",
+                ordinal=1,
+                scope="workspace",
+                scene="draft" if i % 2 == 0 else "polish",
+                provider_id=provider_id,
+                model_id=model_id,
+                config_rev=1,
+                effort_requested="auto",
+                effort_effective="auto",
+            )
+            app.ledger.dispatch(att["attemptId"])
+            app.ledger.settle(
+                att["attemptId"],
+                usage=usage,
+                status="success" if usage is not None else "unknown_charge",
+            )
+            if i % 15 == 0 and usage is not None:
+                cur = "USD" if provider_id == "p2" else "CNY"
+                app.ledger.import_bill(
+                    [
+                        {
+                            "providerId": provider_id,
+                            "invoiceId": f"inv-{i}",
+                            "lineId": "l1",
+                            "attemptId": att["attemptId"],
+                            "amount": "0.50",
+                            "currency": cur,
+                        },
+                        {
+                            "providerId": provider_id,
+                            "invoiceId": f"inv-{i}",
+                            "lineId": "l2",
+                            "attemptId": att["attemptId"],
+                            "amount": "-0.10",
+                            "currency": cur,
+                            "refundOfLineId": "l1",
+                        },
+                    ],
+                    preview=False,
+                )
+
+        paged = app.ledger.costs(group_by="scene", limit=50)
+        self.assertTrue(paged["truncated"])
+        self.assertTrue(paged["totalsComplete"])
+        full = app.ledger.costs(group_by="scene", limit=1000)
+        self.assertFalse(full["truncated"])
+        self.assertEqual(full["totals"], paged["totals"])
+        self.assertEqual(full["unknownCount"], paged["unknownCount"])
+
 
 def legacy_usage(payload):
     from cw_core.models.metered import _usage

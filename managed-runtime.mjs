@@ -16,14 +16,14 @@ export const PACKAGE_ROOT = dirname(fileURLToPath(import.meta.url));
 let expectedRelease;
 export function expectedManagerRelease() {
   if (expectedRelease) return expectedRelease;
-  const files = Object.keys(JSON.parse(readFileSync(join(PACKAGE_ROOT, 'runtime-manifest.json'), 'utf8')).files);
+  const files = Object.keys(JSON.parse(readFileSync(join(PACKAGE_ROOT, 'runtime-manifest.json'), 'utf8')).files)
+    .filter((n) => existsSync(join(PACKAGE_ROOT, n)));
   const groups = [
     files.filter(n => /^backend\/integration\/[^/]+\.py$/.test(n)).sort(),
     files.filter(n => /^backend\/manager\/[^/]+\.py$/.test(n)).sort(),
     files.filter(n => /^backend\/manager\/static\/[^/]+\.[^/]+$/.test(n)).sort(),
     ['backend/fanqie_auto_publish/publish.py', 'backend/fanqie_auto_publish/publication_safety.py'],
     files.filter(n => /^backend\/integration\/[^/]+\.mjs$/.test(n)).sort(),
-    ['backend/vendor/ofm-source-lock.json'],
     ['ai_service.py', 'skill_executor.py'].map(n => `backend/webnovel-writer/backend/services/${n}`),
     files.filter(n => /^backend\/cw_[^/]+\/.*\.py$/.test(n)).sort(),
   ];
@@ -244,7 +244,7 @@ export async function downloadRuntime(workspace, manifest) {
 //   runtimeSource —— 内置 runtime，或按发行清单下载并逐一校验过的 runtime 包。
 // 下载包即使夹带 backend 目录也不会被复制或执行，否则一次降级下载就能悄悄把
 // 新版本代码换成旧后端。
-const CODE_TREES = ['manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish', 'vendor',
+const CODE_TREES = ['manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish',
   'cw_core', 'cw_domain', 'cw_adapters', 'cw_migrate', 'cw_app'];
 // 作者数据与登录态：升级清理永远不碰。
 const AUTHOR_DATA_TREES = ['accounts', 'books', 'integration_data', 'playwright-browsers', '.venv'];
