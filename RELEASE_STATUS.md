@@ -6,6 +6,9 @@
 
 候选分支**未**创建 GitHub Release、未发布 npm，也未重建 Windows 轻量包运行时；安装包仍复用已发布的 v0.7.0 运行时。切换开关为 `CW_AGENT_V1=1`（后端挂载）与插件配置 `agentV1=true`（语义工具），关闭即回退旧入口。
 
+- **候选 CI 门禁（提交 `71665cf`）**：`Agent candidate`（`48006572086`）与 `Source checks`（`48006566652` / `48006572006`，12/12 作业，含 Apple Silicon 与 Intel `macos-first-start`）均已全绿通过。
+- **Windows 真机首启与真实 DSH 宿主隔离联调**：基于 `48006572086` 产出的候选包 `dsh-chapter-whale-0.8.0.tgz`（`11,210,290` B，SHA-256 `ba2d9cb0066731528b20b6070fe80dc44b0f5b317759be9994d04d87058ca64a`），`scripts/verify-package.mjs`（拉取 `v0.7.0` 运行时）、Windows DPAPI 探针及真实 `DeepSeek Harness 0.2.2-rc.3` 隔离 profile 宿主联调（9/9 项）均已通过；macOS 物理机、真实付费模型账单与真实番茄发布仍待外部环境验收。
+
 
 ## 0.8.0 已发布版本
 

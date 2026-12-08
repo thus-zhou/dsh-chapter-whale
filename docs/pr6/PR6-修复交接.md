@@ -7,8 +7,10 @@
 - **集成测试对齐 OFM 退役**：更新 `backend/integration/free_pool.py`（补齐 `PoolWait` 与 `next_day` 兼容签名）及 `test_audit_fix_d.py`、`test_model_gateway.py`、`test_secrets.py` 中对已移除 OFM/free-pool 能力的测试预期（保留全部付费主模型隔离、允许项目白名单与凭据加密保护断言）。
 - **门禁脚本容错**：`scripts/check-release.mjs` 的 `scanSecretsWalk` 对本机不可读目录做 `try/catch` 跳过并记录 note，不再因遗留无权限临时目录中断本地门禁。
 - **清单与合规文档同步**：同步更新 `runtime-manifest.json`、`runtime-download.json`、`RELEASE_STATUS.md` 与 `docs/license-decision.md`。
-- **CI 复核与 macOS Python 版本边界修复**：`72119c6` 上 `Agent candidate`（`48003059593`）已全绿通过；`Source checks`（`48003051829`）11/12 作业通过（含 `macos-first-start (macos-15-intel)`），仅 `macos-first-start (macos-latest)`（`macos-26-arm64`）因 `findMacPython()` 选中 Homebrew Python 3.14 与 3.11–3.13 wheel 锁不匹配失败。已将 `managed-runtime.mjs::findMacPython()` 约束为 `(3, 11) <= sys.version_info[:2] <= (3, 13)` 并补齐候选列表与回归测试。
-- **仍待真机验收**：真实 `DeepSeek Harness 44.7.0` 桌面端挂载与端到端调用、macOS 真机钥匙串安装、真实番茄账号外部发布。
+- **CI 全绿（`71665cf`）**：`Agent candidate`（`48006572086`）与 `Source checks`（`48006566652` / `48006572006`，12/12 作业，含 Ubuntu/Windows/macOS × Python 3.11/3.13、`baseline-index`、以及 Apple Silicon `macos-latest` 与 Intel `macos-15-intel` 的 `macos-first-start`）已全部通过。此前在 `c983454` 将 `managed-runtime.mjs::findMacPython()` 约束为 `(3, 11) <= sys.version_info[:2] <= (3, 13)` 并于 `71665cf` 修复了 `test/managed-runtime.test.mjs` 的纯 Node runner 跨平台兼容。
+- **Windows 真机首启与 DPAPI 实测通过**：下载 `48006572086` 产出的 `dsh-chapter-whale-0.8.0.tgz`（`11,210,290` B，SHA-256 `ba2d9cb0066731528b20b6070fe80dc44b0f5b317759be9994d04d87058ca64a`），运行 `node scripts/verify-package.mjs` 从 GitHub Release 拉取 `v0.7.0` 固定运行时并校验 `3456` 项清单、启动内置 Python 3.13.17 服务及完整启停（`success: true`，`0` 错误）；本机正常用户会话下 `tests.test_model_adapters`（15 项，1 跳过）与 `python -m integration.credential_codec probe`（返回 `ok`）均通过。
+- **真实 `DeepSeek Harness 0.2.2-rc.3` 隔离宿主联调通过**：在独立临时 `DSH_HOME` profile（`cw-e2e`）安装上述候选 `.tgz` 并以 `dsh.cmd cw-e2e --no-open` 启动真实宿主，实测通过 9 项端到端校验：同源 `_session` 发证、跨域 `Origin` 403 拦截、`_service` 拉起后端、`/api/overview` 200、退役 OFM `/api/free-model/status` (`removed: true`) 与 `PUT /pool` (`410`)、`/api/v1/auth/session` 匿名 403 与授权 200（无明文 token 回显）、`/api/v1/books` + `/sessions` + `/snapshot` 全链路往返、非 API 路由 `/` 白名单拒绝（400）及 `_stop` 干净退出。
+- **仍待外部人工/硬件验收边界**：macOS 物理机钥匙串与真机 DSH 安装、真实付费大模型账号 API Key 扣费生成、真实番茄账号外部发布写入仍待对应真实凭据/硬件环境验收。
 
 ---
 
