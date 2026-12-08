@@ -91,6 +91,16 @@ def model_efforts(model_id: str, base_url: str = "") -> list:
 
 
 EFFORT_ORDER = ["auto", "off", "low", "medium", "high", "max"]
+# GPT-style scale shown for every thinking model, whatever its native levels.
+EFFORT_SCALE = ["low", "medium", "high", "max"]
+
+
+def effort_map(efforts: list) -> dict:
+    """Each scale step -> the level the provider really receives (e.g. DeepSeek medium -> high)."""
+    if not [level for level in efforts if level not in ("auto", "off")]:
+        return {}
+    return {level: closest_effort(level, efforts) for level in ["off", *EFFORT_SCALE]
+            if level != "off" or "off" in efforts}
 
 
 def effort_options() -> list:
@@ -387,7 +397,8 @@ class NovelEngineTools:
                         providerId=str(own.get("provider_id")) if custom else None,
                         modelId=model_id if custom else None,
                         modelName=model_id, providerName=str((provider or {}).get("name") or ""),
-                        effort=effort, efforts=efforts, effectiveEffort=closest_effort(effort, efforts))
+                        effort=effort, efforts=efforts, effortMap=effort_map(efforts),
+                        effectiveEffort=closest_effort(effort, efforts))
             if spec.get("option"):
                 option = spec["option"]
                 item["option"] = {"key": option["key"], "label": option["label"],

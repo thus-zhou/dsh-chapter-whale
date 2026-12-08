@@ -55,7 +55,7 @@ class GatewayModelPort:
         config = getattr(gateway, "config", None)
         config = config if isinstance(config, dict) else {}
         default = config.get("default_binding") or {}
-        from cw_adapters.novel_engine import model_efforts
+        from cw_adapters.novel_engine import effort_map, model_efforts
 
         current = str(default.get("model_id") or config.get("model") or "")
         providers = config.get("providers")
@@ -67,6 +67,7 @@ class GatewayModelPort:
                                          "displayName": label, "default": True, "source": "dsh",
                                          "currentModel": current,
                                          "efforts": model_efforts(current, current_url)}]
+        models[0]["effortMap"] = effort_map(models[0]["efforts"])
         for provider_id, provider in (providers or {}).items():
             if not isinstance(provider, dict) or provider.get("enabled") is False:
                 continue
@@ -78,6 +79,7 @@ class GatewayModelPort:
                 models.append({"providerId": str(provider_id), "modelId": model_id,
                                "displayName": model_id, "providerName": name, "source": "custom",
                                "efforts": model_efforts(model_id, str(provider.get("base_url") or ""))})
+                models[-1]["effortMap"] = effort_map(models[-1]["efforts"])
         return models
 
     def capabilities(self, binding) -> Dict[str, Any]:

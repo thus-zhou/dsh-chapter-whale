@@ -4255,13 +4255,15 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
         /* Thinking control: a 深度思考 switch (only when the model can turn
            thinking off) plus a slider over the levels the model really has. */
         function AgentEffortControl(props) {
-          const { efforts, value, options, onChange, disabled } = props;
+          const { efforts, value, options, onChange, disabled, map } = props;
           const allowed = efforts || ['auto'];
-          const steps = allowed.filter((id) => id !== 'auto' && id !== 'off');
+          const scale = map && Object.keys(map).length ? Object.keys(map).filter((id) => id !== 'off') : null;
+          const steps = scale || allowed.filter((id) => id !== 'auto' && id !== 'off');
           if (!steps.length) return e('div', { className: 'cw-agent-effort is-fixed' }, e('span', { className: 'cw-agent-effort-note' }, '此模型不支持调节思考'));
           const canOff = allowed.includes('off');
           const thinking = value !== 'off';
-          const isAuto = value === 'auto' || !allowed.includes(value);
+          const isAuto = value === 'auto' || !steps.concat(['off']).includes(value);
+          const actual = !isAuto && map && map[value] && map[value] !== value ? map[value] : null;
           const index = isAuto ? Math.max(0, steps.indexOf('high')) : Math.max(0, steps.indexOf(value));
           const hint = (options || []).find((item) => item.id === (isAuto ? 'auto' : value));
           return e('div', { className: 'cw-agent-effort', 'data-auto': isAuto ? 'true' : 'false' },
@@ -4286,7 +4288,8 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 type: 'button', className: `cw-agent-effort-auto${isAuto ? ' is-active' : ''}`, disabled,
                 'aria-pressed': isAuto, onClick: () => onChange('auto'),
               }, '自动')) : null,
-            hint && hint.hint ? e('div', { className: 'cw-agent-effort-hint' }, hint.hint) : null);
+            hint && hint.hint ? e('div', { className: 'cw-agent-effort-hint' }, hint.hint,
+              actual ? e('span', { className: 'cw-agent-effort-actual' }, `（此模型最接近的是「${agentEffortLabel(options, actual)}」）`) : null) : null);
         }
 
         function AgentSubAgentCard(props) {
@@ -4310,7 +4313,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               })),
             e('div', { className: 'cw-agent-subagent-field' },
               e('span', { className: 'cw-agent-subagent-label' }, '思考'),
-              e(AgentEffortControl, { efforts: agent.efforts, value: agent.effort, options, disabled: saving, onChange: (effort) => onSave({ effort }) })),
+              e(AgentEffortControl, { efforts: agent.efforts, map: agent.effortMap, value: agent.effort, options, disabled: saving, onChange: (effort) => onSave({ effort }) })),
             agent.option ? e('label', { className: 'cw-agent-subagent-field' },
               e('span', { className: 'cw-agent-subagent-label' }, agent.option.label),
               e('select', {
@@ -4448,7 +4451,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               onAddProvider: hasPresets ? () => setAdding(true) : null,
             }),
             e(AgentEffortControl, {
-              efforts: selected.efforts, value: current.effort || 'auto', options: settings.effortOptions,
+              efforts: selected.efforts, map: selected.effortMap, value: current.effort || 'auto', options: settings.effortOptions,
               disabled: saving, onChange: (effort) => save({ effort }),
             }),
             (settings.subAgents || []).length ? e('button', {

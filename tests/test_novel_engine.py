@@ -285,6 +285,10 @@ class ThinkingLevelTests(unittest.TestCase):
         self.assertEqual(closest_effort("medium", ["auto", "off", "low", "high", "max"]), "high")
         self.assertEqual(closest_effort("off", ["auto", "low", "high", "max"]), "low")
         self.assertEqual(closest_effort("max", ["auto", "low", "medium", "high"]), "high")
+        from cw_adapters.novel_engine import effort_map
+        self.assertEqual(effort_map(["auto", "off", "low", "high", "max"]),
+                         {"off": "off", "low": "low", "medium": "high", "high": "high", "max": "max"})
+        self.assertEqual(effort_map(["auto"]), {})
 
     def test_writer_request_carries_the_native_fields(self):
         import sys
