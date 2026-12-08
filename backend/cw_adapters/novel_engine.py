@@ -103,19 +103,28 @@ def effort_map(efforts: list) -> dict:
             if level != "off" or "off" in efforts}
 
 
-# What each thinking level means for the writing pipeline, on top of the
-# model's own thinking: scene outlines before drafting (0–3 rounds) and
-# review/revise passes after it (0–3).
-WRITING_DEPTH = {
-    "auto": {"scenes": 0, "max_revisions": 1, "summary": "按默认流程：直接写，审稿一轮"},
-    "off": {"scenes": 0, "max_revisions": 0, "summary": "不列细纲、不自检，最快"},
-    "minimal": {"scenes": 0, "max_revisions": 0, "summary": "不列细纲、不自检，最快"},
-    "low": {"scenes": 0, "max_revisions": 1, "summary": "直接写，快速自检一轮"},
-    "medium": {"scenes": 1, "max_revisions": 1, "summary": "先列细纲，再写，自检一轮"},
-    "high": {"scenes": 2, "max_revisions": 1, "summary": "分场景细纲＋设定核对，自检一轮"},
-    "xhigh": {"scenes": 2, "max_revisions": 2, "summary": "分场景细纲，逐段审稿，两轮一致性检查"},
-    "max": {"scenes": 3, "max_revisions": 3, "summary": "最细的场景规划，最多三轮审改"},
+# The writing workflow is its own setting, separate from thinking effort
+# (effort only sets the model's native thinking): scene outlines before
+# drafting (0–3 rounds) and review/revise passes after it (0–3).
+WORKFLOWS = {
+    "direct": {"scenes": 0, "max_revisions": 0, "label": "直写", "summary": "不列细纲、不审稿，最快最省"},
+    "light": {"scenes": 0, "max_revisions": 1, "label": "轻量", "summary": "直接写，审稿一轮"},
+    "standard": {"scenes": 1, "max_revisions": 1, "label": "标准", "summary": "先列细纲再写，审稿一轮"},
+    "full": {"scenes": 2, "max_revisions": 2, "label": "完整", "summary": "分场景细纲，两轮审改，最稳"},
 }
+WORKFLOW_ORDER = ("auto", "direct", "light", "standard", "full")
+
+
+def resolve_workflow(setting: str, count: int = 1) -> str:
+    """"auto" picks per task: a big batch goes light, a chapter or two standard."""
+    if setting in WORKFLOWS:
+        return setting
+    return "light" if count >= 5 else "standard"
+
+
+def workflow_options() -> list:
+    return [{"id": "auto", "label": "自动", "summary": "按任务大小自动选：一两章走标准流程，大批量走轻量"},
+            *({"id": key, "label": value["label"], "summary": value["summary"]} for key, value in WORKFLOWS.items())]
 
 
 def effort_options() -> list:
@@ -123,8 +132,7 @@ def effort_options() -> list:
         from integration.reasoning import HINTS, LABELS
     except ImportError:
         HINTS, LABELS = {}, {}
-    return [{"id": level, "label": LABELS.get(level, level), "hint": HINTS.get(level, ""),
-             "writing": WRITING_DEPTH.get(level, {}).get("summary", "")}
+    return [{"id": level, "label": LABELS.get(level, level), "hint": HINTS.get(level, "")}
             for level in EFFORT_ORDER]
 
 
@@ -644,20 +652,19 @@ class NovelEngineTools:
         op = self.client.post(f"/api/projects/{_pid(args)}/plan", {"count": count})
         return self._dispatch(op, ctx, args, f"规划后续 {count} 章细纲")
 
-    def writer_effort(self) -> str:
-        """The writer sub-agent's thinking level (falls back to the default binding's)."""
-        try:
-            listing = self.client.get("/api/ai/providers") or {}
-        except CwError:
-            return "auto"
-        own = (listing.get("roles") or {}).get("B") or {} if listing.get("multi_model") else {}
-        effort = own.get("reasoning_effort") or (listing.get("default_binding") or {}).get("reasoning_effort")
-        return effort if effort in EFFORT_ORDER else "auto"
+    # The author's workflow preference; the application wires this in.
+    workflow_setting = staticmethod(lambda: "auto")
 
     def write_chapters(self, args, ctx):
         count = min(30, max(1, int(args.get("count") or 1)))
         words = min(10000, max(500, int(args.get("wordCount") or 3500)))
-        depth = WRITING_DEPTH.get(self.writer_effort(), WRITING_DEPTH["auto"])
+        asked = str(args.get("workflow") or "").strip()
+        try:
+            preferred = str(self.workflow_setting() or "auto")
+        except Exception:  # noqa: BLE001 - a broken preference falls back to auto
+            preferred = "auto"
+        workflow = resolve_workflow(asked if asked in WORKFLOWS else preferred, count)
+        depth = WORKFLOWS[workflow]
         revisions = args.get("maxRevisions") if args.get("maxRevisions") is not None else depth["max_revisions"]
         scenes = args.get("scenes") if args.get("scenes") is not None else depth["scenes"]
         body = {"count": count, "word_count": words,
@@ -667,7 +674,7 @@ class NovelEngineTools:
             if len(key) >= 8:
                 body["operation_key"] = key
         op = self.client.post(f"/api/projects/{_pid(args)}/generate", body)
-        return self._dispatch(op, ctx, args, f"续写 {count} 章（每章约 {words} 字）")
+        return self._dispatch(op, ctx, args, f"续写 {count} 章（每章约 {words} 字，{depth['label']}流程）")
 
     def review_chapter(self, args, ctx):
         number = int(args.get("chapter") or 0)
@@ -825,7 +832,10 @@ def register_novel_engine_tools(registry: ToolRegistry, client: EngineClient, *,
         (_spec("novel.write_chapters", 2, "model_call",
                "派后台子任务用写作引擎续写 N 章（含初稿、润色、审查，写入正文）",
                {**_PROJECT, "count": {"type": "integer"}, "wordCount": {"type": "integer"},
-                "maxRevisions": {"type": "integer"}, **_DISPATCH, **_WAIT}, ("projectId",), timeout_ms=long_ms,
+                "maxRevisions": {"type": "integer"},
+                "workflow": {"type": "string", "enum": list(WORKFLOWS),
+                             "description": "写作流程；不填用作者设置。作者要求快写/省钱用 direct 或 light，要求精写用 full"},
+                **_DISPATCH, **_WAIT}, ("projectId",), timeout_ms=long_ms,
                idempotency="operation_key"), tools.write_chapters),
         (_spec("novel.review_chapter", 2, "model_call", "对已写好的某一章做质量与连续性审查",
                {**_PROJECT, "chapter": {"type": "integer"}, **_DISPATCH, **_WAIT}, ("projectId", "chapter"),

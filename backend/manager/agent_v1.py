@@ -225,6 +225,7 @@ def mount(app, *, workspace: Path, db_path: Optional[Path] = None, gateway=None,
     if engine_url:
         from cw_adapters.novel_engine import EngineClient, register_novel_engine_tools
         application.engine = register_novel_engine_tools(application.tools, EngineClient(engine_url))
+        application.engine.workflow_setting = lambda: application.preferences().get("workflow", "auto")
     sub = create_app(application, author_token=token, prefix="")
     app.mount("/api/v1", sub)
     try:

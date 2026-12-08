@@ -56,7 +56,7 @@ class PlanDecisionBody(BaseModel):
 class DecisionBody(BaseModel):
     decision: Literal["allow", "deny"]
     nonce: Optional[str] = None
-    scopeChoice: Literal["once", "book", "tool", "job", "session", "always"] = "once"
+    scopeChoice: Literal["once", "task", "book", "tool", "job", "session", "always"] = "once"
     expectedPolicyRev: Optional[int] = None
 
 

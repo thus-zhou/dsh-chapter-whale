@@ -4261,7 +4261,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const allowed = efforts || ['auto'];
           const scale = map && Object.keys(map).length ? Object.keys(map).filter((id) => id !== 'off') : null;
           const steps = scale || allowed.filter((id) => id !== 'auto' && id !== 'off');
-          if (!steps.length) return e('div', { className: 'cw-agent-effort is-fixed' }, e('span', { className: 'cw-agent-effort-note' }, '此模型不支持调节思考'));
+          if (!steps.length) return e('div', { className: 'cw-agent-effort is-fixed' }, e('span', { className: 'cw-agent-effort-note' }, '此模型没有可调的思考强度，仅调整写作流程'));
           const canOff = allowed.includes('off');
           const thinking = value !== 'off';
           const isAuto = value === 'auto' || !steps.concat(['off']).includes(value);
@@ -4291,8 +4291,22 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 'aria-pressed': isAuto, onClick: () => onChange('auto'),
               }, '自动')) : null,
             hint && hint.hint ? e('div', { className: 'cw-agent-effort-hint' }, hint.hint,
-              hint.writing ? e('span', { className: 'cw-agent-effort-writing' }, ` · 写作流程：${hint.writing}`) : null,
               actual ? e('span', { className: 'cw-agent-effort-actual' }, `（此模型最接近的是「${agentEffortLabel(options, actual)}」）`) : null) : null);
+        }
+
+        function AgentWorkflowControl(props) {
+          const { options, value, onChange, disabled } = props;
+          const list = options || [];
+          if (!list.length) return null;
+          const current = list.find((item) => item.id === value) || list[0];
+          return e('div', { className: 'cw-agent-workflow' },
+            e('div', { className: 'cw-agent-workflow-options', role: 'radiogroup', 'aria-label': '写作流程' },
+              list.map((item) => e('button', {
+                key: item.id, type: 'button', role: 'radio', 'aria-checked': current.id === item.id, disabled,
+                className: `cw-agent-workflow-option${current.id === item.id ? ' is-active' : ''}`,
+                title: item.summary, onClick: () => onChange(item.id),
+              }, item.label))),
+            e('div', { className: 'cw-agent-setting-hint cw-agent-workflow-hint' }, current.summary));
         }
 
         function AgentSubAgentCard(props) {
@@ -4463,7 +4477,9 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               e('div', { className: 'cw-agent-setting-text' },
                 e('div', { className: 'cw-agent-setting-label' }, AGENT_TOOL_LABELS[g.toolPattern] || g.toolPattern),
                 e('div', { className: 'cw-agent-setting-hint' }, [
-                  (g.scope && g.scope.bookId) ? '仅这本书' : '所有作品',
+                  (g.constraints && g.constraints.runId) ? '仅当前任务'
+                    : (g.constraints && g.constraints.sessionId) ? '仅这次对话'
+                      : (g.scope && g.scope.bookId) ? '仅这本书' : '所有作品',
                   g.expiresAt ? `到 ${String(g.expiresAt).slice(0, 10)} 为止` : '',
                 ].filter(Boolean).join(' · '))),
               e(Button, { size: 'sm', kind: 'ghost', className: 'cw-agent-grant-revoke', busy: busy === g.grantId, disabled: Boolean(busy), onClick: () => revoke(g.grantId) }, '撤销')))));
@@ -4506,6 +4522,12 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               e(AgentEffortControl, {
                 efforts: selected.efforts, map: selected.effortMap, value: current.effort || 'auto',
                 options: settings.effortOptions, disabled: saving === 'agent', onChange: (effort) => saveAgent({ effort }),
+              }),
+              e('h4', null, '写作流程'),
+              e('p', { className: 'cw-agent-setting-hint' }, '写章时要不要先列细纲、审几轮。和思考强度分开：思考强度只管模型自己想多深。'),
+              e(AgentWorkflowControl, {
+                options: settings.workflowOptions, value: prefs.workflow || 'auto', disabled: saving === 'prefs',
+                onChange: (workflow) => savePrefs({ workflow }),
               })),
             accounts: () => e('div', { className: 'cw-agent-settings-section' },
               e(AgentSubscriptions, { subscriptions: settings.subscriptions, onSettings, onPickPreset: setPickedPreset }),
@@ -4629,6 +4651,13 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
         };
         const AGENT_ARG_VALUES = { publish_now: '写完立即发布', platform_scheduled: '交给番茄定时发布' };
 
+        const AGENT_APPROVAL_SCOPES = [
+          { id: 'task', label: '这个任务里都允许', hint: '只在当前这件事做完之前有效' },
+          { id: 'session', label: '这次对话都允许', hint: '24 小时内、只在这个对话里有效' },
+          { id: 'book', label: '这本书都允许', hint: '24 小时内、只对这本书有效' },
+          { id: 'always', label: '以后都允许', hint: '所有作品长期有效，可在 设置 › 权限 里撤销' },
+        ];
+
         function agentApprovalRows(preview) {
           let data = null;
           try { data = JSON.parse(preview); } catch { return null; }
@@ -4647,7 +4676,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const rows = agentApprovalRows(approval.preview);
           const canAlways = approval.risk !== 'R3' && approval.destination !== 'novel.publish';
           const decide = (decision, scopeChoice) => {
-            setBusy(scopeChoice === 'always' ? 'always' : decision);
+            setBusy(decision === 'allow' && scopeChoice !== 'once' ? scopeChoice : decision);
             api(`/v1/approvals/${encodeURIComponent(approval.approvalId)}/decision`, {
               method: 'POST', body: { decision, scopeChoice },
             }).then(() => onDone && onDone())
@@ -4663,8 +4692,14 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               : e('pre', { className: 'cw-agent-approval-preview' }, String(approval.preview || '')),
             e('div', { className: 'nh-row cw-agent-approval-actions' },
               e(Button, { size: 'sm', kind: 'primary', className: 'cw-agent-approval-allow', busy: busy === 'allow', disabled: Boolean(busy), onClick: () => decide('allow', 'once') }, '允许这一次'),
-              canAlways ? e(Button, { size: 'sm', className: 'cw-agent-approval-always', busy: busy === 'always', disabled: Boolean(busy), onClick: () => decide('allow', 'always') }, '以后都允许') : null,
-              e(Button, { size: 'sm', kind: 'ghost', className: 'cw-agent-approval-deny', disabled: Boolean(busy), onClick: () => decide('deny', 'once') }, '不要执行')));
+              e(Button, { size: 'sm', kind: 'ghost', className: 'cw-agent-approval-deny', disabled: Boolean(busy), onClick: () => decide('deny', 'once') }, '不要执行')),
+            canAlways ? e('div', { className: 'cw-agent-approval-scopes', role: 'group', 'aria-label': '更大的允许范围' },
+              e('span', { className: 'cw-agent-setting-hint' }, '也可以放宽：'),
+              AGENT_APPROVAL_SCOPES.map((item) => e('button', {
+                key: item.id, type: 'button', title: item.hint, disabled: Boolean(busy),
+                className: `cw-agent-approval-scope${item.id === 'always' ? ' cw-agent-approval-always' : ''}`,
+                onClick: () => decide('allow', item.id),
+              }, busy === item.id ? '处理中…' : item.label))) : null);
         }
 
         const AGENT_MODES = [

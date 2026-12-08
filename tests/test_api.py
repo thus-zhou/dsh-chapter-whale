@@ -198,6 +198,33 @@ class ApiTests(unittest.TestCase):
         again = self.client.post(f"/api/v1/runs/{run_id}/controls", json={"opId": "op_resume2", "action": "resume"})
         self.assertEqual(409, again.status_code)
 
+    def test_allow_for_this_task_covers_the_run_only(self):
+        root = self.app._books[self.book_id].root
+        self.app.loop.model = FakeModel([
+            {"toolCalls": [{"name": "fs.write", "args": {"path": str(root / "a.txt"), "text": "a"}}]},
+            {"toolCalls": [{"name": "fs.write", "args": {"path": str(root / "b.txt"), "text": "b"}}]},
+            {"text": "两个都写好了"},
+            {"toolCalls": [{"name": "fs.write", "args": {"path": str(root / "c.txt"), "text": "c"}}]},
+            {"text": "不该直接写"},
+        ])
+        self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={"clientMessageId": "task-1", "text": "写两个文件"})
+        approval = self.wait_for_pending()["approvals"][0]
+        decided = self.client.post(f"/api/v1/approvals/{approval['approvalId']}/decision",
+                                   json={"decision": "allow", "scopeChoice": "task"})
+        self.assertEqual(200, decided.status_code, decided.text)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not (root / "b.txt").exists():
+            time.sleep(0.02)
+        self.assertTrue((root / "b.txt").exists())  # second write in the same task: no new card
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()["run"]["status"] == "completed":
+                break
+            time.sleep(0.02)
+        self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={"clientMessageId": "task-2", "text": "再写一个"})
+        self.assertTrue(self.wait_for_pending()["approvals"])  # a new task asks again
+        self.assertFalse((root / "c.txt").exists())
+
     def test_snapshot_keeps_older_pending_approval(self):
         target = str(self.app._books[self.book_id].root / "pending.txt")
         self.app.loop.model = FakeModel([

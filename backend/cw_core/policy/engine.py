@@ -124,6 +124,8 @@ class PolicyEngine:
             constraint_error = self._constraints_ok(grant.get("constraints") or {}, constraints or {}, run_mode)
             if constraint_error:
                 continue
+            if not self._same_task(grant.get("constraints") or {}, run_id):
+                continue
             consumed = self.grants.consume(grant["grantId"])
             if not consumed:
                 continue
@@ -173,6 +175,19 @@ class PolicyEngine:
         # grant approved for account A silently applies to account B.
         for key in tool.scope_fields:
             if key not in grant_scope:
+                return False
+        return True
+
+    def _same_task(self, grant_constraints: Dict[str, Any], run_id: Optional[str]) -> bool:
+        """"只在本任务 / 本次对话" grants are bound to a run or a session."""
+        if grant_constraints.get("runId") and grant_constraints["runId"] != run_id:
+            return False
+        wanted = grant_constraints.get("sessionId")
+        if wanted:
+            lookup = getattr(self, "run_session", None)
+            try:
+                return bool(run_id and lookup and lookup(run_id) == wanted)
+            except Exception:  # noqa: BLE001 - unknown means no
                 return False
         return True
 

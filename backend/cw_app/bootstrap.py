@@ -92,6 +92,7 @@ class Application:
         self.host_policy = host_policy or HostPolicy(allowedRoots=(str(self.root),))
         self.policy = PolicyEngine(self.grants, self.approvals, self.clock, host_policy=self.host_policy,
                                    auto_allow=auto_allow)
+        self.policy.run_session = lambda run_id: self.store.run(run_id)["sessionId"]
         self.prices = PriceBook(self.db, self.clock)
         self.ledger = UsageLedger(self.db, self.clock, self.prices)
         self.config = ConfigService(self.db, self.clock)
@@ -242,7 +243,7 @@ class Application:
         effort = config.get("defaultEffort") or "auto"
         chosen = next((m for m in models if (m.get("providerId"), m.get("modelId")) ==
                        (current.get("providerId"), current.get("modelId"))), None)
-        from cw_adapters.novel_engine import closest_effort, effort_options
+        from cw_adapters.novel_engine import closest_effort, effort_options, workflow_options
 
         offered = list((chosen or {}).get("efforts") or EFFORTS)
         sub_agents: List[Dict[str, Any]] = []
@@ -258,12 +259,13 @@ class Application:
                 subscriptions = []
         return {"models": models,
                 "current": {**current, "effort": effort, "effectiveEffort": closest_effort(effort, offered)},
-                "efforts": list(EFFORTS), "effortOptions": effort_options(), "effortScale": ["minimal", "low", "medium", "high", "xhigh", "max"],
+                "efforts": list(EFFORTS), "effortOptions": effort_options(), "workflowOptions": workflow_options(), "effortScale": ["minimal", "low", "medium", "high", "xhigh", "max"],
                 "revision": config.get("revision", 0), "providers": providers, "subAgents": sub_agents,
                 "subscriptions": subscriptions, "preferences": self.preferences_view()}
 
     PREFERENCE_DEFAULTS = {"customInstructions": "", "autonomy": "auto", "webAccess": True,
-                           "computerAccess": True, "confirmPublish": True, "askBeforeOverwrite": False}
+                           "computerAccess": True, "confirmPublish": True, "askBeforeOverwrite": False,
+                           "workflow": "auto"}
     # Tools that replace author text (old text is kept as a version/backup).
     OVERWRITE_TOOLS = ("novel.write_outline", "novel.write_settings", "novel.restore_chapter")
 
@@ -291,6 +293,8 @@ class Application:
             text = patch["customInstructions"]
             if not isinstance(text, str) or len(text) > 4000:
                 raise Invalid("自定义指令最多 4000 字")
+        if "workflow" in patch and patch["workflow"] not in ("auto", "direct", "light", "standard", "full"):
+            raise Invalid("workflow must be auto, direct, light, standard or full")
         if "autonomy" in patch and patch["autonomy"] not in ("auto", "ask"):
             raise Invalid("autonomy must be auto or ask")
         for key in ("webAccess", "computerAccess", "askBeforeOverwrite"):
@@ -565,8 +569,8 @@ class Application:
     def decide_approval(self, approval_id: str, *, decision: str, nonce: Optional[str] = None,
                         scope_choice: str = "once", expected_policy_rev: Optional[int] = None,
                         author_channel: bool = False) -> Dict[str, Any]:
-        if scope_choice not in ("once", "book", "tool", "job", "session", "always"):
-            raise Conflict("scopeChoice must be once, book, tool, job, session or always")
+        if scope_choice not in ("once", "task", "book", "tool", "job", "session", "always"):
+            raise Conflict("scopeChoice must be once, task, book, tool, job, session or always")
         approval = self.approvals.get(approval_id)
         if decision == "allow" and int(approval["risk"]) >= 3 and scope_choice != "once":
             raise Conflict("R3 approvals are single-use only; persistent script/shell grants are forbidden")
@@ -584,7 +588,7 @@ class Application:
             # forever write-anywhere permission.
             uses = 1 if scope_choice == "once" else ALWAYS_GRANT_USES if scope_choice == "always" \
                 else PERSISTENT_GRANT_USES
-            expires_at = (approval["expiresAt"] if scope_choice in ("once", "session")
+            expires_at = (approval["expiresAt"] if scope_choice == "once"
                           else iso_utc(self.clock.now() + (ALWAYS_GRANT_TTL if scope_choice == "always"
                                                            else PERSISTENT_GRANT_TTL)))
             grant_constraints = dict(approval.get("constraints") or {})
@@ -595,7 +599,13 @@ class Application:
                 spec = self.tools.get(approval["toolId"]).spec if self.tools.has(approval["toolId"]) else None
                 keep = {"workspaceId", *(getattr(spec, "scope_fields", None) or ())}
                 grant_scope = {k: v for k, v in (approval["scope"] or {}).items() if k in keep}
-            if scope_choice in ("book", "tool", "job", "always"):
+            if scope_choice == "task" and approval.get("runId"):
+                # "本任务都允许": this tool for the rest of this run only.
+                grant_constraints["runId"] = approval["runId"]
+            if scope_choice == "session" and approval.get("runId"):
+                # "本次对话都允许": bound to the conversation, not 15 minutes.
+                grant_constraints["sessionId"] = self.store.run(approval["runId"])["sessionId"]
+            if scope_choice in ("task", "session", "book", "tool", "job", "always"):
                 # "此作品以后允许" authorises the tool+scope, not one exact
                 # argument blob; keeping argsDigest made the button a 15-minute
                 # single-argument grant in disguise.

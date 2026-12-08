@@ -523,15 +523,23 @@ class PreferenceTests(unittest.TestCase):
 
 
 class WritingDepthTests(unittest.TestCase):
-    def test_writer_level_sets_scene_outlines_and_review_rounds(self):
+    def test_workflow_not_effort_sets_scene_outlines_and_review_rounds(self):
         engine = FakeEngine()
+        # A high thinking level alone no longer changes the writing pipeline.
         engine.ai = {"multi_model": True, "roles": {"B": {"reasoning_effort": "xhigh"}}}
         tools = register_novel_engine_tools(ToolRegistry(), EngineClient("http://127.0.0.1:1", opener=engine))
         tools.write_chapters({"projectId": "p1", "count": 1}, _ctx())
         body = [c for c in engine.calls if c[1] == "/api/projects/p1/generate"][-1][2]
+        self.assertEqual((body["scenes"], body["max_revisions"]), (1, 1))  # auto: one chapter → standard
+        tools.write_chapters({"projectId": "p1", "count": 8}, _ctx("op-key-111111"))
+        body = [c for c in engine.calls if c[1] == "/api/projects/p1/generate"][-1][2]
+        self.assertEqual((body["scenes"], body["max_revisions"]), (0, 1))  # auto: big batch → light
+        tools.workflow_setting = lambda: "full"
+        tools.write_chapters({"projectId": "p1", "count": 1}, _ctx("op-key-222222"))
+        body = [c for c in engine.calls if c[1] == "/api/projects/p1/generate"][-1][2]
         self.assertEqual((body["scenes"], body["max_revisions"]), (2, 2))
-        engine.ai = {"default_binding": {"reasoning_effort": "minimal"}}
-        tools.write_chapters({"projectId": "p1", "count": 1, "maxRevisions": 1}, _ctx("op-key-654321"))
+        tools.write_chapters({"projectId": "p1", "count": 1, "workflow": "direct", "maxRevisions": 1},
+                             _ctx("op-key-333333"))
         body = [c for c in engine.calls if c[1] == "/api/projects/p1/generate"][-1][2]
         self.assertEqual((body["scenes"], body["max_revisions"]), (0, 1))
 
