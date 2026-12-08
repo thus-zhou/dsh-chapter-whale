@@ -495,19 +495,115 @@ class Application:
                           run_mode: str = "interactive", attachments: Optional[List[Dict[str, Any]]] = None,
                           subject: str = "author:local", budget: Optional[Dict[str, Any]] = None,
                           expected_session_rev: Optional[int] = None, scene: Optional[str] = None,
-                          mode: str = "auto") -> Dict[str, Any]:
-        """Persist and acknowledge a turn without holding the HTTP request open."""
+                          mode: str = "auto", queue: str = "parallel") -> Dict[str, Any]:
+        """Persist and acknowledge a turn without holding the HTTP request open.
+
+        While a task of this conversation is still working, ``queue`` says what
+        the new message does: "steer" folds it into that task at its next safe
+        point, "after" waits for it to finish, "parallel" starts right away."""
+        if queue not in ("parallel", "after", "steer"):
+            raise Invalid("queue must be parallel, after or steer")
+        active = self._active_run(session_id)
+        if queue == "steer" and active is not None and active["state"] in ("queued", "running"):
+            from cw_core.agent.controls import RunControls
+
+            message = self.journal.add_message(session_id, role="user", text=text,
+                                               client_message_id=client_message_id)
+            RunControls(self.store).apply(active["run_id"], action="amend", op_id=client_message_id or new_id("op"),
+                                          amendment={"text": text})
+            self.journal.bump_session_revision(session_id)
+            return {"steered": True, "runId": active["run_id"], "messageId": message["messageId"],
+                    "state": "running"}
+        if queue == "steer":
+            queue = "after"
         response = self.submit_turn(session_id, text, client_message_id=client_message_id,
                                     run_mode=run_mode, attachments=attachments, subject=subject,
                                     budget=budget, expected_session_rev=expected_session_rev,
                                     scene=scene, execute=False, mode=mode)
+        if not response.get("deduped") and response.get("runId") and queue == "after" and active is not None:
+            self._queue_table()
+            with self.db.tx():
+                self.db.execute("INSERT OR REPLACE INTO turn_queue (run_id, session_id, message_id, client_message_id,"
+                                " run_mode, created_utc) VALUES (?,?,?,?,?,?)",
+                                (response["runId"], session_id, response["messageId"], client_message_id,
+                                 run_mode, iso_utc(self.clock.now())))
+            return {**response, "queued": True}
         if not response.get("deduped") and response.get("runId"):
             self._turn_executor.submit(self._execute_submitted_turn, session_id, response["runId"],
                                        response["messageId"], client_message_id, run_mode)
         return response
 
+    # -- per-conversation queue ------------------------------------------
+    def _queue_table(self) -> bool:
+        self.db.execute("CREATE TABLE IF NOT EXISTS turn_queue (run_id TEXT PRIMARY KEY, session_id TEXT NOT NULL,"
+                        " message_id TEXT, client_message_id TEXT, run_mode TEXT, created_utc TEXT NOT NULL)")
+        return True
+
+    def _active_run(self, session_id: str, exclude: Optional[str] = None):
+        self._queue_table()
+        return self.db.one(
+            "SELECT run_id, state FROM runs WHERE session_id=? AND state IN ('queued','running','awaiting_approval')"
+            " AND run_id NOT IN (SELECT run_id FROM turn_queue) AND run_id != ?"
+            " ORDER BY created_utc DESC, rowid DESC LIMIT 1", (session_id, exclude or ""))
+
+    def queued_turns(self, session_id: str) -> List[Dict[str, Any]]:
+        self._queue_table()
+        rows = self.db.query("SELECT q.run_id, q.message_id, q.created_utc, m.text FROM turn_queue q"
+                             " LEFT JOIN messages m ON m.message_id=q.message_id"
+                             " WHERE q.session_id=? ORDER BY q.created_utc, q.rowid", (session_id,))
+        return [{"runId": r["run_id"], "messageId": r["message_id"], "text": r["text"] or "",
+                 "createdUtc": r["created_utc"]} for r in rows]
+
+    def edit_queued_turn(self, run_id: str, text: str) -> Dict[str, Any]:
+        text = str(text or "").strip()
+        if not text:
+            raise Invalid("text is required")
+        self._queue_table()
+        row = self.db.one("SELECT message_id, session_id FROM turn_queue WHERE run_id=?", (run_id,))
+        if row is None:
+            raise Conflict("这条消息已经开始执行，不能再改")
+        with self.db.tx():
+            self.db.execute("UPDATE messages SET text=? WHERE message_id=?", (text, row["message_id"]))
+        return {"runId": run_id, "text": text}
+
+    def delete_queued_turn(self, run_id: str) -> Dict[str, Any]:
+        self._queue_table()
+        row = self.db.one("SELECT session_id FROM turn_queue WHERE run_id=?", (run_id,))
+        if row is None:
+            raise Conflict("这条消息已经开始执行，不能再删；可以停止它")
+        with self.db.tx():
+            self.db.execute("DELETE FROM turn_queue WHERE run_id=?", (run_id,))
+        self.store.transition(run_id, "cancelled")
+        return {"runId": run_id, "cancelled": True}
+
+    def _drain_queue(self, session_id: str) -> None:
+        """Start the next waiting message once the conversation is free."""
+        try:
+            self._queue_table()
+            if self._active_run(session_id) is not None:
+                return
+            row = self.db.one("SELECT * FROM turn_queue WHERE session_id=? ORDER BY created_utc, rowid LIMIT 1",
+                              (session_id,))
+            if row is None:
+                return
+            with self.db.tx():
+                cursor = self.db.execute("DELETE FROM turn_queue WHERE run_id=?", (row["run_id"],))
+            if getattr(cursor, "rowcount", 1) == 0:
+                return
+            self._turn_executor.submit(self._execute_submitted_turn, session_id, row["run_id"],
+                                       row["message_id"], row["client_message_id"], row["run_mode"] or "interactive")
+        except Exception:  # noqa: BLE001 - a queue hiccup must not break the finished turn
+            logging.getLogger(__name__).exception("could not start the next queued message")
+
     def _execute_submitted_turn(self, session_id: str, run_id: str, message_id: str,
                                 client_message_id: Optional[str], run_mode: str) -> None:
+        try:
+            self._run_submitted_turn(session_id, run_id, message_id, client_message_id, run_mode)
+        finally:
+            self._drain_queue(session_id)
+
+    def _run_submitted_turn(self, session_id: str, run_id: str, message_id: str,
+                            client_message_id: Optional[str], run_mode: str) -> None:
         try:
             result = self.resume_run(run_id)
             self._finalize_turn_response(session_id, run_id, message_id, client_message_id, result)
@@ -645,6 +741,8 @@ class Application:
             what = DENIED_LABELS.get(approval["toolId"], approval["toolId"])
             self.journal.add_message(run["sessionId"], role="assistant",
                                      text=f"好的，你没有同意「{what}」，这一步没有执行，这一轮也停下了。需要的话换个做法告诉我。")
+        if run_id:
+            self._drain_queue(self.store.run(run_id)["sessionId"])
         return {**result, "runId": run_id}
 
     def control_run(self, run_id: str, *, action: str, op_id: str, expected_rev: Optional[int] = None,
@@ -661,6 +759,7 @@ class Application:
         run = self.store.run(run_id)
         if action == "cancel":
             self.loop.cancel(run_id)
+            self._drain_queue(run["sessionId"])
         self.journal.append("run.state", {"run": self._run_dto(run_id)},
                             session_id=run["sessionId"], book_id=run["bookId"])
         if action == "resume":
@@ -668,6 +767,15 @@ class Application:
         return result
 
     def _resume_in_background(self, run_id: str) -> None:
+        try:
+            self._resume_until_free(run_id)
+        finally:
+            try:
+                self._drain_queue(self.store.run(run_id)["sessionId"])
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _resume_until_free(self, run_id: str) -> None:
         import time as _time
 
         try:
@@ -715,8 +823,14 @@ class Application:
 
     def run_queued(self, limit: int = 1) -> List[Dict[str, Any]]:
         """Execute runs stranded after a process restart (queued, no worker)."""
+        self._queue_table()
+        # Messages waiting behind a busy conversation are not stranded; they
+        # start when that conversation frees up.
+        for row in self.db.query("SELECT DISTINCT session_id FROM turn_queue"):
+            self._drain_queue(row["session_id"])
         rows = self.db.query(
-            "SELECT run_id FROM runs WHERE state='queued' ORDER BY created_utc LIMIT ?",
+            "SELECT run_id FROM runs WHERE state='queued' AND run_id NOT IN (SELECT run_id FROM turn_queue)"
+            " ORDER BY created_utc LIMIT ?",
             (int(max(1, limit)),),
         )
         results: List[Dict[str, Any]] = []
@@ -866,8 +980,12 @@ class Application:
         session = self.journal.session(session_id)
         messages = self.journal.messages(session_id)
         message_id = messages[-1]["messageId"] if messages else ""
+        self._queue_table()
+        # Messages waiting in the queue are listed under "queue", not as the run.
         row = self.db.one(
-            "SELECT run_id FROM runs WHERE session_id=? ORDER BY created_utc DESC, rowid DESC LIMIT 1",
+            "SELECT run_id FROM runs WHERE session_id=? AND run_id NOT IN (SELECT run_id FROM turn_queue)"
+            " ORDER BY state IN ('queued','running','awaiting_approval','paused') DESC,"
+            " created_utc DESC, rowid DESC LIMIT 1",
             (session_id,),
         )
         run = None
@@ -902,6 +1020,7 @@ class Application:
             "run": run,
             "approvals": approvals,
             "plan": self._pending_plan(session_id, run, messages),
+            "queue": self.queued_turns(session_id),
             "resources": {},
         }
 

@@ -45,6 +45,11 @@ class TurnBody(BaseModel):
     budget: Optional[Dict[str, Any]] = None
     scene: Optional[str] = None
     mode: Literal["auto", "chat", "plan"] = "auto"
+    queue: Literal["parallel", "after", "steer"] = "parallel"
+
+
+class QueueEditBody(BaseModel):
+    text: str = Field(min_length=1, max_length=20000)
 
 
 class PlanDecisionBody(BaseModel):
@@ -351,7 +356,24 @@ def create_app(
         return application.submit_turn_async(session_id, body.text, client_message_id=body.clientMessageId,
                                              attachments=body.attachmentRefs,
                                              expected_session_rev=body.expectedSessionRev,
-                                             budget=body.budget, scene=body.scene, mode=body.mode)
+                                             budget=body.budget, scene=body.scene, mode=body.mode,
+                                             queue=body.queue)
+
+    @app.get(PREFIX + "/sessions/{session_id}/queue")
+    def session_queue(session_id: str):
+        return {"queue": application.queued_turns(session_id)}
+
+    @app.put(PREFIX + "/queue/{run_id}")
+    def edit_queued(run_id: str, body: QueueEditBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.edit_queued_turn(run_id, body.text)
+
+    @app.delete(PREFIX + "/queue/{run_id}")
+    def delete_queued(run_id: str, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.delete_queued_turn(run_id)
 
     @app.post(PREFIX + "/plans/{plan_id}/decision")
     def decide_plan(plan_id: str, body: PlanDecisionBody, request: Request):
