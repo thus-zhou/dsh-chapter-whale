@@ -280,6 +280,35 @@ class ApiTests(unittest.TestCase):
         last = [m["content"] for m in app.loop.model.requests[1].messages if m["role"] == "user"][-1]
         self.assertIn("改成写悬疑", last)
 
+    def test_ask_card_pauses_until_the_author_picks(self):
+        seen = []
+
+        def after(request, requests):
+            seen.append([m["content"] for m in request.messages if m["role"] == "user"][-1])
+            return {"text": "按你选的写"}
+
+        self.app.loop.model = FakeModel([
+            {"toolCalls": [{"name": "agent.ask_author", "args": {
+                "question": "主角要不要背叛师门？", "options": ["背叛，走黑化线", "不背叛，暗中调查"], "recommended": 1}}]},
+            after,
+        ])
+        self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={"clientMessageId": "ask-1", "text": "写下一段"})
+        deadline = time.monotonic() + 3
+        question = None
+        while time.monotonic() < deadline and not question:
+            question = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json().get("question")
+            time.sleep(0.02)
+        self.assertEqual(["背叛，走黑化线", "不背叛，暗中调查"], question["options"])
+        self.assertEqual(1, question["recommended"])
+        answered = self.client.post(f"/api/v1/questions/{question['questionId']}/answer", json={"choice": 1})
+        self.assertEqual(200, answered.status_code, answered.text)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not seen:
+            time.sleep(0.02)
+        self.assertIn("不背叛，暗中调查", seen[-1])
+        again = self.client.post(f"/api/v1/questions/{question['questionId']}/answer", json={"delegate": True})
+        self.assertEqual(409, again.status_code)
+
     def test_snapshot_keeps_older_pending_approval(self):
         target = str(self.app._books[self.book_id].root / "pending.txt")
         self.app.loop.model = FakeModel([

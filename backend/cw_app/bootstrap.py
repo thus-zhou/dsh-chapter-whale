@@ -122,6 +122,7 @@ class Application:
         register_shell_tools(self.tools)
         register_model_tools(self.tools)
         register_book_tools(self.tools)
+        self._register_ask_tool()
         self.services = {
             "model_catalog": self.model,
             "price_book": self.prices,
@@ -532,6 +533,90 @@ class Application:
             self._turn_executor.submit(self._execute_submitted_turn, session_id, response["runId"],
                                        response["messageId"], client_message_id, run_mode)
         return response
+
+    # -- ask card ---------------------------------------------------------
+    def _question_table(self) -> bool:
+        self.db.execute("CREATE TABLE IF NOT EXISTS questions (question_id TEXT PRIMARY KEY, run_id TEXT NOT NULL,"
+                        " session_id TEXT NOT NULL, text TEXT NOT NULL, options_json TEXT NOT NULL,"
+                        " status TEXT NOT NULL, answer TEXT, created_utc TEXT NOT NULL)")
+        return True
+
+    def _register_ask_tool(self) -> None:
+        from cw_core.agent.registry import Tool
+        from cw_core.policy.engine import ToolSpec
+
+        spec = ToolSpec(
+            id="agent.ask_author", version="1.0.0", risk=0, effect="read",
+            description=("只在故事真正走到岔路、而且选哪条会明显改变后面剧情时，向作者提一个问题并给出 2–3 个选项，"
+                         "然后停下等作者选。普通细节自己决定，不要问。"),
+            input_schema={"type": "object", "required": ["question", "options"], "properties": {
+                "question": {"type": "string", "description": "一句话问题"},
+                "options": {"type": "array", "minItems": 2, "maxItems": 3,
+                            "items": {"type": "string"}, "description": "2–3 个可选方向，每个一句话"},
+                "recommended": {"type": "integer", "description": "你推荐的选项序号，从 0 开始"}}})
+
+        def ask(args, ctx):
+            options = [str(o).strip() for o in (args.get("options") or []) if str(o).strip()][:3]
+            question = str(args.get("question") or "").strip()
+            if not question or len(options) < 2:
+                raise Invalid("需要一个问题和 2–3 个选项")
+            self._question_table()
+            qid = new_id("q")
+            rec = args.get("recommended")
+            payload = {"options": options, "recommended": rec if isinstance(rec, int) and 0 <= rec < len(options) else None}
+            with self.db.tx():
+                self.db.execute("INSERT INTO questions (question_id, run_id, session_id, text, options_json, status,"
+                                " created_utc) VALUES (?,?,?,?,?,?,?)",
+                                (qid, ctx.run_id, ctx.session_id, question, json.dumps(payload, ensure_ascii=False),
+                                 "open", iso_utc(self.clock.now())))
+            # Stop at the next safe point and wait for the author's pick.
+            self.store.transition(ctx.run_id, "paused")
+            return {"asked": True, "questionId": qid, "note": "问题已交给作者，等作者回答后会继续。"}
+
+        self.tools.register(Tool(spec=spec, handler=ask))
+
+    def _pending_question(self, session_id: str, run: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not run or run.get("status") != "paused":
+            return None
+        self._question_table()
+        row = self.db.one("SELECT * FROM questions WHERE run_id=? AND status='open' ORDER BY created_utc DESC LIMIT 1",
+                          (run["runId"],))
+        if row is None:
+            return None
+        payload = json.loads(row["options_json"])
+        return {"questionId": row["question_id"], "runId": row["run_id"], "text": row["text"],
+                "options": payload.get("options") or [], "recommended": payload.get("recommended")}
+
+    def answer_question(self, question_id: str, *, choice: Optional[int] = None, text: Optional[str] = None,
+                        delegate: bool = False) -> Dict[str, Any]:
+        self._question_table()
+        row = self.db.one("SELECT * FROM questions WHERE question_id=?", (question_id,))
+        if row is None:
+            raise NotFound("question not found")
+        if row["status"] != "open":
+            raise Conflict("这个问题已经回答过了")
+        options = json.loads(row["options_json"]).get("options") or []
+        if delegate:
+            answer, shown = "你（主编）自己决定，选你认为对故事最好的方向，并简单说明理由", "让主编决定"
+        elif choice is not None:
+            if not 0 <= int(choice) < len(options):
+                raise Invalid("choice out of range")
+            answer = shown = options[int(choice)]
+        else:
+            answer = shown = str(text or "").strip()
+            if not answer:
+                raise Invalid("请选一个选项或写下你的想法")
+        run = self.store.run(row["run_id"])
+        if run["state"] != "paused":
+            raise Conflict("这个任务已经不在等你回答了")
+        with self.db.tx():
+            self.db.execute("UPDATE questions SET status='answered', answer=? WHERE question_id=?",
+                            (answer, question_id))
+        self.journal.add_message(row["session_id"], role="user", text=f"{row['text']}\n→ {shown}")
+        self.store.transition(row["run_id"], "queued", amendment={"text": answer, "kind": "answer",
+                                                                  "opId": f"answer-{question_id}"})
+        self._turn_executor.submit(self._resume_in_background, row["run_id"])
+        return {"questionId": question_id, "answer": shown, "runId": row["run_id"]}
 
     # -- per-conversation queue ------------------------------------------
     def _queue_table(self) -> bool:
@@ -1021,6 +1106,7 @@ class Application:
             "approvals": approvals,
             "plan": self._pending_plan(session_id, run, messages),
             "queue": self.queued_turns(session_id),
+            "question": self._pending_question(session_id, run),
             "resources": {},
         }
 

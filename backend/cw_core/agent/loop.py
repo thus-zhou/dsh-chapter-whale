@@ -231,9 +231,11 @@ class AgentLoop:
                                         session_id=current["sessionId"], book_id=current["bookId"])
                     return {"run": paused, "events": [], "paused": True, "limit": True}
                 if current["amendment"] and not current["amendment"].get("consumed"):
-                    messages.append(
-                        {"role": "user", "content": f"作者改令：{current['amendment']['text']}。旧计划尚未执行的步骤作废。"}
-                    )
+                    if current["amendment"].get("kind") == "answer":
+                        content = f"作者回答了你刚才的提问：{current['amendment']['text']}。按这个回答继续。"
+                    else:
+                        content = f"作者改令：{current['amendment']['text']}。旧计划尚未执行的步骤作废。"
+                    messages.append({"role": "user", "content": content})
                     with self.store.db.tx():
                         self.store.db.execute(
                             "UPDATE runs SET amendment_json=? WHERE run_id=?",

@@ -4938,7 +4938,8 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               AGENT_ACTIVE_RUN.includes(runStatus) && runStatus !== 'awaiting_approval'
                 ? e('div', { className: 'cw-agent-thinking', role: 'status' }, e('span', { className: 'cw-agent-thinking-dot' }), '正在思考和安排…')
                 : null,
-              paused ? e('div', { className: 'cw-agent-paused', role: 'status' }, '已暂停。做完的步骤都保留着，点“继续”从这里接着做。') : null,
+              snap && snap.question ? e(AgentQuestionCard, { key: snap.question.questionId, question: snap.question, onDone: reload }) : null,
+              paused && !(snap && snap.question) ? e('div', { className: 'cw-agent-paused', role: 'status' }, '已暂停。做完的步骤都保留着，点“继续”从这里接着做。') : null,
               runStatus === 'failed' ? e('div', { className: 'cw-agent-error' }, '这一轮没有完成，可以换个说法再试，或检查模型设置。') : null,
               approvals.filter((a) => a.status === 'pending').map((approval) => e(AgentApproval, {
                 key: approval.approvalId, approval, onDone: reload,
@@ -4975,9 +4976,38 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 stoppable
                   ? e('div', { className: 'nh-row cw-agent-run-controls' },
                       pausable ? e(Button, { kind: 'ghost', size: 'sm', type: 'button', className: 'cw-agent-pause', busy: stopping === 'pause', disabled: Boolean(stopping), onClick: () => control('pause', '会在当前这一步做完后暂停') }, '暂停') : null,
-                      paused ? e(Button, { kind: 'primary', size: 'sm', type: 'button', className: 'cw-agent-resume', busy: stopping === 'resume', disabled: Boolean(stopping), onClick: () => control('resume', '继续执行') }, '继续') : null,
+                      paused && !(snap && snap.question) ? e(Button, { kind: 'primary', size: 'sm', type: 'button', className: 'cw-agent-resume', busy: stopping === 'resume', disabled: Boolean(stopping), onClick: () => control('resume', '继续执行') }, '继续') : null,
                       e(Button, { kind: 'ghost', size: 'sm', type: 'button', className: 'cw-agent-stop', busy: stopping === 'cancel', disabled: Boolean(stopping), onClick: stop }, '停止'))
                   : e(Button, { kind: 'primary', size: 'sm', type: 'submit', busy, disabled: !input.trim() || !session.sessionId }, busy ? '处理中…' : '发送'))));
+        }
+
+        function AgentQuestionCard(props) {
+          const { question, onDone } = props;
+          const toast = useToast();
+          const [busy, setBusy] = React.useState('');
+          const [custom, setCustom] = React.useState('');
+          const answer = (key, body) => {
+            setBusy(key);
+            api(`/v1/questions/${encodeURIComponent(question.questionId)}/answer`, { method: 'POST', body })
+              .then(() => onDone && onDone())
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setBusy(''));
+          };
+          return e('div', { className: 'cw-agent-ask', role: 'group', 'aria-label': '需要你选一个方向' },
+            e('strong', { className: 'cw-agent-ask-question' }, question.text),
+            e('div', { className: 'cw-agent-ask-options' }, question.options.map((option, index) => e('button', {
+              key: index, type: 'button', disabled: Boolean(busy),
+              className: `cw-agent-ask-option${question.recommended === index ? ' is-recommended' : ''}`,
+              onClick: () => answer(`o${index}`, { choice: index }),
+            }, option, question.recommended === index ? e('span', { className: 'cw-agent-ask-badge' }, '推荐') : null))),
+            e('div', { className: 'nh-row cw-agent-ask-more' },
+              e('button', { type: 'button', className: 'cw-agent-ask-delegate', disabled: Boolean(busy), onClick: () => answer('d', { delegate: true }) }, '让主编决定'),
+              e('input', {
+                className: 'nh-input cw-agent-ask-custom', placeholder: '或者写下你的想法', value: custom, disabled: Boolean(busy),
+                onChange: (event) => setCustom(event.target.value),
+                onKeyDown: (event) => { if (event.key === 'Enter' && custom.trim() && !event.nativeEvent.isComposing) answer('c', { text: custom.trim() }); },
+              }),
+              e(Button, { size: 'sm', busy: busy === 'c', disabled: Boolean(busy) || !custom.trim(), onClick: () => answer('c', { text: custom.trim() }) }, '就这样')));
         }
 
         function AgentQueue(props) {

@@ -48,6 +48,12 @@ class TurnBody(BaseModel):
     queue: Literal["parallel", "after", "steer"] = "parallel"
 
 
+class AnswerBody(BaseModel):
+    choice: Optional[int] = None
+    text: Optional[str] = Field(default=None, max_length=4000)
+    delegate: bool = False
+
+
 class QueueEditBody(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
 
@@ -358,6 +364,12 @@ def create_app(
                                              expected_session_rev=body.expectedSessionRev,
                                              budget=body.budget, scene=body.scene, mode=body.mode,
                                              queue=body.queue)
+
+    @app.post(PREFIX + "/questions/{question_id}/answer")
+    def answer_question(question_id: str, body: AnswerBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.answer_question(question_id, choice=body.choice, text=body.text, delegate=body.delegate)
 
     @app.get(PREFIX + "/sessions/{session_id}/queue")
     def session_queue(session_id: str):

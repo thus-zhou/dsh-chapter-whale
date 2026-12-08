@@ -1473,7 +1473,7 @@ function assertToolPath(path, method) {
   // The model must never be able to cast an approval, control a run, revoke a
   // grant or apply a config proposal, even when the host approved the wrapper
   // tool.  Those are author decisions, not ordinary API writes.
-  const authorOnly = /^\/api\/v1\/(approvals\/|runs\/[^/]+\/controls$|grants\/|config\/|queue\/|plans\/)/.test(decoded)
+  const authorOnly = /^\/api\/v1\/(approvals\/|runs\/[^/]+\/controls$|grants\/|config\/|queue\/|plans\/|questions\/)/.test(decoded)
     || /^\/api\/v1\/providers\/[^/]+\/prices$/.test(decoded)
     || /^\/api\/v1\/books\/[^/]+\/publications\/author-approve$/.test(decoded)
     || /^\/api\/v1\/config\/proposals\/[^/]+\/apply$/.test(decoded);
