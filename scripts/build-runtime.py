@@ -49,7 +49,8 @@ def check_line_endings(files):
 def write_manifest(runtime_version=None, source_only=False):
     runtime = ROOT / 'runtime'
     previous = json.loads((ROOT / 'runtime-manifest.json').read_text(encoding='utf-8'))
-    files = {}
+    mac_lock = ROOT / 'deploy/macos/requirements-macos.txt'
+    files = {'deploy/macos/requirements-macos.txt': hashlib.sha256(mac_lock.read_bytes()).hexdigest()}
     roots = [ROOT / 'backend' / name for name in
              ('manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish', 'vendor',
               'cw_core', 'cw_domain', 'cw_adapters', 'cw_migrate', 'cw_app')]

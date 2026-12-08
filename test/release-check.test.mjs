@@ -18,6 +18,7 @@ const pyBuildId = (files) => sha(Buffer.from('{' + Object.keys(files).sort()
   .map((name) => `${JSON.stringify(name)}: ${JSON.stringify(files[name])}`).join(', ') + '}'));
 
 const SOURCES = {
+  'deploy/macos/requirements-macos.txt': `fastapi==0.141.1 --hash=sha256:${'a'.repeat(64)}\n`,
   'packages/host-dsh/dist/index.js': 'export {};\n',
   ...Object.fromEntries(['cw_core', 'cw_domain', 'cw_app', 'cw_adapters', 'cw_migrate']
     .map(name => [`backend/${name}/__init__.py`, '\n'])),
@@ -183,6 +184,11 @@ test('P02 插件补丁版复用上一版 runtime-manifest 时通过校验', asyn
     }));
     await mkdir(join(root, 'deploy', 'macos'), { recursive: true });
     await writeFile(join(root, 'deploy', 'macos', 'requirements-macos.txt'), 'fastapi>=0.115\n');
+    const unlocked = run(root, ['--local']);
+    assert.notEqual(unlocked.code, 0);
+    assert.match(unlocked.out, /macOS 依赖必须锁定版本/);
+    await writeFile(join(root, 'deploy', 'macos', 'requirements-macos.txt'),
+      `fastapi==0.141.1 --hash=sha256:${'a'.repeat(64)}\n`);
     const result = run(root, ['--local']);
     assert.equal(result.code, 0, result.out);
   });

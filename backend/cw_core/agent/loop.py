@@ -309,12 +309,9 @@ class AgentLoop:
                         return self._finish(run_id, "cancelled", "已取消", messages, fence)
                     if current["state"] == "paused":
                         return {"run": current, "events": [], "paused": True}
-                    self.store.transition(run_id, "completed")
+                    self.store.transition(run_id, "completed", final_text=assistant_text)
                     self.journal.append("run.completed", {"runId": run_id, "text": assistant_text},
                                         session_id=current["sessionId"], book_id=current["bookId"])
-                    self._store_turn_response(current["sessionId"],
-                                              self._client_message_id(run_id, current["sessionId"]),
-                                              {"runId": run_id, "finalText": assistant_text})
                     return self._finish(run_id, "completed", assistant_text, messages, fence)
 
                 # 3) persist calls, then execute allowed ones
@@ -417,20 +414,6 @@ class AgentLoop:
             self.store.release_lease(run_id, owner)
             self.current_fence.pop(run_id, None)
             self.cancel_tokens.pop(run_id, None)
-
-    def _client_message_id(self, run_id: str, session_id: str) -> str:
-        row = self.store.db.one(
-            "SELECT client_message_id FROM messages WHERE session_id=? AND role='user'"
-            " AND response_json LIKE ? ORDER BY created_utc DESC, rowid DESC LIMIT 1",
-            (session_id, f"%{run_id}%"),
-        )
-        if row is None:
-            row = self.store.db.one(
-                "SELECT client_message_id FROM messages WHERE session_id=? AND response_json IS NULL AND role='user'"
-                " ORDER BY created_utc DESC, rowid DESC LIMIT 1",
-                (session_id,),
-            )
-        return row["client_message_id"] if row else ""
 
     def _route(self, scene: str) -> Tuple[Binding, str, str]:
         if self.router is not None:

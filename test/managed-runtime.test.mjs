@@ -374,8 +374,10 @@ test('cross-platform path helpers resolve Windows and macOS layouts', async () =
 test('P01 macOS 首装隔离 venv、清理旧代码且保留作者数据', { skip: process.platform !== 'darwin' }, async () => {
   const pkg = await makePackage({ bundled: false });
   await writeTree(pkg.root, {
-    'deploy/macos/requirements-macos.txt': '# empty for skip-pip venv test\n',
+    'deploy/macos/requirements-macos.txt': '# offline empty requirements for venv lifecycle test\n',
   });
+  pkg.manifest.files['deploy/macos/requirements-macos.txt'] = sha256(await readFile(join(pkg.root, 'deploy/macos/requirements-macos.txt')));
+  await writeFile(join(pkg.root, 'runtime-manifest.json'), JSON.stringify(pkg.manifest));
   const mod = await loadModule(pkg.root);
   const workspace = await freshDir('ws-mac');
   const config = {
@@ -384,8 +386,6 @@ test('P01 macOS 首装隔离 venv、清理旧代码且保留作者数据', { ski
     python: mod.managedPythonPath(workspace, 'darwin'),
     entry: join(workspace, 'manager', 'app.py'),
   };
-  const previousSkip = process.env.CHAPTER_WHALE_SKIP_MAC_PIP;
-  process.env.CHAPTER_WHALE_SKIP_MAC_PIP = '1';
   try {
     await mod.prepareManaged(config);
     assert.ok(existsSync(config.python), '应创建 macOS .venv/bin/python3');
@@ -397,8 +397,6 @@ test('P01 macOS 首装隔离 venv、清理旧代码且保留作者数据', { ski
     await mod.prepareManaged(config);
     assert.equal(await readFile(join(workspace, 'integration_data/author_note.txt'), 'utf8'), 'keep-me');
   } finally {
-    if (previousSkip === undefined) delete process.env.CHAPTER_WHALE_SKIP_MAC_PIP;
-    else process.env.CHAPTER_WHALE_SKIP_MAC_PIP = previousSkip;
     await rm(pkg.root, { recursive: true, force: true });
     await rm(workspace, { recursive: true, force: true });
   }

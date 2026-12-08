@@ -1,3 +1,4 @@
+import json
 import sys
 from contextlib import closing
 import tempfile
@@ -71,8 +72,28 @@ class AsyncApiTests(unittest.TestCase):
                 self.assertEqual("completed", app.store.run(accepted["runId"])["state"])
                 message = app.db.one("SELECT response_json FROM messages WHERE session_id=? AND client_message_id='same-turn'",
                                      (session["sessionId"],))
-                self.assertIn('"state": "completed"', message["response_json"])
+                receipt = json.loads(message["response_json"])
+                self.assertEqual("completed", receipt["state"])
+                self.assertEqual(accepted["messageId"], receipt["messageId"])
+                self.assertEqual("completed asynchronously", receipt["finalText"])
                 self.assertEqual(1, model.calls)
+
+    def test_recovered_turn_has_terminal_receipt_before_http_finalization(self):
+        model = BlockingModel()
+        model.release.set()
+        with tempfile.TemporaryDirectory() as tmp, closing(Application(tmp, model=model)) as app:
+            session = app.create_session(book_id=app.create_book("book")["bookId"])
+            request = dict(client_message_id="recovered", scene="draft", execute=False)
+            queued = app.submit_turn(session["sessionId"], "write", **request)
+            result = app.resume_run(queued["runId"])
+            self.assertEqual("completed", result["run"]["state"])
+            retry = app.submit_turn(session["sessionId"], "write", **request)
+            self.assertTrue(retry["deduped"])
+            self.assertEqual(queued["messageId"], retry["messageId"])
+            self.assertEqual(queued["runId"], retry["runId"])
+            self.assertEqual("completed", retry["state"])
+            self.assertEqual(result["finalText"], retry["finalText"])
+            self.assertEqual(1, model.calls)
 
 
 if __name__ == "__main__":

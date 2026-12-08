@@ -384,6 +384,13 @@ if (Array.isArray(pkg?.dsh?.bundle?.platforms) && pkg.dsh.bundle.platforms.inclu
     errors.push('缺少 macOS 运行环境依赖清单：deploy/macos/requirements-macos.txt');
   } else {
     const macReqRaw = readFileSync(macReqPath);
+    if (!Object.hasOwn(manifest.files || {}, 'deploy/macos/requirements-macos.txt')) {
+      errors.push('发行清单缺少 macOS 依赖锁。');
+    }
+    const pins = macReqRaw.toString('utf8').split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+    if (!pins.length || pins.some(line => !/^[A-Za-z0-9_.-]+==[A-Za-z0-9_.+!-]+(?: --hash=sha256:[0-9a-f]{64})+$/.test(line))) {
+      errors.push('macOS 依赖必须锁定版本及 wheel SHA-256。');
+    }
     if (macReqRaw.includes(0x0d) && macReqRaw.includes(0x0a) && macReqRaw.toString('utf8').includes('\r\n')) {
       errors.push('文本文件含 CRLF，分发字节必须是 LF：deploy/macos/requirements-macos.txt');
     }

@@ -363,6 +363,9 @@ async function prepareDarwinManaged(config, manifest, codeRoot, codeFiles) {
   }
   const reqPath = join(PACKAGE_ROOT, 'deploy', 'macos', 'requirements-macos.txt');
   const reqSha = createHash('sha256').update(await readFile(reqPath)).digest('hex');
+  if (manifest.files?.['deploy/macos/requirements-macos.txt'] !== reqSha) {
+    throw new Error('macOS 依赖锁与发行清单不一致。');
+  }
   await mkdir(config.rootDir, { recursive: true });
   if ((await lstat(config.rootDir)).isSymbolicLink()) throw new Error('工作目录不能是符号链接。');
   const marker = join(config.rootDir, '.chapter-whale-release.json');
@@ -397,15 +400,11 @@ async function prepareDarwinManaged(config, manifest, codeRoot, codeFiles) {
     const venvDir = join(config.rootDir, '.venv');
     let depsReady = false;
     if (existsSync(venvPy) && installed?.requirementsSha256 === reqSha) {
-      if (process.env.CHAPTER_WHALE_SKIP_MAC_PIP === '1') {
+      try {
+        await execFileAsync(venvPy, ['-c', 'import fastapi, uvicorn, pydantic, httpx, aiohttp, filelock, tzdata, multipart, aiofiles, PIL, requests, playwright'], { timeout: 10_000 });
         depsReady = true;
-      } else {
-        try {
-          await execFileAsync(venvPy, ['-c', 'import fastapi, uvicorn, pydantic, httpx, aiohttp, filelock, tzdata, multipart, aiofiles, PIL, requests, playwright'], { timeout: 10_000 });
-          depsReady = true;
-        } catch {
-          depsReady = false;
-        }
+      } catch {
+        depsReady = false;
       }
     }
     if (!depsReady) {
@@ -413,12 +412,11 @@ async function prepareDarwinManaged(config, manifest, codeRoot, codeFiles) {
         const basePython = findMacPython();
         await execFileAsync(basePython, ['-m', 'venv', venvDir], { timeout: 120_000 });
       }
-      if (process.env.CHAPTER_WHALE_SKIP_MAC_PIP !== '1') {
-        await execFileAsync(venvPy, ['-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '-r', reqPath], {
-          timeout: 10 * 60 * 1000,
-          env: { ...process.env, PIP_DISABLE_PIP_VERSION_CHECK: '1', PIP_REQUIRE_VIRTUALENV: '0' },
-        });
-      }
+      await execFileAsync(venvPy, ['-m', 'pip', 'install', '--disable-pip-version-check', '--no-input',
+        '--require-hashes', '--only-binary=:all:', '--force-reinstall', '-r', reqPath], {
+        timeout: 10 * 60 * 1000,
+        env: { ...process.env, PIP_DISABLE_PIP_VERSION_CHECK: '1', PIP_REQUIRE_VIRTUALENV: '1' },
+      });
     }
     await mkdir(join(config.rootDir, 'integration_data'), { recursive: true, mode: 0o700 });
     const verification = await verifyInstalled(config.rootDir, manifest, CODE_TREES);

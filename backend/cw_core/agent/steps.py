@@ -62,7 +62,7 @@ class RunStore:
         }
 
     def transition(self, run_id: str, state: str, *, expected_rev: Optional[int] = None,
-                   amendment: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                   amendment: Optional[Dict[str, Any]] = None, final_text: Optional[str] = None) -> Dict[str, Any]:
         if state not in RUN_STATES:
             raise ValueError(f"invalid run state {state}")
         with self.db.tx():
@@ -84,6 +84,15 @@ class RunStore:
                 self.db.execute(
                     "UPDATE runs SET state=?, rev=rev+1, updated_utc=? WHERE run_id=? AND rev=?",
                     (state, iso_utc(self.clock.now()), run_id, int(row["rev"])),
+                )
+            if state in ("completed", "failed", "cancelled"):
+                # A retry can observe the terminal run as soon as this transaction commits.
+                self.db.execute(
+                    "UPDATE messages SET response_json=json_patch(response_json, ?), status='completed'"
+                    " WHERE session_id=(SELECT session_id FROM runs WHERE run_id=?) AND role='user'"
+                    " AND CASE WHEN json_valid(response_json) THEN json_extract(response_json, '$.runId') END=?",
+                    (json.dumps({"state": state, **({"finalText": final_text} if final_text is not None else {})}),
+                     run_id, run_id),
                 )
         return self.run(run_id)
 
