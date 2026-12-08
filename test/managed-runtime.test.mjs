@@ -3,7 +3,7 @@
 // 下载替身里故意放一份“旧版本后端标记”，任何情况下都不允许被复制进工作区。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile, stat } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile, stat, chmod } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -370,8 +370,20 @@ test('cross-platform path helpers resolve Windows and macOS layouts', async () =
   assert.ok(candidates.includes('/Users/tester/.pyenv/shims/python3'));
   assert.ok(candidates.includes('python3.13'));
   assert.throws(() => mod.findMacPython(['/nonexistent/python3.14']), /Python 3\.11–3\.13/);
-  const pyExe = mod.findMacPython(['/nonexistent/python3.14', process.platform === 'win32' ? 'python' : 'python3']);
-  assert.ok(pyExe.length > 0);
+  if (process.platform !== 'win32') {
+    const dir = await freshDir('mac-py');
+    try {
+      const py314 = join(dir, 'python3.14.sh');
+      const py313 = join(dir, 'python3.13.sh');
+      await writeFile(py314, '#!/bin/sh\nexit 1\n');
+      await writeFile(py313, '#!/bin/sh\necho /fake/bin/python3.13\n');
+      await chmod(py314, 0o755);
+      await chmod(py313, 0o755);
+      assert.equal(mod.findMacPython([py314, py313]), '/fake/bin/python3.13');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 test('P01 macOS 首装隔离 venv、清理旧代码且保留作者数据', { skip: process.platform !== 'darwin' }, async () => {
