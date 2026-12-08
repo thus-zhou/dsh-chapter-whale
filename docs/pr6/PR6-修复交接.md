@@ -2,7 +2,7 @@
 
 ## 2026-12-08 交接 · Draft PR #7
 
-**继续在 `fix/pr6-security-wave1` 工作。当前不可合并或发行。** 起点为 `98f648d`，下表完整回归对应 `8b8dbb0df2c6a02f69232c1b76bb5c2aee1983a4`。文末保留起点记录供追溯。
+**继续在 `fix/pr6-security-wave1` 工作。当前不可合并或发行。** 起点为 `98f648d`，最新完整本地回归对应 `735ff18669cb2eda5bfd394da5b637e488b66932`。文末保留起点记录供追溯。
 
 ### 已推送的本地候选修复
 
@@ -24,11 +24,11 @@
 
 Windows 3.13 CI 的并发 style 计数用例返回 `lock_unavailable`。用真实 Windows 字节范围锁可稳定复现其中一条故障路径：其他句柄已锁住空文件的第一个字节时，旧代码会先写占位字节，在 flush 处报 PermissionError，调用方无法按锁竞争重试。本次改为无截断地打开永久锁文件，直接获取 OS 锁。既有文件内容、线程内重入以及线程/进程间互斥均保留。
 
-补修前两个新用例分别得到 1 次断言失败、1 次 PermissionError；补修后 `integration.test_lock_manager` 与 `integration.test_style_rules` 共 28/28 通过。下表保留前一次整体验证，以便对照 CI 重跑。
+补修前两个新用例分别得到 1 次断言失败、1 次 PermissionError；补修后 `integration.test_lock_manager` 与 `integration.test_style_rules` 共 28/28 通过。后续完整套件的结果见下表。
 
 锁补修提交 `9d08d1f` 在本机将原并发计数场景连续重跑 50/50 次通过。完整 integration 执行 1,724 项，1,693 通过、4 失败、3 错误、24 跳过，余下为同一组凭据/协调进程用例。干净源码的发行门禁报告 49 项不一致。
 
-同次 Windows 3.11 CI 还观察到两个线程同时写同一内容对象时出现 `PermissionError`。本次对已经存在或由并发写入者提交的对象逐字节校验，只接受字节相同的结果，文件缺失或内容不同仍报错。测试覆盖三个竞争结果；领域、B09 和旅程聚焦 53/53 通过。[Windows 3.11 作业](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/47978986076/job/147183400579)
+同次 Windows 3.11 CI 还观察到两个线程同时写同一内容对象时出现 `PermissionError`。本次对已经存在或由并发写入者提交的对象逐字节校验，只接受字节相同的结果，文件缺失或内容不同仍报错。测试覆盖三个竞争结果。领域、B09 和旅程聚焦 53/53 通过，原双线程写入场景连续 100/100 次通过。[Windows 3.11 作业](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/47978986076/job/147183400579)
 
 ### 实际执行记录
 
@@ -39,17 +39,21 @@ Windows 3.13 CI 的并发 style 计数用例返回 `lock_unavailable`。用真�
 | 旅程 + B09 专项 | 9/9 通过，其中旅程 2 项、B09 新增测试 7 项 |
 | 旅程、B09、异步、发行和 agent loop 聚焦 | 25/25 通过 |
 | B08 备份、定位、切换与完整性专项 | 44 项，43 通过、1 跳过 |
-| `python -B -m unittest discover -s tests -t .` | 379 项，371 通过、2 错误、6 跳过。错误为 `test_build_vault_provider_binding_and_resolver` 及 `test_provider_and_model_profiles_drive_the_adapter`，两者均在 `CryptProtectData` 返回 0x00000002 |
+| `python -B -m unittest discover -s tests -t .` | 380 项，372 通过、2 错误、6 跳过。错误为 `test_build_vault_provider_binding_and_resolver` 及 `test_provider_and_model_profiles_drive_the_adapter`，两者均在 `CryptProtectData` 返回 0x00000002 |
 | `npm test` | 233 项，232 通过、1 跳过 |
 | `npm --prefix packages/workbench test` | 29/29 通过；已修正原包入口指向空目录的问题 |
 | `tests/workbench/run.py` | 本机 Chromium 与 HTTP 夹具执行 104/104 通过，报告输出到独立临时目录 |
 | `python -B -m cw_app.acceptance --phase all` | 6 阶段，23 项，22 通过、1 个实体环境检查跳过 |
 | `unittest discover -s backend/integration -p '*adversarial.py' -t backend` | 82 项，80 通过、2 跳过 |
 | `python scripts/check-baseline-index.py` | 1,444 行与固定 Git 快照一致 |
-| 完整 integration / manager | 指定可写 npm 缓存后，integration 最终执行 1,722 项，1,691 通过、4 失败、3 错误、24 跳过。6 项涉及 Windows 凭据编解码，1 项为后台协调进程归属校验。manager 执行 290 项，289 通过、1 跳过。 |
-| 干净检出的 `node scripts/check-release.mjs --local` | 失败 48 项，核验 1,303 个文件，2,253 个未随源码检出的 runtime 条目跳过。旧 manifest 缺宿主桥与 macOS 依赖锁条目，并与多处修复后的代码哈希不符 |
+| 完整 integration / manager | 指定可写 npm 缓存后，integration 最终执行 1,724 项，1,693 通过、4 失败、3 错误、24 跳过。6 项涉及 Windows 凭据编解码，1 项为后台协调进程归属校验。manager 执行 290 项，289 通过、1 跳过。 |
+| 干净检出的 `node scripts/check-release.mjs --local` | 失败 49 项，核验 1,303 个文件，2,253 个未随源码检出的 runtime 条目跳过。旧 manifest 缺宿主桥与 macOS 依赖锁条目，并与多处修复后的代码哈希不符 |
 
 ### 原生 CI 证据
+
+- 最新源码 `735ff18` 的 6 个平台与 Python 版本组合均通过顶层 Python 步骤，Windows 3.11 上原章节对象并发写入用例随完整套件通过。Linux 两个版本通过全部后端步骤。Windows 3.13 上原 style 并发锁用例已在修复提交 `9d08d1f` 的整套 integration 复跑通过。两个 macOS runner 均安装了锁定依赖，随后的完整首启继续受冻结前的 manifest 阻断。[最新源码的 CI](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/47979723433) · [锁修复的 Windows 3.13 复跑](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/47978986076/job/147183399408)
+
+下列记录对应之前的 `8b8dbb0`，保留用于核对两次 Windows 修复的来源。
 
 - GitHub Actions 的 Windows、Ubuntu、macOS × Python 3.11/3.13 六格均通过顶层 Python 步骤。Ubuntu 3.11/3.13 均完成顶层 379 项、integration 1,722 项（跳过 11）、manager 290 项，均无失败。Windows 本机受限配置文件的错误另见上表。[源码提交的 CI 记录](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/47961104100)
 - 在同一提交上，macOS 3.11/3.13 和 Windows 3.11 的完整 backend 作业通过。Windows 3.13 顶层通过，随后 integration 的 1,722 项中有 1 个错误、14 项跳过：并发 style 计数获取 diagnostics 锁时返回 `lock_unavailable`，manager 步骤未执行。[Windows 3.13 日志](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/47961104100/job/147123406946)
