@@ -62,7 +62,11 @@ jobs:
       - name: Manager checks (offline, no model calls)
         run: python -B -X utf8 -m unittest discover -s backend/manager -p "test_*.py" -t backend -v
   macos-first-start:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -73,6 +77,12 @@ jobs:
         with:
           python-version: '3.13'
       - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Validate the macOS wheel lock in a clean venv
+        run: |
+          python -m venv "$RUNNER_TEMP/cw-lock"
+          "$RUNNER_TEMP/cw-lock/bin/python" -m pip install --only-binary=:all: --require-hashes -r deploy/macos/requirements-macos.txt
+          "$RUNNER_TEMP/cw-lock/bin/python" -m pip check
+          "$RUNNER_TEMP/cw-lock/bin/python" -c "import platform, fastapi, PIL, playwright, aiohttp; print(platform.machine())"
       - name: Pack plugin tarball and verify macOS first-start venv
         run: |
           mkdir -p artifacts
@@ -81,5 +91,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: macos-first-start-result
+          name: macos-first-start-result-${{ matrix.os }}
           path: artifacts/macos-result.json

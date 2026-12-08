@@ -113,12 +113,16 @@ class BookDiscoveryTests(unittest.TestCase):
             (workspace / "books" / "café" / "正文" / "第1章 a.md").write_text("a", encoding="utf-8")
             nfc = "caf\u00e9"
             nfd = "cafe\u0301"
-            (workspace / "books" / nfd).mkdir(parents=True)
-            (workspace / "books" / nfd / "正文").mkdir()
-            (workspace / "books" / nfd / "正文" / "第1章 b.md").write_text("b", encoding="utf-8")
-            books = WorkspaceLocator(workspace).books()
-            self.assertEqual(2, len(books))
-            self.assertEqual(2, len({book.book_id for book in books}))
+            alternate = workspace / "books" / nfd
+            if alternate.exists():
+                self.assertTrue(alternate.samefile(workspace / "books" / nfc))
+                self.assertEqual(1, len(WorkspaceLocator(workspace).books()))
+            else:
+                (alternate / "正文").mkdir(parents=True)
+                (alternate / "正文" / "第1章 b.md").write_text("b", encoding="utf-8")
+                books = WorkspaceLocator(workspace).books()
+                self.assertEqual(2, len(books))
+                self.assertEqual(2, len({book.book_id for book in books}))
 
     def test_missing_registry_root_is_reported_not_created(self):
         with tempfile.TemporaryDirectory() as tmp:

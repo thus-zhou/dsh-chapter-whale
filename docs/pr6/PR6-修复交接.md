@@ -1,5 +1,55 @@
 # PR6 修复交接
 
+## 2026-12-08 交接 · Draft PR #7
+
+**继续在 `fix/pr6-security-wave1` 工作。当前不可合并或发行。** 起点为 `98f648d`，下表完整回归的源码为 `42a8e9cb45f608856fc897bdf773fdd181007cab`。文末保留起点记录供追溯。
+
+### 已推送的本地候选修复
+
+| 范围 | 实施内容与证据 |
+|---|---|
+| B09 旅程、章节与资源 | 两条旅程读取实际章节的 `draftEpoch`。覆盖 v1 升级后旧章节保留、陈旧 epoch 被拒、并发大纲 CAS 仅一方成功、相同 opId 回放和冲突。回归位于 `tests/test_journey.py`、`tests/test_pr6_domain_tools.py`。 |
+| B09 发布、计量与权限 | `publish.reconcile` 的 schema 接受 `platformAbsentProof`，只有传输层回读 absent 且给出证明才允许按缺席处理。测试覆盖 unknown 保留待对账、模型探测成功和未知用量归属、跨书查询隔离、price/config 的 R3 单次审批以及拒绝模型创建 confirmed 记忆。 |
+| 异步 HTTP 与回执 | HTTP 保持真实 202。SQLite 在标记 run 终态的同一事务内更新该 run 的原消息回执，重试可读到原消息身份与终态。新增不依赖调度时序的恢复用例，复核后台模型阻塞、相同 clientMessageId 去重及恢复后读取最终文本。见 `tests/test_pr6_async_api.py`。 |
+| B08 迁移与回滚 | 解析或读取失败写入 unresolved；缺失或损坏的迁移回执不得推进 shadow 指针。按源回执核对目标内容。备份保留缺口，脱离源目录恢复仍能报告 partial。回滚前校验跨代资源、事实、工作区记录等，拒绝遗弃新写入。见 `tests/migration/test_pr6_integrity.py`、`test_cutover.py`、`test_restore.py`。 |
+| Windows 凭据与 ACL | 迁移凭据在写入字节前创建受保护 DACL。旧集成服务、通知与浏览器目录使用当前进程令牌 SID 设置 ACL。Windows 临时 NTFS 文件与目录独立测了授权及回读。测试账户的 DPAPI 仍返回 0x00000002。 |
+| F18 与宿主 | 工具模型请求传递作品、attempt 与推理参数，旧写作器保留真实 usage，网关空响应或缺失用量保留 unknown。缺少可用宿主时报告不可用。此处只覆盖调用和计量边界。双账本金钱、预算、旧记录和崩溃恢复仍开放。 |
+| B10/B11 | OFM 来源锁覆盖 96 个文件，包括三份许可证；逐份篡改测试通过。Python 与 Node 的运行时身份纳入 cw_* 树，安装复检含宿主桥。基线 TSV 使用固定源码提交重算 1,444 个路径，人工注解另取原始注解提交；缺索引凭据或字节不符时失败。许可证文档已校正来源数量及历史版本指针。 |
+| F481 macOS | 35 个直接和传递依赖锁定版本，203 个 wheel SHA-256。首装限定 wheel、启用 `--require-hashes`，安装前校验依赖锁与发行清单。已在 Windows 核对 PyPI 元数据，arm64/x86_64 × CPython 3.11/3.12/3.13 的六个组合均匹配 35 个包；原生安装另行验收。 |
+| B12 | F222 的状态表更新按首列标识精确匹配，已用包含关系和其他列出现同名的表格验证。F201 仍须把旧写作器策略决策与费用账目贯通。 |
+
+提交顺序为 `627a106`（B09）、`fba1098`（迁移、宿主、发行与账本边界）、`3fd4772`（ACL、基线索引、Workbench 测试入口）、`42a8e9c`（异步终态、macOS 依赖锁）。GitHub CLI 的本地登录失效，本轮使用 Git 取得 PR head，通过同一分支追加提交并核对 `refs/pull/7/head`。
+
+### 实际执行记录
+
+各集合存在交叉，不能相加当成不重复用例总数。Python 均使用 `PYTHONPATH=backend` 和 UTF-8。
+
+| 入口 | 执行结果 |
+|---|---|
+| 旅程 + B09 专项 | 9/9 通过，其中旅程 2 项、B09 新增测试 7 项 |
+| 旅程、B09、异步、发行和 agent loop 聚焦 | 25/25 通过 |
+| `python -B -m unittest discover -s tests -t .` | 379 项，371 通过、2 错误、6 跳过。错误为 `test_build_vault_provider_binding_and_resolver` 及 `test_provider_and_model_profiles_drive_the_adapter`，两者均在 `CryptProtectData` 返回 0x00000002 |
+| `npm test` | 233 项，232 通过、1 跳过 |
+| `npm --prefix packages/workbench test` | 29/29 通过；已修正原包入口指向空目录的问题 |
+| `tests/workbench/run.py` | 本机 Chromium 与 HTTP 夹具执行 104/104 通过，报告输出到独立临时目录 |
+| `python -B -m cw_app.acceptance --phase all` | 6 阶段，23 项，22 通过、1 个实体环境检查跳过 |
+| `unittest discover -s backend/integration -p '*adversarial.py' -t backend` | 82 项，80 通过、2 跳过 |
+| `python scripts/check-baseline-index.py` | 1,444 行与固定 Git 快照一致 |
+| 完整 integration / manager | integration 执行 1,722 项，5 失败、3 错误、24 跳过。涉及 DPAPI、进程归属检查与 npm 默认缓存 EPERM。将 npm 缓存指向可写临时目录后，独立打包用例 1/1 通过。manager 执行 290 项，289 通过、1 跳过。 |
+| 干净检出的 `node scripts/check-release.mjs --local` | 失败 48 项，核验 1,303 个文件，2,253 个未随源码检出的 runtime 条目跳过。旧 manifest 缺宿主桥与 macOS 依赖锁条目，并与多处修复后的代码哈希不符 |
+
+GitHub Actions 上一版的 macOS 迁移失败发生在归一化文件系统创建第二个等价目录时；Windows 迁移失败发生在盘符路径与扩展长度路径的链接范围比对。本轮追加修改直接按链接自身解析目标，并按实际文件系统身份断言书数；两条 macOS runner 分别执行干净 venv 的哈希安装与 pip check。当前未取得用户机器上的完整 DSH 验收。
+
+### 仍开放的工作
+
+- **本仓代码**。B08 的共享表演进、并发切换、kill -9 后恢复；F18 两套账本的统一预留、预算、结算与恢复；B12 的 F200/F201/F202/F220/F221 及 F222 的完整回归。原审计中的其他未关闭项见下方看板。TTL 释放后仍须独立对账。
+- **真实环境验证**。补齐真实 DSH 启动和模型调用、可用 Windows 用户配置文件下的 DPAPI 往返、macOS Intel/Apple Silicon 安装与钥匙串、进程硬中断及外部发布副作用证据。当前浏览器、发布传输和模型夹具只证明本地契约。
+- **上游/外部关闭**。F19/F101/F102 缺少可复核的上游提交、受影响产物的可重建来源和凭据轮换或处置证明，保持开放。未向外部维护者发送消息。许可证指针和本仓哈希核验仅作本仓证据。
+- **发行**。先解决红项并复核 CI，在代码冻结后生成最终 manifest/buildId 并用对应安装包重跑干净环境验收。此轮保留原 manifest/buildId，PR 继续 Draft。
+
+<details>
+<summary>2026-12-07 起点交接记录（以下状态与命令均为历史记录）</summary>
+
 > 交接时间：2026-12-07
 > 当前状态：**修复中途交接，以 Draft PR 共享；未完成、不可合并、不可发行**。
 > 本文以 PR 分支源码和实际测试输出为准。审计文档中的路径、行号或旧摘要若与源码冲突，以源码为准。
@@ -351,3 +401,4 @@ platformAbsentProof 和 B09 专项测试。
 ---
 
 交接结论：当前已经有较大范围的真实代码修复和多层本地测试，但仍处于中间态。最紧迫的是 journey 回归和 B09 未完成编辑；最重大的后续缺口是迁移/双账本、真实平台验收、上游闭环与发行冻结。
+</details>

@@ -311,11 +311,9 @@ def build_plan(
                 entry.length = 0
                 entry.mode = 0
                 entry.symlink_target = record.target
-                target = record.target
-                if not os.path.isabs(target):
-                    target = os.path.join(str(record.path.parent), target)
-                target_real = Path(os.path.realpath(target))
-                escaped = not is_within(target_real, scope_root)
+                # Resolve the link path itself: readlink on Windows can return the
+                # extended-length spelling even when the scope uses a drive letter.
+                escaped = not is_within(record.path, scope_root)
                 entry.excluded_reason = "symlink_escapes_scope" if escaped else "symlink"
                 excluded.setdefault(entry.excluded_reason, []).append(entry.archive_path)
                 files.append(entry)
