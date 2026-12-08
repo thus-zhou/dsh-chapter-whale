@@ -1,5 +1,6 @@
 ## [Unreleased] · 0.8.5
 
+- **「清简书桌（Crisp Ink Studio）」界面重构与 AI 写作中心化**：默认浅色纯瓷白（无缝贴合 DSH 侧栏）与深石墨双主题，单行扁平顶栏收敛为四大入口（`AI 写作 / 书库与设定 / 自动日更 / 模型与费用`），默认首页升级为「左栏 AI 写作助手对话流 + 右栏沉浸式正文稿纸」双栏协作流，精简「显示与排版」四项核心设置，并同步统一 `packages/workbench` 配色体系。
 - **对话式 Agent v1 候选架构（`CW_AGENT_V1=1` / `agentV1=true`）**：引入 `cw_core` / `cw_domain` / `cw_adapters` / `cw_migrate` / `cw_app` 分层内核、`packages/workbench` 对话+画布双栏工作台、`packages/host-dsh` 宿主桥及 `chapter_whale_run` 语义工具（默认关闭，开启即切入，关闭可回退）。
 - **PR #6 全量安全与可靠性审计修复（B01–B12）**：
   - **授权与鉴权边界**：`/api/v1/auth/session` 强制一次性限时兑换码（`X-ChapterWhale-Bootstrap`）或已验证作者通道，禁止回显明文令牌；R3 高风险操作（价格/配置等）强制单次审批；Windows 凭据与运行目录绑定当前进程 SID ACL；正常用户配置下 Windows DPAPI 实测通过。

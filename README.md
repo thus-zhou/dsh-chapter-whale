@@ -17,10 +17,11 @@ Windows 10/11 x64 · macOS（Apple Silicon / Intel）· Linux 常驻存稿归档
 - **Windows x64**：首次启动在 `%LOCALAPPDATA%\ChapterWhale\workspace` 建独立工作区，自动下载并校验固定 Python 与 Chromium 运行环境。
 - **macOS（arm64 / x64）**：需本机已安装 Python 3.11–3.13（推荐 `brew install python@3.13` 或 Python 官网安装包），首次启动自动在 `~/Library/Application Support/ChapterWhale/workspace/.venv` 创建隔离环境并按锁定清单安装依赖；若需在 Mac 上启用浏览器发布，按[上手指南](docs/quickstart.md)安装 Chromium 一次即可。作品与账号数据留在独立工作区，卸载插件不会删除。
 
-![码章鲸 0.8.5：液态玻璃工作台、对话式 Agent v1 与番茄发布](assets/screenshots/02-dashboard.jpg)
+![码章鲸 0.8.5：AI 写作双栏主界面、对话式 Agent v1 与番茄发布](assets/screenshots/08-dashboard-light.jpg)
 
 ## 0.8.5 核心更新与修复
 
+- **「清简书桌」界面重构与 AI 写作中心化**：默认浅色瓷白与深石墨双主题，单行顶栏四大入口（`AI 写作 / 书库与设定 / 自动日更 / 模型与费用`），首页升级为「左栏 AI 写作对话 + 右栏正文稿纸」双栏协作流，精简「显示与排版」设置并同步统一 Agent v1 工作台配色。
 - **对话式 Agent v1 工作台（`CW_AGENT_V1=1` / `agentV1=true`）**：新增对话流 + 章节差异画布工作台（`packages/workbench`）、宿主桥（`packages/host-dsh`）与 `chapter_whale_run` 语义工具，支持草稿版本基线校验、价目配置回执与作者审批卡。
 - **安全与账本可靠性加固（B01–B12）**：`/api/v1/auth/session` 强制一次性兑换码、R3 单次审批、进程 SID Windows ACL、统一双账本消除重复扣费、SQL 聚合下推、OS 级文件锁无锁并发切换、崩溃恢复与遗留写作器实体回滚。
 - **移除第三方免费渠道（OFM）**：彻底移出 `our-free-model` 无源产物与硬编码凭据并加固发行扫描硬门禁，全面收敛至 DSH 宿主模型与用户自有 API。

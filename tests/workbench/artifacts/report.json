@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-08T08:41:39Z",
+  "generatedAt": "2026-12-08T09:13:59Z",
   "phase": 5,
   "command": "PLAYWRIGHT_BROWSERS_PATH=<playwright cache> python tests/workbench/run.py",
   "viewport": {
@@ -1178,22 +1178,22 @@
       "category": "accessibility",
       "expected": "浅色 muted 对比度 >= 4.5:1",
       "actual": {
-        "var": "rgba(50, 47, 41, 0.90)",
-        "ratio": 6.62
+        "var": "rgba(55, 65, 81, 0.96)",
+        "ratio": 5.92
       },
       "status": "PASS",
-      "details": "rgba(50, 47, 41, 0.90) · 6.62:1"
+      "details": "rgba(55, 65, 81, 0.96) · 5.92:1"
     },
     {
       "id": "muted-contrast-frost",
       "category": "accessibility",
       "expected": "浅色 muted 对比度 >= 4.5:1",
       "actual": {
-        "var": "rgba(50, 47, 41, 0.90)",
-        "ratio": 6.62
+        "var": "rgba(55, 65, 81, 0.96)",
+        "ratio": 5.92
       },
       "status": "PASS",
-      "details": "rgba(50, 47, 41, 0.90) · 6.62:1"
+      "details": "rgba(55, 65, 81, 0.96) · 5.92:1"
     },
     {
       "id": "book-switch-dirty-confirm",
@@ -1337,7 +1337,7 @@
     "workbenchJs": "packages\\workbench\\dist\\workbench.js",
     "workbenchJsBytes": 431761,
     "workbenchCss": "packages\\workbench\\dist\\workbench.css",
-    "workbenchCssBytes": 35860,
+    "workbenchCssBytes": 34442,
     "hygiene": "clean"
   },
   "nodeTests": {
@@ -1345,7 +1345,7 @@
     "exitCode": 0,
     "passed": 29,
     "failed": 0,
-    "outputTail": "✔ 乐观消息在 ack 与事件重放后只保留一条 (6.0305ms)\n✔ 旧书/旧代次的异步结果被拒收 (0.3561ms)\n✔ 事件 seq 单调，重放不重复追加卡片 (0.5516ms)\n✔ 草稿按 bookId 隔离，切书不丢另一本 (0.3613ms)\n✔ 画布固定或未保存时自动打开只进入待查看 (0.5543ms)\n✔ 另一本书的画布目标不会在当前书打开 (0.401ms)\n✔ 切书清空上一本的授权与成本，SNAPSHOT 容忍缺省集合 (1.1193ms)\n✔ 布局测量只按容器宽度切换三档 (0.4172ms)\n✔ SNAPSHOT 恢复 pending approval 并把它挂到消息卡片 (0.5406ms)\n✔ 审批挑战签发后只能消费一次 (3.5686ms)\n✔ 策略版本变化与过期都返回 stale_approval (0.4451ms)\n✔ 模型路径永远不能提交审批决定 (1.0725ms)\n✔ 同一元素重复挂载只创建一套根，引用计数归零才卸载 (0.4252ms)\n✔ Cordis effect 释放时只卸载一次 (0.3415ms)\n✔ DshTransport 以 nonce + X-Author-Channel 提交审批，失败不烧挑战 (50.0132ms)\n✔ 宿主收到 approval.requested 时自动签发挑战 (14.1352ms)\n✔ GET /books 解包 {books: []} 并拒绝非数组 (61.4339ms)\n✔ tokenProvider 为空时自动取 auth/session；取不到给出明确 403 (31.7337ms)\n✔ 真实 snapshot {session,asOfSeq,messages} 展平后驱动 SNAPSHOT 就绪 (56.8128ms)\n✔ bootstrap 遇到非数组 books 显示 contract_mismatch 而不是卡在 loading (8.3039ms)\n✔ SSE 正常结束后带 last seq 指数退避重连，取消后停止 (146.0245ms)\n✔ costs 使用服务端 fromUtc/toUtc 参数并归一化真实报表 (5.5434ms)\n✔ 价目保存发送数字 expectedRev 并归一化真实回执 (6.4175ms)\n✔ legacyLinks 只接受本地/相对入口 (0.5095ms)\n✔ 采纳建议不清空作者未发送的输入框草稿 (3.5998ms)\n✔ 成本报表展开完整 totals，且不会把分页 groups 当作总额 (4.1458ms)\n✔ truncated 旧成本响应缺少完整 totals 时明确失败 (2.8211ms)\n✔ HTTP 请求超时主动 abort，不会永久 pending (22.9153ms)\n✔ loadGrants 对服务端跨书结果做防御性过滤 (0.8264ms)\nℹ tests 29\nℹ suites 0\nℹ pass 29\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 492.8248"
+    "outputTail": "✔ 乐观消息在 ack 与事件重放后只保留一条 (4.1297ms)\n✔ 旧书/旧代次的异步结果被拒收 (0.2443ms)\n✔ 事件 seq 单调，重放不重复追加卡片 (0.4002ms)\n✔ 草稿按 bookId 隔离，切书不丢另一本 (0.2573ms)\n✔ 画布固定或未保存时自动打开只进入待查看 (0.4314ms)\n✔ 另一本书的画布目标不会在当前书打开 (0.3006ms)\n✔ 切书清空上一本的授权与成本，SNAPSHOT 容忍缺省集合 (0.881ms)\n✔ 布局测量只按容器宽度切换三档 (0.4413ms)\n✔ SNAPSHOT 恢复 pending approval 并把它挂到消息卡片 (0.3818ms)\n✔ 审批挑战签发后只能消费一次 (2.71ms)\n✔ 策略版本变化与过期都返回 stale_approval (0.4161ms)\n✔ 模型路径永远不能提交审批决定 (0.3746ms)\n✔ 同一元素重复挂载只创建一套根，引用计数归零才卸载 (0.2758ms)\n✔ Cordis effect 释放时只卸载一次 (0.1976ms)\n✔ DshTransport 以 nonce + X-Author-Channel 提交审批，失败不烧挑战 (50.9728ms)\n✔ 宿主收到 approval.requested 时自动签发挑战 (25.7839ms)\n✔ GET /books 解包 {books: []} 并拒绝非数组 (55.118ms)\n✔ tokenProvider 为空时自动取 auth/session；取不到给出明确 403 (25.7752ms)\n✔ 真实 snapshot {session,asOfSeq,messages} 展平后驱动 SNAPSHOT 就绪 (57.192ms)\n✔ bootstrap 遇到非数组 books 显示 contract_mismatch 而不是卡在 loading (5.5927ms)\n✔ SSE 正常结束后带 last seq 指数退避重连，取消后停止 (133.13ms)\n✔ costs 使用服务端 fromUtc/toUtc 参数并归一化真实报表 (4.3034ms)\n✔ 价目保存发送数字 expectedRev 并归一化真实回执 (4.9149ms)\n✔ legacyLinks 只接受本地/相对入口 (0.4117ms)\n✔ 采纳建议不清空作者未发送的输入框草稿 (2.4922ms)\n✔ 成本报表展开完整 totals，且不会把分页 groups 当作总额 (2.664ms)\n✔ truncated 旧成本响应缺少完整 totals 时明确失败 (2.7233ms)\n✔ HTTP 请求超时主动 abort，不会永久 pending (13.5137ms)\n✔ loadGrants 对服务端跨书结果做防御性过滤 (0.7249ms)\nℹ tests 29\nℹ suites 0\nℹ pass 29\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 435.8913"
   },
   "consoleErrors": []
 }
