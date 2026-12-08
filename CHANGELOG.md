@@ -1,3 +1,13 @@
+## [Unreleased] · 0.8.5
+
+- **对话式 Agent v1 候选架构（`CW_AGENT_V1=1` / `agentV1=true`）**：引入 `cw_core` / `cw_domain` / `cw_adapters` / `cw_migrate` / `cw_app` 分层内核、`packages/workbench` 对话+画布双栏工作台、`packages/host-dsh` 宿主桥及 `chapter_whale_run` 语义工具（默认关闭，开启即切入，关闭可回退）。
+- **PR #6 全量安全与可靠性审计修复（B01–B12）**：
+  - **授权与鉴权边界**：`/api/v1/auth/session` 强制一次性限时兑换码（`X-ChapterWhale-Bootstrap`）或已验证作者通道，禁止回显明文令牌；R3 高风险操作（价格/配置等）强制单次审批；Windows 凭据与运行目录绑定当前进程 SID ACL；正常用户配置下 Windows DPAPI 实测通过。
+  - **统一成本账本与计量**：打通 `cw_core` 与 DSH 网关路径双预留/双结算消除重复扣费；新增 TTL 过期 unknown 独立对账视图与 `cw_decimal_sum` SQL 聚合下推，不将未知费用伪装为零。
+  - **并发切换、崩溃恢复与遗留 seam**：`cw_migrate/cutover.py` 引入无 `threading` 依赖的 OS 级文件锁、动态用户表 schema 演进与临时文件回收；`writer_runner` 与 `skill_executor` 统一路径 containment、`_EntityWriteJournal` 失败回滚、`claude` frontmatter 工具策略及上下文来源/可信度标注。
+- **彻底移除第三方免费渠道（OFM / `our-free-model`）**：移出全部无源 minified 产物与硬编码云凭据，`/api/free-model/*` 写接口返回 `410 Gone`，并在 `scripts/check-release.mjs` 新增违禁 OFM 产物与云凭据扫描硬门禁；模型接入聚焦 DSH 已登录宿主模型与用户自有 API。
+- **跨平台运行时与 macOS 门禁加固**：锁定 macOS 35 项直接/传递依赖与 203 个 wheel SHA-256；`findMacPython()` 明确约束为 Python `3.11–3.13` 区间以匹配依赖锁，并通过 Apple Silicon 与 Intel 双架构 `macos-first-start` 验证。
+
 ## [0.8.0] · 2026-12-06
 
 - **自由编辑直写工作台与版本控制**：新增项目级 `workbench.sqlite3`（WAL + 幂等键）、跨文件事务 journal、章节直写唯一门禁、版本身份与原子恢复、多文件大纲/资料夹，以及损坏/缺失表只读降级与完整版本错误码映射。

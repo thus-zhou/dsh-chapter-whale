@@ -12454,7 +12454,6 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               { className: 'nh-tabs' },
               [
                 ['roles', '模型与角色'],
-                ['free', '免费渠道'],
                 ['providers', '供应商管理'],
                 ['checks', '连接检查'],
               ].map((pair) =>
@@ -14190,7 +14189,6 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             items: [
               { id: 'ai', label: 'AI 设置', icon: 'cpu' },
               { id: 'providers', label: '模型定价', icon: 'plug' },
-              { id: 'free', label: '免费渠道', icon: 'plus' },
               { id: 'costs', label: '成本分析', icon: 'cost' },
               { id: 'operations', label: '操作历史', icon: 'list' },
             ],

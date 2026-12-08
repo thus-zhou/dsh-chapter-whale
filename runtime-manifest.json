@@ -3464,5 +3464,5 @@
     "runtime/browsers/winldd-1007/INSTALLATION_COMPLETE": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "runtime/browsers/winldd-1007/PrintDeps.exe": "020bac54c953c65a0940b314c8afadd2854de2d83125e7b1393054fafd21f330"
   },
-  "packageVersion": "0.8.0"
+  "packageVersion": "0.8.5"
 }

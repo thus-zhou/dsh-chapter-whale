@@ -262,12 +262,12 @@ test('P2-25 文档先跑发行门禁再跑 backend 测试，并明确清理 inte
   });
 });
 
-test('P3-4 README 平台说明与 0.8.0 一致，且发行口径不含 0.9.5/0.95', async () => {
+test('P3-4 README 平台说明与 0.8.5 一致，且发行口径不含 0.9.5/0.95', async () => {
   const readme = await readFile(join(REPO, 'README.md'), 'utf8');
-  assert.match(readme, /当前(?:分支)? `0\.8\.0` 插件正式声明支持/);
+  assert.match(readme, /当前(?:分支)? `0\.8\.5` 插件正式声明支持/);
   assert.doesNotMatch(readme, /当前 `0\.7\.[45]` 插件正式声明支持/);
   assert.doesNotMatch(readme, /releases\/download\/v0\.7\.4\//);
-  assert.match(readme, /当前(?:分支)?版本为 `0\.8\.0`/);
+  assert.match(readme, /当前(?:分支)?版本为 `0\.8\.5`/);
   for (const rel of ['package.json', 'README.md', 'CHANGELOG.md', 'RELEASE_STATUS.md']) {
     const content = await readFile(join(REPO, rel), 'utf8');
     assert.doesNotMatch(content, /0\.9\.5|0\.95/, `${rel} 不得将本版本标为 0.9.5/0.95`);
