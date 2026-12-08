@@ -1976,6 +1976,67 @@
 .nh-root[data-ui="atelier"] .cw-agent-limit-row .cw-agent-budget-input > span { font-size: 12.5px; color: var(--muted); }
 .nh-root[data-ui="atelier"] .cw-agent-budget-input .nh-input::placeholder { color: var(--muted); }
 
+/* ---------- rewind + conversation branches ---------- */
+.nh-root[data-ui="atelier"] .cw-agent-stream .cw-msg-user .cw-msg-role { display: inline-flex; align-items: center; gap: 8px; }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-button {
+  height: 22px; padding: 0 9px; border: 0; border-radius: 999px;
+  background: var(--tint); color: var(--muted); font: 600 11px/1 var(--font-body); cursor: pointer;
+  opacity: 0; transform: translateX(4px);
+  transition: opacity 200ms var(--ease), transform 260ms var(--cw-soft), background 160ms var(--ease), color 160ms var(--ease);
+}
+.nh-root[data-ui="atelier"] .cw-msg-user:hover .cw-agent-rewind-button,
+.nh-root[data-ui="atelier"] .cw-agent-rewind-button:focus-visible { opacity: 1; transform: none; }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-button:hover { background: var(--nh-hover); color: var(--ink); }
+@media (hover: none) { .nh-root[data-ui="atelier"] .cw-agent-rewind-button { opacity: 1; transform: none; } }
+
+.nh-root[data-ui="atelier"] .cw-agent-rewind { width: min(640px, 100%); }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-quote {
+  margin: 0; padding: 10px 14px; border-radius: 12px;
+  border-left: 3px solid transparent;
+  background: linear-gradient(var(--tint), var(--tint)) padding-box, var(--cw-iris) border-box;
+  color: var(--ink2); font-size: 13.5px; line-height: 1.65; white-space: pre-wrap;
+  max-height: 120px; overflow: auto;
+}
+.nh-root[data-ui="atelier"] .cw-agent-rewind-body { display: flex; flex-direction: column; gap: 10px; }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-section {
+  display: flex; flex-direction: column; gap: 6px; padding: 12px 14px;
+  border-radius: 14px; border: 1px solid var(--line); background: var(--nh-surface);
+}
+.nh-root[data-ui="atelier"] .cw-agent-rewind-section h4 { margin: 0; font-size: 12px; font-weight: 700; letter-spacing: 0.04em; color: var(--muted); }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-section p { margin: 0; font-size: 13px; line-height: 1.6; }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-chapters { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 200px; overflow-y: auto; }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-chapter {
+  display: flex; align-items: center; gap: 10px; padding: 7px 10px 7px 12px;
+  border-radius: 10px; background: var(--tint); font-size: 13px;
+}
+.nh-root[data-ui="atelier"] .cw-agent-rewind-chapter::before { content: ""; width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--muted); }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-chapter strong { flex: none; font-weight: 600; }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-chapter span { color: var(--muted); min-width: 0; }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-chapter.is-restore::before { background: var(--state-active); }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-chapter.is-trash::before { background: var(--state-danger); }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-chapter.is-trash span { color: var(--state-danger); }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-chapter.is-conflict { background: var(--state-warn-soft); }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-chapter.is-conflict::before { background: var(--state-warn); }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-chapter.is-blocked { opacity: 0.6; }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-chapter.is-blocked strong { text-decoration: line-through; text-decoration-color: var(--muted); }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-edited { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink2); cursor: pointer; }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-edited input { width: 16px; height: 16px; accent-color: var(--state-warn); }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-kept { background: var(--tint); border-style: dashed; }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-kept ul { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.7; color: var(--muted); }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px; }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-actions .nh-btn { border-radius: 999px; }
+.nh-root[data-ui="atelier"] .cw-agent-rewind-actions .cw-agent-rewind-all { margin-right: auto; }
+
+.nh-root[data-ui="atelier"] .cw-agent-branches {
+  display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 4px 0 12px;
+  border-radius: 999px; border: 1px solid var(--line); background: var(--tint);
+}
+.nh-root[data-ui="atelier"] .cw-agent-branches-label { font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap; }
+.nh-root[data-ui="atelier"] .cw-agent-branches select {
+  height: 24px; max-width: 160px; border: 0; border-radius: 999px; padding: 0 8px;
+  background: var(--nh-surface); color: var(--ink); font: 600 12px/1 var(--font-body);
+}
+
 /* ---------- responsive + reduced motion ---------- */
 @media (max-width: 900px) {
   .nh-root[data-ui="atelier"] .cw-agent-settings-page { grid-template-columns: 1fr; height: calc(100vh - 32px); }
