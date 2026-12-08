@@ -267,9 +267,11 @@ class ModelGateway:
                     if not isinstance(reply, Mapping):
                         raise GatewayError("invalid_tool_response")
                     text = str(reply.get("content") or "")
+                    reasoning = str(reply.get("reasoning_content") or "")
                     tool_calls = [dict(item) for item in (reply.get("tool_calls") or [])
                                   if isinstance(item, Mapping)]
                 else:
+                    reasoning = ""
                     reply = await service.chat(outgoing, max_tokens=max_tokens,
                                                temperature=temperature, **kwargs)
                     text = str(reply or "")
@@ -300,7 +302,7 @@ class ModelGateway:
                                                      stage=stage,
                                                      retries=int(getattr(service, "retry_count", 0) or 0)) | identity)
         if return_response:
-            return {"content": text, "tool_calls": tool_calls,
+            return {"content": text, "tool_calls": tool_calls, "reasoning_content": reasoning,
                     "usage": dict(usage) if isinstance(usage, Mapping) else None}
         return text
 

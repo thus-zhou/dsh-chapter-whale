@@ -145,6 +145,9 @@ class GatewayModelPort:
             text = str(response.get("content") or "")
             raw_calls = response.get("tool_calls") or []
             reported_usage = response.get("usage")
+            reasoning = str(response.get("reasoning_content") or "")
+            if reasoning:
+                yield ModelEvent("reasoning_delta", text=reasoning)
         else:
             text = str(response or "")
             raw_calls = []

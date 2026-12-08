@@ -150,6 +150,21 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(1, len(tools))
         self.assertEqual(call_id, tools[0]["tool_call_id"])
 
+    def test_thinking_reasoning_goes_back_with_tool_call_turn(self):
+        # DeepSeek with thinking on answers HTTP 400 when the reasoning of a
+        # tool-call turn is not sent back on the next call.
+        target = self.book_dir / "think.txt"
+        target.write_text("思考", encoding="utf-8")
+        loop = self._loop([
+            {"reasoning": "先读一下文件。", "toolCalls": [{"name": "fs.read", "args": {"path": str(target)}}]},
+            {"text": "读完了。"},
+        ])
+        started = self._start(loop, text="读文件", cid="cm_think")
+        result = loop.execute(started["run"]["runId"], user_text="读文件", scope=self.scope)
+        self.assertEqual("completed", result["run"]["state"])
+        assistant = [m for m in loop.model.requests[1].messages if m.get("tool_calls")]
+        self.assertEqual("先读一下文件。", assistant[0].get("reasoning_content"))
+
     def test_model_cannot_inject_scope_or_cross_book(self):
         # A prompt can add undeclared scope fields; schema validation must reject
         # them before the handler and the read must not succeed.

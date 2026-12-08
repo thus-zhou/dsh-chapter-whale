@@ -34,6 +34,9 @@ def openai_usage(payload: Dict[str, Any], *, protocol: str = "openai-chat",
     details = payload.get("prompt_tokens_details") or {}
     if isinstance(details, dict):
         cached = _count(details.get("cached_tokens"))
+    if cached is None:
+        # DeepSeek reports its context cache as prompt_cache_hit_tokens.
+        cached = _count(payload.get("prompt_cache_hit_tokens"))
     reasoning = None
     completion_details = payload.get("completion_tokens_details") or {}
     if isinstance(completion_details, dict):

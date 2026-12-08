@@ -161,9 +161,14 @@ class ProviderPresetTests(unittest.TestCase):
             body = json.loads(request.data.decode("utf-8")) if request.data else None
             calls.append((method, path, body))
             if path == "/api/ai/providers" and method == "GET":
-                return _Response(json.dumps({"providers": []}).encode())
+                # A fresh install: the migrated placeholder default has no key.
+                return _Response(json.dumps({"providers": [{"id": "legacy", "base_url": "https://api.openai.com/v1",
+                                                            "has_key": False, "enabled": True}],
+                                             "default_binding": {"provider_id": "legacy", "model_id": ""}}).encode())
             if path == "/api/ai/providers" and method == "POST":
                 return _Response(json.dumps({"id": "prov1"}).encode())
+            if path == "/api/ai/bindings" and method == "PUT":
+                return _Response(b"{}")
             if path.endswith("/models"):
                 raise urllib.error.HTTPError(request.full_url, 400, "bad", {},
                                              io.BytesIO(json.dumps({"detail": "无法连接"}).encode()))
@@ -174,6 +179,10 @@ class ProviderPresetTests(unittest.TestCase):
         tools = register_novel_engine_tools(ToolRegistry(), EngineClient("http://127.0.0.1:1", opener=engine))
         result = tools.configure_provider("deepseek", "sk-abcdefgh12345")
         self.assertEqual(result["models"], ["deepseek-flash", "deepseek-v4-pro"])
+        # The writing engine must be able to use the new key right away.
+        self.assertTrue(result["adoptedAsDefault"])
+        bound = [c for c in calls if c[1] == "/api/ai/bindings"][0][2]
+        self.assertEqual(bound["default_binding"], {"provider_id": "prov1", "model_id": "deepseek-flash", "fallbacks": []})
         created = [c for c in calls if c[0] == "POST" and c[1] == "/api/ai/providers"][0][2]
         self.assertEqual(created["base_url"], "https://api.deepseek.com/v1")
         with self.assertRaises(Invalid):
@@ -301,6 +310,18 @@ class ThinkingLevelTests(unittest.TestCase):
                          {"off": "off", "minimal": "off", "low": "low", "medium": "high", "high": "high",
                           "xhigh": "high", "max": "max"})
         self.assertEqual(effort_map(["auto"]), {})
+
+    def test_provider_error_message_is_kept_but_masked(self):
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend" / "webnovel-writer" / "backend"))
+        from services.ai_service import AIHTTPError
+
+        error = AIHTTPError(400, None, "The reasoning_content in the thinking mode must be passed back. key sk-abcdef1234567890")
+        self.assertIn("reasoning_content", str(error))
+        self.assertNotIn("abcdef1234567890", str(error))
+        self.assertEqual(AIHTTPError(400).detail, "")
 
     def test_writer_request_carries_the_native_fields(self):
         import sys

@@ -157,6 +157,9 @@ class ApiTests(unittest.TestCase):
         self.assertEqual("cancelled", snapshot["run"]["status"])
         self.assertEqual([], snapshot["approvals"])
         self.assertFalse(Path(target).exists())
+        # The refusal stays in the conversation, so the next turn knows it.
+        self.assertIn("没有同意", snapshot["messages"][-1]["text"])
+        self.assertEqual("assistant", snapshot["messages"][-1]["role"])
 
     def test_snapshot_keeps_older_pending_approval(self):
         target = str(self.app._books[self.book_id].root / "pending.txt")

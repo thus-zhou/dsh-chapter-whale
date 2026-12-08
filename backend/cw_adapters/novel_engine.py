@@ -339,9 +339,38 @@ class NovelEngineTools:
                                     {"models": fallback})
                 except CwError:
                     fallback = []
-            return {"providerId": provider_id, "models": fallback,
+            adopted = self._adopt_as_default(provider_id, fallback)
+            return {"providerId": provider_id, "models": fallback, "adoptedAsDefault": adopted,
                     "warning": f"已保存，但在线读取模型列表失败：{exc.message}"}
-        return {"providerId": provider_id, "models": (models or {}).get("models") or []}
+        found = (models or {}).get("models") or []
+        return {"providerId": provider_id, "models": found,
+                "adoptedAsDefault": self._adopt_as_default(provider_id, found)}
+
+    def _adopt_as_default(self, provider_id: str, models: list) -> bool:
+        """Make a newly keyed vendor the writing engine's default when the
+        current default cannot work (no key, e.g. the placeholder "现有接口 1"
+        a fresh install migrates to).  Otherwise the agent could talk but every
+        writing task failed with "请先配置 AI 模型"."""
+        ids = [str(m.get("id") if isinstance(m, dict) else m) for m in models or []]
+        ids = [i for i in ids if i and i != "None"]
+        if not ids:
+            return False
+        try:
+            listing = self.client.get("/api/ai/providers") or {}
+        except CwError:
+            return False
+        current = listing.get("default_binding") or {}
+        pool = {p.get("id"): p for p in listing.get("providers") or []}
+        active = pool.get(current.get("provider_id"))
+        usable = bool(active and active.get("has_key") and active.get("enabled", True) and current.get("model_id"))
+        if usable or (active and active.get("protocol") in ("dsh_local", "dsh_channel", "chatgpt_plan")):
+            return False
+        try:
+            self.client.put("/api/ai/bindings", {"default_binding": {"provider_id": provider_id, "model_id": ids[0],
+                                                                      "fallbacks": []}})
+        except CwError:
+            return False
+        return True
 
     # -- subscription sign-ins ---------------------------------------------
     def subscriptions(self) -> list:
@@ -808,7 +837,12 @@ def register_novel_engine_tools(registry: ToolRegistry, client: EngineClient, *,
                {"operationId": {"type": "string"}, **_WAIT}, ("operationId",), timeout_ms=long_ms),
          tools.operation_status),
         (_spec("novel.list_accounts", 0, "read", "列出已登录的番茄账号和已有日更计划", {}), tools.list_accounts),
-        (_spec("novel.fanqie_login", 2, "platform_read", "在作者电脑上打开番茄作家后台登录窗口（需作者扫码）",
+        # Opens a real browser window on the author's desktop and creates an
+        # account folder, so it always asks first (the PC test showed the agent
+        # calling it unprompted while it was only asked to publish).
+        (_spec("novel.fanqie_login", 3, "platform_read",
+               "在作者电脑上打开番茄作家后台登录窗口（需作者扫码）。只有作者明确要求登录或添加番茄账号时才用，"
+               "发布前发现没有账号时先告诉作者，不要自己打开",
                {"account": {"type": "string", "description": "给这个账号起的名字"}}), tools.fanqie_login),
         (_spec("novel.publish_preview", 1, "read", "番茄发布预检：核对目标书、待发章节，不会发出",
                _PUBLISH, ("projectId", "account", "platformBook")), tools.publish_preview),

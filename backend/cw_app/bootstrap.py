@@ -55,6 +55,15 @@ ALWAYS_GRANT_USES = 1_000_000
 PERSISTENT_GRANT_USES = 20
 
 
+DENIED_LABELS = {
+    "novel.publish": "发布到番茄", "novel.schedule_daily_publish": "开启自动发布的日更",
+    "novel.fanqie_login": "打开番茄登录窗口", "novel.restore_chapter": "恢复章节旧版本",
+    "novel.write_chapters": "写新章节", "novel.polish_chapter": "精修章节", "novel.plan_chapters": "规划细纲",
+    "novel.schedule_daily": "创建日更计划", "novel.write_outline": "改写大纲", "novel.write_settings": "修改创作约定",
+    "os.shell": "在电脑上运行命令", "os.run_script": "运行脚本", "web.fetch": "打开网页",
+}
+
+
 class Application:
     def __init__(
         self,
@@ -620,6 +629,12 @@ class Application:
             }, session_id=run["sessionId"], book_id=run["bookId"])
             self.journal.append("run.state", {"run": self._run_dto(run_id)},
                                 session_id=run["sessionId"], book_id=run["bookId"])
+            # Leave a line in the conversation: it tells the author the step was
+            # dropped, and the next turn's context then knows it was refused
+            # (the PC test had the agent talk as if nothing had been asked).
+            what = DENIED_LABELS.get(approval["toolId"], approval["toolId"])
+            self.journal.add_message(run["sessionId"], role="assistant",
+                                     text=f"好的，你没有同意「{what}」，这一步没有执行，这一轮也停下了。需要的话换个做法告诉我。")
         return {**result, "runId": run_id}
 
     def resume_run(self, run_id: str) -> Dict[str, Any]:

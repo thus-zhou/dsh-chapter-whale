@@ -270,6 +270,7 @@ class AgentLoop:
                     attempt_id=attempt_id or "", config_rev=config_rev,
                 )
                 text_parts: List[str] = []
+                reasoning_parts: List[str] = []
                 tool_calls: List[Dict[str, Any]] = []
                 usage = None
                 final_reason = None
@@ -282,6 +283,8 @@ class AgentLoop:
                                 self.journal.append("text.delta", {"runId": run_id, "text": event.text},
                                                     session_id=current["sessionId"], book_id=current["bookId"],
                                                     durable=False)
+                        elif event.type == "reasoning_delta":
+                            reasoning_parts.append(event.text or "")
                         elif event.type == "tool_call_delta" and event.tool_call:
                             tool_calls.append(event.tool_call)
                         elif event.type == "usage":
@@ -417,8 +420,13 @@ class AgentLoop:
                 # role:"tool" message.  Omitting it made every real multi-step
                 # conversation fail with HTTP 400; FakeModel hid the defect.
                 if assistant_tool_calls:
-                    messages.append({"role": "assistant", "content": assistant_text,
-                                     "tool_calls": assistant_tool_calls})
+                    turn = {"role": "assistant", "content": assistant_text, "tool_calls": assistant_tool_calls}
+                    # Thinking models reject the next call (HTTP 400) unless the
+                    # reasoning of a tool-call turn comes back with it.
+                    reasoning_text = "".join(reasoning_parts)
+                    if reasoning_text:
+                        turn["reasoning_content"] = reasoning_text
+                    messages.append(turn)
                 messages.extend(deferred_errors)
 
                 for call_id in call_ids:

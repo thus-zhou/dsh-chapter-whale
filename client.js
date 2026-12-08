@@ -4577,12 +4577,38 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             team ? e(AgentSettingsPage, { settings, onSettings: setSettings, onClose: closeTeam, initialSection: team }) : null);
         }
 
+        const AGENT_TOOL_LABELS = {
+          'novel.publish': '发布到番茄', 'novel.schedule_daily_publish': '开启自动发布的日更',
+          'novel.fanqie_login': '在电脑上打开番茄登录窗口', 'novel.restore_chapter': '把章节恢复到旧版本',
+          'novel.write_chapters': '写新章节', 'novel.polish_chapter': '精修章节', 'novel.review_chapter': '审查章节',
+          'novel.plan_chapters': '规划章节细纲', 'novel.schedule_daily': '创建日更计划', 'novel.write_outline': '改写大纲',
+          'novel.write_settings': '修改创作约定', 'novel.create_book': '新建作品', 'novel.publish_preview': '番茄发布预检',
+          'web.fetch': '打开网页', 'web.search': '联网搜索', 'os.shell': '在电脑上运行命令', 'os.run_script': '在电脑上运行脚本',
+          'fs.write': '写入文件', 'fs.delete': '删除文件', 'fs.move': '移动文件',
+        };
+        const AGENT_ARG_LABELS = {
+          projectId: '作品', account: '番茄账号', platformBook: '番茄书名', count: '章数', chapter: '章节', chapters: '章节',
+          time: '时间', publicationMode: '发布方式', versionId: '版本', title: '书名', genre: '题材', url: '网址', path: '文件',
+          query: '搜索', perDay: '每天章数', days: '天数',
+        };
+        const AGENT_ARG_VALUES = { publish_now: '写完立即发布', platform_scheduled: '交给番茄定时发布' };
+
+        function agentApprovalRows(preview) {
+          let data = null;
+          try { data = JSON.parse(preview); } catch { return null; }
+          if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+          return Object.keys(data).filter((key) => data[key] !== null && data[key] !== '' && key !== 'waitSeconds').map((key) => {
+            const raw = data[key];
+            const value = typeof raw === 'object' ? JSON.stringify(raw) : String(raw);
+            return { key, label: AGENT_ARG_LABELS[key] || key, value: AGENT_ARG_VALUES[value] || value };
+          });
+        }
+
         function AgentApproval(props) {
           const { approval, onDone } = props;
           const [busy, setBusy] = React.useState('');
           const toast = useToast();
-          let preview = approval.preview;
-          try { preview = JSON.stringify(JSON.parse(approval.preview), null, 1); } catch { /* keep raw */ }
+          const rows = agentApprovalRows(approval.preview);
           const canAlways = approval.risk !== 'R3' && approval.destination !== 'novel.publish';
           const decide = (decision, scopeChoice) => {
             setBusy(scopeChoice === 'always' ? 'always' : decision);
@@ -4592,12 +4618,13 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               .catch((error) => toast.push(agentErrorText(error), 'err'))
               .finally(() => setBusy(''));
           };
+          const label = AGENT_TOOL_LABELS[approval.destination] || approval.destination;
           return e('div', { className: 'cw-agent-approval cw-agent-approval-card', role: 'alert', 'data-risk': approval.risk || '' },
-            e('strong', { className: 'cw-agent-approval-title' }, approval.destination === 'novel.publish' ? '需要你确认：发布到番茄'
-              : approval.destination === 'novel.schedule_daily_publish' ? '需要你确认：开启自动发布的日更'
-                : `需要你确认：${approval.operation || approval.destination}`),
-            approval.scope ? e('div', { className: 'cw-agent-approval-scope' }, `范围：${approval.scope}`) : null,
-            e('pre', { className: 'cw-agent-approval-preview' }, String(preview || '')),
+            e('strong', { className: 'cw-agent-approval-title' }, `需要你确认：${label}`),
+            rows
+              ? e('dl', { className: 'cw-agent-approval-preview cw-agent-approval-fields' }, rows.map((row) => e(React.Fragment, { key: row.key },
+                  e('dt', null, row.label), e('dd', null, row.value))))
+              : e('pre', { className: 'cw-agent-approval-preview' }, String(approval.preview || '')),
             e('div', { className: 'nh-row cw-agent-approval-actions' },
               e(Button, { size: 'sm', kind: 'primary', className: 'cw-agent-approval-allow', busy: busy === 'allow', disabled: Boolean(busy), onClick: () => decide('allow', 'once') }, '允许这一次'),
               canAlways ? e(Button, { size: 'sm', className: 'cw-agent-approval-always', busy: busy === 'always', disabled: Boolean(busy), onClick: () => decide('allow', 'always') }, '以后都允许') : null,
