@@ -66,6 +66,11 @@ class AgentSettingsBody(BaseModel):
     effort: Optional[str] = None
 
 
+class ProviderKeyBody(BaseModel):
+    presetId: str
+    apiKey: str
+
+
 class PriceBody(BaseModel):
     opId: str = ""
     modelId: str
@@ -251,6 +256,12 @@ def create_app(
             raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
         return application.update_agent_settings(provider_id=body.providerId, model_id=body.modelId,
                                                  effort=body.effort)
+
+    @app.post(PREFIX + "/settings/providers")
+    def configure_provider(body: ProviderKeyBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.configure_provider(body.presetId, body.apiKey)
 
     @app.post(PREFIX + "/projects/{project_id}/session")
     def project_session(project_id: str):

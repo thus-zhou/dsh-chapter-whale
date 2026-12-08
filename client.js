@@ -4117,6 +4117,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
         const AGENT_ACTIVE_RUN = ['queued', 'running', 'awaiting_approval'];
         const AGENT_ACTIVE_TASK = ['queued', 'running', 'pending', 'starting', 'awaiting_login'];
         const AGENT_EFFORTS = [
+          { value: 'off', label: '不思考' },
           { value: 'low', label: '快速' },
           { value: 'auto', label: '标准' },
           { value: 'high', label: '深度' },
@@ -4143,9 +4144,48 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           return state;
         }
 
+        function AgentProviderForm(props) {
+          const { providers, onSaved } = props;
+          const toast = useToast();
+          const [presetId, setPresetId] = React.useState('');
+          const [apiKey, setApiKey] = React.useState('');
+          const [busy, setBusy] = React.useState(false);
+          const preset = providers.find((p) => p.presetId === presetId) || null;
+          const submit = (event) => {
+            event.preventDefault();
+            if (!preset || !apiKey.trim()) return;
+            setBusy(true);
+            api('/v1/settings/providers', { method: 'POST', body: { presetId, apiKey: apiKey.trim() } })
+              .then((data) => {
+                setApiKey('');
+                const warn = data && data.configured && data.configured.warning;
+                toast.push(warn || `已接入 ${preset.name}`, warn ? 'warn' : 'ok');
+                onSaved(data);
+              })
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setBusy(false));
+          };
+          return e('form', { className: 'cw-agent-provider-form', onSubmit: submit },
+            e('div', { className: 'cw-agent-provider-grid', role: 'radiogroup', 'aria-label': '选择模型厂商' },
+              providers.map((p) => e('button', {
+                key: p.presetId, type: 'button', role: 'radio', 'aria-checked': p.presetId === presetId,
+                className: `cw-agent-provider${p.presetId === presetId ? ' is-active' : ''}${p.configured ? ' is-configured' : ''}`,
+                onClick: () => setPresetId(p.presetId),
+              }, e('span', { className: 'cw-agent-provider-name' }, p.name),
+                p.configured ? e('span', { className: 'cw-agent-provider-state' }, `已接入 · ${p.modelCount} 个模型`) : null))),
+            preset ? e('div', { className: 'cw-agent-provider-key' },
+              e('input', {
+                className: 'nh-input', type: 'password', autoComplete: 'off', value: apiKey,
+                placeholder: `粘贴 ${preset.name} 的 API Key`, onChange: (event) => setApiKey(event.target.value),
+              }),
+              preset.keyUrl ? e('a', { className: 'nh-link', href: preset.keyUrl, target: '_blank', rel: 'noreferrer' }, '去获取 Key') : null,
+              e(Button, { size: 'sm', kind: 'primary', type: 'submit', busy, disabled: !apiKey.trim() }, preset.configured ? '更新 Key' : '接入')) : null);
+        }
+
         function AgentSettingsBar() {
           const [settings, setSettings] = React.useState(null);
           const [saving, setSaving] = React.useState(false);
+          const [adding, setAdding] = React.useState(false);
           React.useEffect(() => {
             let alive = true;
             api('/v1/settings/agent').then((data) => { if (alive) setSettings(data); }).catch(() => {});
@@ -4159,23 +4199,40 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             api('/v1/settings/agent', { method: 'PUT', body: patch })
               .then(setSettings).catch(() => {}).finally(() => setSaving(false));
           };
+          const keyOf = (m) => `${m.providerId}::${m.modelId}`;
           const modelKey = `${current.providerId}::${current.modelId}`;
+          const selected = models.find((m) => keyOf(m) === modelKey) || models[0] || {};
+          const allowed = selected.efforts || ['auto'];
+          const efforts = AGENT_EFFORTS.filter((item) => allowed.includes(item.value));
+          const effort = allowed.includes(current.effort) ? current.effort : 'auto';
+          const followDsh = models.filter((m) => m.source !== 'custom');
+          const custom = models.filter((m) => m.source === 'custom');
           return e('div', { className: 'cw-agent-settings', 'aria-busy': saving },
             e('select', {
               className: 'nh-select cw-agent-model', 'aria-label': '对话模型', value: modelKey, disabled: saving,
               onChange: (event) => {
+                if (event.target.value === '__add__') { setAdding(true); return; }
                 const [providerId, modelId] = String(event.target.value).split('::');
                 save({ providerId, modelId });
               },
-            }, models.map((m) => e('option', { key: `${m.providerId}::${m.modelId}`, value: `${m.providerId}::${m.modelId}` },
-              m.displayName || m.modelId))),
-            e('div', { className: 'cw-agent-effort', role: 'radiogroup', 'aria-label': '思考强度' },
-              AGENT_EFFORTS.map((item) => e('button', {
+            },
+              followDsh.map((m) => e('option', { key: keyOf(m), value: keyOf(m) }, m.displayName || m.modelId)),
+              custom.length ? e('optgroup', { label: '自己配置的模型' },
+                custom.map((m) => e('option', { key: keyOf(m), value: keyOf(m) }, `${m.providerName ? m.providerName + ' · ' : ''}${m.displayName || m.modelId}`))) : null,
+              (settings.providers || []).length ? e('option', { value: '__add__' }, '＋ 接入模型厂商…') : null),
+            efforts.length > 1 ? e('div', { className: 'cw-agent-effort', role: 'radiogroup', 'aria-label': '思考强度' },
+              efforts.map((item) => e('button', {
                 key: item.value, type: 'button', role: 'radio', disabled: saving,
-                'aria-checked': (current.effort || 'auto') === item.value,
-                className: `cw-agent-effort-step${(current.effort || 'auto') === item.value ? ' is-active' : ''}`,
+                'aria-checked': effort === item.value,
+                className: `cw-agent-effort-step${effort === item.value ? ' is-active' : ''}`,
                 onClick: () => save({ effort: item.value }),
-              }, item.label))));
+              }, item.label))) : null,
+            adding ? e('div', { className: 'cw-agent-provider-sheet', role: 'dialog', 'aria-label': '接入模型厂商' },
+              e('div', { className: 'cw-agent-provider-head' },
+                e('strong', null, '接入模型厂商'),
+                e('button', { type: 'button', className: 'nh-link', onClick: () => setAdding(false) }, '关闭')),
+              e('p', { className: 'nh-muted' }, '选一个厂商，粘贴 API Key 即可；模型列表会自动读取。'),
+              e(AgentProviderForm, { providers: settings.providers || [], onSaved: (data) => { setSettings(data); } })) : null);
         }
 
         function AgentApproval(props) {

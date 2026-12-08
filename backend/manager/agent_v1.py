@@ -55,20 +55,25 @@ class GatewayModelPort:
         config = getattr(gateway, "config", None)
         config = config if isinstance(config, dict) else {}
         default = config.get("default_binding") or {}
-        current = str(default.get("model_id") or (config.get("model") if isinstance(config, dict) else "") or "")
-        label = f"跟随写作设置（{current}）" if current else "跟随写作设置"
+        from cw_adapters.novel_engine import model_efforts
+
+        current = str(default.get("model_id") or config.get("model") or "")
+        label = f"跟随 DSH（当前：{current}）" if current else "跟随 DSH"
         models: List[Dict[str, Any]] = [{"providerId": DEFAULT_PROVIDER, "modelId": DEFAULT_MODEL,
-                                         "displayName": label, "default": True}]
-        providers = config.get("providers") if isinstance(config, dict) else None
+                                         "displayName": label, "default": True, "source": "dsh",
+                                         "efforts": model_efforts(current)}]
+        providers = config.get("providers")
         for provider_id, provider in (providers or {}).items():
             if not isinstance(provider, dict) or provider.get("enabled") is False:
                 continue
-            if provider.get("protocol") in ("free_pool", "ofm_standalone"):
+            # The host's own models are "follow DSH"; retired free pools never show.
+            if provider.get("protocol") in ("free_pool", "ofm_standalone", "dsh_channel", "dsh_local"):
                 continue
             name = str(provider.get("name") or provider_id)
             for model_id in _model_ids(provider):
                 models.append({"providerId": str(provider_id), "modelId": model_id,
-                               "displayName": model_id, "providerName": name})
+                               "displayName": model_id, "providerName": name, "source": "custom",
+                               "efforts": model_efforts(model_id)})
         return models
 
     def capabilities(self, binding) -> Dict[str, Any]:

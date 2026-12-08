@@ -39,6 +39,48 @@ KERNEL_BOOK_TOOLS = (
     "publish.prepare", "publish.submit", "publish.reconcile", "readers.brief",
 )
 MAX_TEXT = 12000
+
+# Built-in providers: the author only pastes an API key.  Model lists are read
+# from each provider's /models endpoint after the key is saved, so the presets
+# never go stale when a vendor renames its models.
+PROVIDER_PRESETS = (
+    {"presetId": "deepseek", "name": "DeepSeek", "baseUrl": "https://api.deepseek.com/v1",
+     "keyUrl": "https://platform.deepseek.com/api_keys",
+     # Official ids as of 2026-12 (api-docs.deepseek.com); used only when the
+     # live /models call fails, so the picker is never empty after a key.
+     "fallbackModels": ["deepseek-flash", "deepseek-v4-pro"]},
+    {"presetId": "moonshot", "name": "Kimi（月之暗面）", "baseUrl": "https://api.moonshot.cn/v1",
+     "keyUrl": "https://platform.moonshot.cn/console/api-keys"},
+    {"presetId": "zhipu", "name": "智谱 GLM", "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
+     "keyUrl": "https://open.bigmodel.cn/usercenter/apikeys"},
+    {"presetId": "dashscope", "name": "通义千问（阿里云百炼）",
+     "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+     "keyUrl": "https://bailian.console.aliyun.com/"},
+    {"presetId": "ark", "name": "豆包（火山方舟）", "baseUrl": "https://ark.cn-beijing.volces.com/api/v3",
+     "keyUrl": "https://console.volcengine.com/ark"},
+    {"presetId": "minimax", "name": "MiniMax", "baseUrl": "https://api.minimax.io/v1",
+     "keyUrl": "https://platform.minimaxi.com/"},
+    {"presetId": "siliconflow", "name": "硅基流动", "baseUrl": "https://api.siliconflow.cn/v1",
+     "keyUrl": "https://cloud.siliconflow.cn/account/ak"},
+    {"presetId": "openrouter", "name": "OpenRouter", "baseUrl": "https://openrouter.ai/api/v1",
+     "keyUrl": "https://openrouter.ai/keys"},
+    {"presetId": "openai", "name": "OpenAI", "baseUrl": "https://api.openai.com/v1",
+     "keyUrl": "https://platform.openai.com/api-keys"},
+    {"presetId": "gemini", "name": "Google Gemini",
+     "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+     "keyUrl": "https://aistudio.google.com/apikey"},
+)
+_REASONING_HINTS = ("deepseek-flash", "deepseek-v4", "deepseek-reasoner", "o1", "o3", "o4", "gpt-5",
+                    "glm-4.5", "glm-4.6", "glm-5", "qwen3", "qwq", "kimi-k2", "thinking", "reasoner",
+                    "claude", "gemini-2.5", "gemini-3", "doubao-seed", "minimax-m", "grok-3", "grok-4", "r1")
+
+
+def model_efforts(model_id: str) -> list:
+    """Thinking levels offered for one model ("auto" always lets the engine decide)."""
+    name = str(model_id or "").casefold().split("/")[-1]
+    if any(hint in name for hint in _REASONING_HINTS):
+        return ["auto", "off", "low", "medium", "high", "max"]
+    return ["auto"]
 FINISHED = {"success", "failed", "cancelled", "interrupted", "completed"}
 
 
@@ -178,6 +220,49 @@ class NovelEngineTools:
                "note": "已派给后台子任务执行，进度会显示在任务面板。后续步骤依赖它的结果时，"
                        "用 novel__operation_status 加 waitSeconds 等它完成。"}
         return out
+
+    # -- model providers (author settings, not model tools) ---------------
+    def providers_status(self) -> list:
+        listing = self.client.get("/api/ai/providers") or {}
+        existing = {str(p.get("base_url") or "").rstrip("/"): p for p in listing.get("providers") or []}
+        out = []
+        for preset in PROVIDER_PRESETS:
+            found = existing.get(preset["baseUrl"].rstrip("/"))
+            out.append({**preset, "configured": bool(found and found.get("has_key")),
+                        "providerId": found.get("id") if found else None,
+                        "modelCount": len((found or {}).get("models") or [])})
+        return out
+
+    def configure_provider(self, preset_id: str, api_key: str) -> Dict[str, Any]:
+        preset = next((p for p in PROVIDER_PRESETS if p["presetId"] == preset_id), None)
+        if preset is None:
+            raise Invalid(f"unknown provider preset {preset_id}")
+        key = str(api_key or "").strip()
+        if len(key) < 8 or len(key) > 4096 or any(ch.isspace() for ch in key):
+            raise Invalid("API Key 格式不正确")
+        current = next((p for p in self.providers_status() if p["presetId"] == preset_id), {})
+        body = {"name": preset["name"], "base_url": preset["baseUrl"], "api_key": key,
+                "protocol": "openai_compatible"}
+        if current.get("providerId"):
+            provider_id = current["providerId"]
+            self.client.put(f"/api/ai/providers/{urllib.parse.quote(provider_id, safe='')}", body)
+        else:
+            provider_id = (self.client.post("/api/ai/providers", body) or {}).get("id")
+        if not provider_id:
+            raise EngineError("保存厂商失败")
+        try:
+            models = self.client.post(f"/api/ai/providers/{urllib.parse.quote(provider_id, safe='')}/models", {})
+        except CwError as exc:
+            fallback = list(preset.get("fallbackModels") or [])
+            if fallback:
+                try:
+                    self.client.put(f"/api/ai/providers/{urllib.parse.quote(provider_id, safe='')}",
+                                    {"models": fallback})
+                except CwError:
+                    fallback = []
+            return {"providerId": provider_id, "models": fallback,
+                    "warning": f"已保存，但在线读取模型列表失败：{exc.message}"}
+        return {"providerId": provider_id, "models": (models or {}).get("models") or []}
 
     def tasks(self, project_id: str = "", active: bool = False) -> Dict[str, Any]:
         query = {"limit": 30}

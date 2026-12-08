@@ -138,6 +138,41 @@ class NovelEngineToolTests(unittest.TestCase):
             client.get("/api/projects")
 
 
+class ProviderPresetTests(unittest.TestCase):
+    def test_a_key_alone_configures_a_preset_and_seeds_models_when_discovery_fails(self):
+        from cw_adapters.novel_engine import model_efforts
+
+        calls = []
+
+        def engine(request, timeout=None):
+            method = request.get_method()
+            path = request.full_url.split("127.0.0.1:1", 1)[1]
+            body = json.loads(request.data.decode("utf-8")) if request.data else None
+            calls.append((method, path, body))
+            if path == "/api/ai/providers" and method == "GET":
+                return _Response(json.dumps({"providers": []}).encode())
+            if path == "/api/ai/providers" and method == "POST":
+                return _Response(json.dumps({"id": "prov1"}).encode())
+            if path.endswith("/models"):
+                raise urllib.error.HTTPError(request.full_url, 400, "bad", {},
+                                             io.BytesIO(json.dumps({"detail": "无法连接"}).encode()))
+            if path == "/api/ai/providers/prov1" and method == "PUT":
+                return _Response(b"{}")
+            raise AssertionError(path)
+
+        tools = register_novel_engine_tools(ToolRegistry(), EngineClient("http://127.0.0.1:1", opener=engine))
+        result = tools.configure_provider("deepseek", "sk-abcdefgh12345")
+        self.assertEqual(result["models"], ["deepseek-flash", "deepseek-v4-pro"])
+        created = [c for c in calls if c[0] == "POST" and c[1] == "/api/ai/providers"][0][2]
+        self.assertEqual(created["base_url"], "https://api.deepseek.com/v1")
+        with self.assertRaises(Invalid):
+            tools.configure_provider("nope", "sk-abcdefgh12345")
+        with self.assertRaises(Invalid):
+            tools.configure_provider("deepseek", "short")
+        self.assertIn("high", model_efforts("deepseek-flash"))
+        self.assertEqual(model_efforts("moonshot-v1-32k"), ["auto"])
+
+
 class AutopilotTests(unittest.TestCase):
     def spec(self, tool_id, risk):
         return ToolSpec(id=tool_id, version="1", risk=risk, effect="x")

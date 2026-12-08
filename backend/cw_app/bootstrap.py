@@ -213,8 +213,23 @@ class Application:
         if models and (current.get("providerId"), current.get("modelId")) not in known:
             first = next((m for m in models if m.get("default")), models[0])
             current = {"providerId": first.get("providerId"), "modelId": first.get("modelId")}
+        engine = getattr(self, "engine", None)
+        providers: List[Dict[str, Any]] = []
+        if engine is not None:
+            try:
+                providers = engine.providers_status()
+            except Exception:  # noqa: BLE001 - the picker still works without presets
+                providers = []
         return {"models": models, "current": {**current, "effort": config.get("defaultEffort") or "auto"},
-                "efforts": list(EFFORTS), "revision": config.get("revision", 0)}
+                "efforts": list(EFFORTS), "revision": config.get("revision", 0), "providers": providers}
+
+    def configure_provider(self, preset_id: str, api_key: str) -> Dict[str, Any]:
+        engine = getattr(self, "engine", None)
+        if engine is None:
+            from cw_core.errors import CapabilityUnavailable
+            raise CapabilityUnavailable("provider presets need the writing engine")
+        result = engine.configure_provider(preset_id, api_key)
+        return {**self.agent_settings(), "configured": result}
 
     def update_agent_settings(self, *, provider_id: Optional[str] = None, model_id: Optional[str] = None,
                               effort: Optional[str] = None) -> Dict[str, Any]:
