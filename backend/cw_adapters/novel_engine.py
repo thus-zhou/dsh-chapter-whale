@@ -532,9 +532,11 @@ class NovelEngineTools:
         rows = []
         for row in data.get("versions") or []:
             rows.append({key: row.get(key) for key in (
-                "version_id", "sha256", "seq", "created_at", "source", "label", "words", "current")
+                "version_id", "sha256", "seq", "created_at", "source", "label", "note", "title", "bytes",
+                "words", "current")
                 if key in row})
-        return {"chapter": number, "current": data.get("current_version_uid") or data.get("current_version_id"),
+        # Rows are keyed by version_id, so name the current one the same way.
+        return {"chapter": number, "current": data.get("current_version_id") or data.get("current_version_uid"),
                 "versions": rows}
 
     def _version_text(self, pid: str, number: int, version: str) -> str:

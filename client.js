@@ -4414,6 +4414,26 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             }, e('span', { className: 'cw-agent-toggle-knob', 'aria-hidden': true })));
         }
 
+        function AgentBudgetRow(props) {
+          const { value, disabled, onSave } = props;
+          const initial = value === null || value === undefined ? '' : String(value);
+          const [draft, setDraft] = React.useState(initial);
+          React.useEffect(() => { setDraft(initial); }, [initial]);
+          const clean = draft.trim();
+          const valid = clean === '' || (/^\d+(\.\d{1,2})?$/.test(clean) && Number(clean) > 0);
+          return e('div', { className: 'cw-agent-setting-row cw-agent-budget-row' },
+            e('div', { className: 'cw-agent-setting-text' },
+              e('label', { className: 'cw-agent-setting-label', htmlFor: 'cw-agent-budget' }, '每天模型花费上限'),
+              e('div', { className: 'cw-agent-setting-hint' }, clean === '' ? '不限。所有作品合计，到上限后当天自动停下。' : '所有作品合计，到上限后当天自动停下，第二天恢复。')),
+            e('div', { className: 'cw-agent-budget-input' },
+              e('span', { 'aria-hidden': true }, '¥'),
+              e('input', {
+                id: 'cw-agent-budget', className: 'nh-input', inputMode: 'decimal', placeholder: '不限', value: draft,
+                'aria-invalid': !valid, disabled, onChange: (event) => setDraft(event.target.value),
+              }),
+              e(Button, { size: 'sm', disabled: disabled || !valid || clean === initial, onClick: () => onSave(clean === '' ? null : clean) }, '保存')));
+        }
+
         function AgentSettingsPage(props) {
           const { settings, onSettings, onClose, initialSection } = props;
           const toast = useToast();
@@ -4490,9 +4510,15 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 hint: '只限作品所在的工作目录。', onChange: (on) => savePrefs({ computerAccess: on }),
               }),
               e(AgentToggle, {
+                label: '覆盖已写好的章节前先问我', checked: Boolean(prefs.askBeforeOverwrite), disabled: saving === 'prefs',
+                hint: '重写、精修、恢复旧版本前先确认。旧版本总会自动保留，可以随时找回。',
+                onChange: (on) => savePrefs({ askBeforeOverwrite: on }),
+              }),
+              e(AgentToggle, {
                 label: '发布到番茄前必须确认', checked: true, disabled: true,
                 hint: '为了安全，这一项始终开启。', onChange: () => {},
-              })),
+              }),
+              e(AgentBudgetRow, { value: prefs.dailyBudgetCny, disabled: saving === 'prefs', onSave: (value) => savePrefs({ dailyBudgetCny: value }) })),
           };
           return e('div', { className: 'cw-agent-dialog-backdrop' },
             e('div', { className: 'cw-agent-dialog cw-agent-settings-page', role: 'dialog', 'aria-modal': true, 'aria-label': '设置', ref },
@@ -4553,26 +4579,157 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
 
         function AgentApproval(props) {
           const { approval, onDone } = props;
-          const [busy, setBusy] = React.useState(false);
+          const [busy, setBusy] = React.useState('');
           const toast = useToast();
           let preview = approval.preview;
           try { preview = JSON.stringify(JSON.parse(approval.preview), null, 1); } catch { /* keep raw */ }
-          const decide = (decision) => {
-            setBusy(true);
+          const canAlways = approval.risk !== 'R3' && approval.destination !== 'novel.publish';
+          const decide = (decision, scopeChoice) => {
+            setBusy(scopeChoice === 'always' ? 'always' : decision);
             api(`/v1/approvals/${encodeURIComponent(approval.approvalId)}/decision`, {
-              method: 'POST', body: { decision, scopeChoice: 'once' },
+              method: 'POST', body: { decision, scopeChoice },
             }).then(() => onDone && onDone())
               .catch((error) => toast.push(agentErrorText(error), 'err'))
-              .finally(() => setBusy(false));
+              .finally(() => setBusy(''));
           };
-          return e('div', { className: 'cw-agent-approval', role: 'alert' },
-            e('strong', null, approval.destination === 'novel.publish' ? '需要你确认：发布到番茄'
+          return e('div', { className: 'cw-agent-approval cw-agent-approval-card', role: 'alert', 'data-risk': approval.risk || '' },
+            e('strong', { className: 'cw-agent-approval-title' }, approval.destination === 'novel.publish' ? '需要你确认：发布到番茄'
               : approval.destination === 'novel.schedule_daily_publish' ? '需要你确认：开启自动发布的日更'
-                : `需要你确认：${approval.destination}`),
+                : `需要你确认：${approval.operation || approval.destination}`),
+            approval.scope ? e('div', { className: 'cw-agent-approval-scope' }, `范围：${approval.scope}`) : null,
             e('pre', { className: 'cw-agent-approval-preview' }, String(preview || '')),
             e('div', { className: 'nh-row cw-agent-approval-actions' },
-              e(Button, { size: 'sm', kind: 'primary', busy, onClick: () => decide('allow') }, '确认执行'),
-              e(Button, { size: 'sm', kind: 'ghost', disabled: busy, onClick: () => decide('deny') }, '不要执行')));
+              e(Button, { size: 'sm', kind: 'primary', className: 'cw-agent-approval-allow', busy: busy === 'allow', disabled: Boolean(busy), onClick: () => decide('allow', 'once') }, '允许这一次'),
+              canAlways ? e(Button, { size: 'sm', className: 'cw-agent-approval-always', busy: busy === 'always', disabled: Boolean(busy), onClick: () => decide('allow', 'always') }, '以后都允许') : null,
+              e(Button, { size: 'sm', kind: 'ghost', className: 'cw-agent-approval-deny', disabled: Boolean(busy), onClick: () => decide('deny', 'once') }, '不要执行')));
+        }
+
+        const AGENT_MODES = [
+          { id: 'auto', label: '自动', hint: '说完就做，需要确认的步骤会问你' },
+          { id: 'plan', label: '先计划', hint: '只读资料、列计划，你确认后才动手' },
+          { id: 'chat', label: '只聊天', hint: '只回答问题，不动书稿' },
+        ];
+
+        function agentPlanSteps(text) {
+          const lines = String(text || '').split(/\r?\n/);
+          const steps = [];
+          let intro = [];
+          lines.forEach((line) => {
+            const m = line.match(/^\s*(?:\d+[.、)）]|[-*•]|第[一二三四五六七八九十\d]+步[:：]?)\s*(.+)$/);
+            if (m) steps.push(m[1].trim());
+            else if (line.trim() && !steps.length) intro.push(line.trim());
+            else if (line.trim() && steps.length) steps[steps.length - 1] += ` ${line.trim()}`;
+          });
+          return { intro: intro.join('\n'), steps };
+        }
+
+        function AgentPlanCard(props) {
+          const { plan, onDone } = props;
+          const toast = useToast();
+          const [busy, setBusy] = React.useState('');
+          const [editing, setEditing] = React.useState(false);
+          const [draft, setDraft] = React.useState(plan.text || '');
+          const parsed = agentPlanSteps(plan.text);
+          const decide = (decision) => {
+            setBusy(decision);
+            api(`/v1/plans/${encodeURIComponent(plan.planId)}/decision`, {
+              method: 'POST',
+              body: { decision, text: decision === 'edit' ? draft : undefined, clientMessageId: `plan-${plan.planId}-${decision}-${Date.now().toString(36)}` },
+            }).then(() => { setEditing(false); if (onDone) onDone(); })
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setBusy(''));
+          };
+          return e('div', { className: `cw-agent-plan${plan.status === 'pending' ? ' is-pending' : ''}`, role: 'group', 'aria-label': '待确认的计划' },
+            e('div', { className: 'cw-agent-plan-head' },
+              e('strong', null, '计划'),
+              e('span', { className: 'cw-agent-setting-hint' }, '确认后我再动手；也可以先改一改。')),
+            editing
+              ? e('textarea', { className: 'cw-agent-plan-editor', rows: 8, value: draft, onChange: (event) => setDraft(event.target.value) })
+              : e(React.Fragment, null,
+                  parsed.intro ? e('p', { className: 'cw-agent-plan-intro' }, parsed.intro) : null,
+                  parsed.steps.length
+                    ? e('ol', { className: 'cw-agent-plan-steps' }, parsed.steps.map((step, index) => e('li', { key: index, className: 'cw-agent-plan-step' }, step)))
+                    : (!parsed.intro ? e('p', { className: 'cw-agent-plan-intro' }, plan.text) : null)),
+            e('div', { className: 'nh-row cw-agent-plan-actions' },
+              editing
+                ? e(Button, { size: 'sm', kind: 'primary', className: 'cw-agent-cta', busy: busy === 'edit', disabled: Boolean(busy) || !draft.trim(), onClick: () => decide('edit') }, '按修改后的计划执行')
+                : e(Button, { size: 'sm', kind: 'primary', className: 'cw-agent-cta', busy: busy === 'approve', disabled: Boolean(busy), onClick: () => decide('approve') }, '按计划执行'),
+              editing
+                ? e(Button, { size: 'sm', kind: 'ghost', disabled: Boolean(busy), onClick: () => { setEditing(false); setDraft(plan.text || ''); } }, '取消修改')
+                : e(Button, { size: 'sm', className: 'cw-agent-plan-edit', disabled: Boolean(busy), onClick: () => setEditing(true) }, '修改计划'),
+              e(Button, { size: 'sm', kind: 'ghost', className: 'cw-agent-plan-reject', busy: busy === 'reject', disabled: Boolean(busy), onClick: () => decide('reject') }, '不用了')));
+        }
+
+        function agentDiffHunks(diff) {
+          const hunks = [];
+          let hunk = null;
+          String(diff || '').split('\n').forEach((line) => {
+            if (line.startsWith('---') || line.startsWith('+++')) return;
+            if (line.startsWith('@@')) { hunk = { head: line, lines: [] }; hunks.push(hunk); return; }
+            if (!hunk) { hunk = { head: '', lines: [] }; hunks.push(hunk); }
+            const kind = line.startsWith('+') ? 'ins' : line.startsWith('-') ? 'del' : 'ctx';
+            hunk.lines.push({ kind, text: kind === 'ctx' ? line.replace(/^ /, '') : line.slice(1) });
+          });
+          return hunks;
+        }
+
+        function AgentChapterHistory(props) {
+          const { project, chapter, onClose, onRestored } = props;
+          const toast = useToast();
+          const ref = React.useRef(null);
+          useDismiss(ref, true, onClose);
+          const base = `/v1/projects/${encodeURIComponent(project.id)}/chapters/${encodeURIComponent(chapter)}`;
+          const [list, setList] = React.useState(null);
+          const [picked, setPicked] = React.useState('');
+          const [diff, setDiff] = React.useState(null);
+          const [busy, setBusy] = React.useState('');
+          const load = React.useCallback(() => api(`${base}/versions`)
+            .then((data) => { setList(data); return data; })
+            .catch((error) => { toast.push(agentErrorText(error), 'err'); setList({ versions: [] }); }), [base]);
+          React.useEffect(() => { load(); }, [load]);
+          React.useEffect(() => {
+            if (!picked) { setDiff(null); return undefined; }
+            let alive = true;
+            setDiff('loading');
+            api(`${base}/diff?from=${encodeURIComponent(picked)}&to=current`)
+              .then((data) => { if (alive) setDiff(data); })
+              .catch((error) => { if (alive) { setDiff(null); toast.push(agentErrorText(error), 'err'); } });
+            return () => { alive = false; };
+          }, [picked, base]);
+          const restore = (versionId) => {
+            setBusy(versionId);
+            api(`${base}/restore`, { method: 'POST', body: { versionId } })
+              .then(() => { toast.push('已恢复到这个版本', 'ok'); setPicked(''); load(); if (onRestored) onRestored(); })
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setBusy(''));
+          };
+          const versions = (list && list.versions) || [];
+          const AGENT_VERSION_SOURCES = { author_new: '新建', author_edit: '手动修改', ai: 'AI 写作', polish: 'AI 精修', manual: '手动修改', restore: '恢复旧版', 'legacy-adopted': '原稿' };
+          const sourceLabel = (row) => (/^恢复/.test(String(row.note || '')) ? '恢复旧版' : '') || row.label || row.note || AGENT_VERSION_SOURCES[row.source] || (String(row.source || '').startsWith('restore') ? '恢复旧版' : '保存');
+          return e('div', { className: 'cw-agent-dialog-backdrop' },
+            e('div', { className: 'cw-agent-dialog cw-agent-diff', role: 'dialog', 'aria-modal': true, 'aria-label': `第 ${chapter} 章的历史版本`, ref },
+              e('div', { className: 'cw-agent-dialog-head cw-agent-diff-head' },
+                e('h3', null, `第 ${chapter} 章 · 历史版本`),
+                e('button', { type: 'button', className: 'cw-agent-dialog-close', 'aria-label': '关闭', onClick: onClose }, '×')),
+              !list ? e('p', { className: 'nh-muted' }, '正在读取…')
+                : versions.length === 0 ? e('p', { className: 'nh-muted' }, '这一章还没有保存过的旧版本。AI 每次改写前都会自动存一份。')
+                  : e('ol', { className: 'cw-agent-diff-versions' }, versions.map((row) => {
+                    const id = row.version_id;
+                    const isCurrent = typeof row.current === 'boolean' ? row.current : id === list.current;
+                    return e('li', { key: id, className: `cw-agent-diff-version${picked === id ? ' is-active' : ''}${isCurrent ? ' is-current' : ''}` },
+                      e('button', { type: 'button', className: 'cw-agent-diff-pick', disabled: isCurrent, 'aria-pressed': picked === id, onClick: () => setPicked(picked === id ? '' : id) },
+                        e('strong', null, sourceLabel(row)),
+                        e('span', { className: 'cw-agent-setting-hint' },
+                          [row.created_at ? String(row.created_at).replace('T', ' ').slice(0, 16) : '', row.words ? `${num(row.words)} 字` : row.bytes ? `${num(Math.round(row.bytes / 3))} 字左右` : '', isCurrent ? '当前' : ''].filter(Boolean).join(' · '))),
+                      isCurrent ? null : e(Button, { size: 'sm', className: 'cw-agent-diff-restore', busy: busy === id, disabled: Boolean(busy), onClick: () => restore(id) }, '恢复'));
+                  })),
+              picked && diff === 'loading' ? e('p', { className: 'nh-muted' }, '正在对比…') : null,
+              picked && diff && diff !== 'loading'
+                ? e('div', { className: 'cw-agent-diff-body' },
+                    e('div', { className: 'cw-agent-setting-hint' }, `与当前相比：新增 ${diff.added} 行，删除 ${diff.removed} 行`),
+                    agentDiffHunks(diff.diff).map((hunk, index) => e('div', { key: index, className: 'cw-agent-diff-hunk' },
+                      hunk.lines.map((line, i) => e('div', { key: i, className: line.kind === 'ins' ? 'cw-agent-diff-ins' : line.kind === 'del' ? 'cw-agent-diff-del' : 'cw-agent-diff-ctx' }, line.text || ' ')))))
+                : null));
         }
 
         function AgentChat(props) {
@@ -4583,6 +4740,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const [sending, setSending] = React.useState(false);
           const [pending, setPending] = React.useState(null);
           const [snap, setSnap] = React.useState(null);
+          const [mode, setMode] = React.useState('auto');
           const streamRef = React.useRef(null);
           const runStatus = snap && snap.run ? snap.run.status : null;
           const busy = sending || AGENT_ACTIVE_RUN.includes(runStatus);
@@ -4620,7 +4778,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             try {
               await api(`/v1/sessions/${encodeURIComponent(session.sessionId)}/turns`, {
                 method: 'POST',
-                body: { text, clientMessageId: `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}` },
+                body: { text, mode, clientMessageId: `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}` },
               });
               await reload();
             } catch (error) {
@@ -4677,7 +4835,8 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               runStatus === 'failed' ? e('div', { className: 'cw-agent-error' }, '这一轮没有完成，可以换个说法再试，或检查模型设置。') : null,
               approvals.filter((a) => a.status === 'pending').map((approval) => e(AgentApproval, {
                 key: approval.approvalId, approval, onDone: reload,
-              }))),
+              })),
+              snap && snap.plan && !busy ? e(AgentPlanCard, { key: snap.plan.planId, plan: snap.plan, onDone: reload }) : null),
             e('form', {
               className: 'cw-chat-composer',
               onSubmit: (event) => { event.preventDefault(); send(input); },
@@ -4695,7 +4854,13 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 },
               }),
               e('div', { className: 'cw-chat-composer-foot' },
-                e('span', { className: 'nh-muted' }, 'Enter 发送 · Shift+Enter 换行'),
+                e('div', { className: 'cw-agent-mode', role: 'radiogroup', 'aria-label': '对话方式' },
+                  AGENT_MODES.map((item) => e('button', {
+                    key: item.id, type: 'button', role: 'radio', 'aria-checked': mode === item.id, title: item.hint,
+                    className: `cw-agent-mode-option${mode === item.id ? ' is-active' : ''}`,
+                    onClick: () => setMode(item.id),
+                  }, item.label))),
+                e('span', { className: 'nh-muted cw-agent-composer-hint' }, 'Enter 发送 · Shift+Enter 换行'),
                 stoppable
                   ? e(Button, { kind: 'ghost', size: 'sm', type: 'button', className: 'cw-agent-stop', busy: stopping, onClick: stop }, '停止')
                   : e(Button, { kind: 'primary', size: 'sm', type: 'submit', busy, disabled: !input.trim() || !session.sessionId }, busy ? '处理中…' : '发送'))));
@@ -4742,6 +4907,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const rev = project && project.chapters_revision ? project.chapters_revision : 0;
 
           const [selectedCh, setSelectedCh] = React.useState(0);
+          const [historyOpen, setHistoryOpen] = React.useState(false);
 
           const chapters = usePoll(() => project ? api(`/projects/${project.id}/chapters`) : Promise.resolve({ chapters: [] }), [project && project.id, rev, isRunning], isRunning ? LIVE_POLL_MS : POLL_MS);
           const rows = [...((chapters.data && chapters.data.chapters) || [])].sort((a, b) => Number(b.id) - Number(a.id));
@@ -4796,8 +4962,13 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                     current ? e('span', { className: 'nh-badge', 'data-tone': current.reviewed ? 'ok' : 'warn' }, current.reviewed ? '已审查' : '待审查') : null,
                     current ? e('span', { className: 'cw-word-meta' }, `${num(words || 0)} 字`) : null),
                   e('div', { className: 'nh-row', style: { gap: 8 } },
+                    e(Button, { size: 'sm', className: 'cw-agent-history-button', disabled: !current, onClick: () => setHistoryOpen(true) }, '版本'),
                     e(Button, { size: 'sm', onClick: () => props.navigate('chapters') }, '章节目录'),
                     e(Button, { size: 'sm', kind: 'primary', disabled: !current, onClick: () => props.onOpenChapter(chapter) }, '精修与阅读'))),
+                historyOpen && current ? e(AgentChapterHistory, {
+                  project, chapter, onClose: () => setHistoryOpen(false),
+                  onRestored: () => { chapters.reload?.(true); props.refreshOverview?.(); },
+                }) : null,
                 stage.active
                   ? e('div', { className: 'cw-gemini-box', role: 'status' },
                       e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 } },
