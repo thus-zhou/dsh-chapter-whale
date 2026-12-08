@@ -123,7 +123,12 @@ class ApiTests(unittest.TestCase):
                                 json={"clientMessageId": "approval-1", "text": "写文件"}).json()
         self.assertEqual("queued", turn["state"])
         snapshot = self.wait_for_pending()
-        kinds = [event["type"] for event in self.app.events(self.session_id, 0)]
+        # The approval row can be visible a moment before its journal event.
+        deadline = time.monotonic() + 3
+        kinds = []
+        while time.monotonic() < deadline and "approval.requested" not in kinds:
+            kinds = [event["type"] for event in self.app.events(self.session_id, 0)]
+            time.sleep(0.01)
         self.assertIn("approval.requested", kinds)
         self.assertNotIn("approval.required", kinds)
         self.assertEqual(1, len(snapshot["approvals"]))
