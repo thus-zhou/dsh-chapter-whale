@@ -187,6 +187,7 @@ class AutopilotTests(unittest.TestCase):
     def test_application_policy_uses_the_rule_and_hides_the_empty_kernel_library(self):
         with tempfile.TemporaryDirectory() as root:
             app = Application(root, model=FakeModel([{"text": "ok"}]), auto_allow=autopilot_allows)
+            self.addCleanup(app.close)  # Windows cannot delete an open SQLite file
             register_novel_engine_tools(app.tools, EngineClient("http://127.0.0.1:1", opener=FakeEngine()))
             for tool_id in KERNEL_BOOK_TOOLS:
                 self.assertFalse(app.tools.has(tool_id), tool_id)
@@ -208,6 +209,7 @@ class AgentSettingsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as root:
             app = Application(root, model=Catalog([{"text": "ok"}]))
+            self.addCleanup(app.close)
             settings = app.agent_settings()
             self.assertEqual(settings["current"]["modelId"], "author-default")
             self.assertIn("high", settings["efforts"])
