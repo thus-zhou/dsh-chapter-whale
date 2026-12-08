@@ -269,20 +269,23 @@ class BookStore:
 
     # -- commit -----------------------------------------------------------
     def _write_object(self, object_path: Path, text: str) -> None:
+        data = text.encode("utf-8")
         if object_path.exists():
+            if object_path.read_bytes() != data:
+                raise Conflict("stored object content differs from requested bytes")
             return
         fd, tmp_name = tempfile.mkstemp(prefix=f"{object_path.stem}.", suffix=".tmp", dir=str(self.objects))
         try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-                handle.write(text)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
             try:
-                os.replace(tmp_name, object_path)
-            except FileNotFoundError:
-                # A concurrent writer of the same content may have renamed the
-                # object first; the content-addressed object already exists.
-                if not object_path.exists():
+                # On Windows rename never replaces an existing destination, so
+                # a concurrent reader can keep its original handle open.
+                os.rename(tmp_name, object_path)
+            except (FileExistsError, FileNotFoundError, PermissionError):
+                if not object_path.is_file() or object_path.read_bytes() != data:
                     raise
         finally:
             if os.path.exists(tmp_name):

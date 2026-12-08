@@ -241,6 +241,25 @@ class BookTests(unittest.TestCase):
         self.assertEqual([], errors)
         self.assertEqual("相同内容", object_path.read_text(encoding="utf-8"))
 
+    def test_object_rename_error_only_accepts_an_identical_concurrent_winner(self):
+        target = self.store.objects / ("b" * 64 + ".md")
+        for payload in (b"expected", b"wrong", None):
+            with self.subTest(payload=payload):
+                target.unlink(missing_ok=True)
+
+                def concurrent_rename(source, destination):
+                    if payload is not None:
+                        destination.write_bytes(payload)
+                    raise PermissionError("destination unavailable")
+
+                with mock.patch("cw_domain.books.store.os.rename", side_effect=concurrent_rename):
+                    if payload == b"expected":
+                        self.store._write_object(target, "expected")
+                    else:
+                        with self.assertRaises(PermissionError):
+                            self.store._write_object(target, "expected")
+                self.assertEqual(payload, target.read_bytes() if target.exists() else None)
+
     def test_mark_published_updates_version_status(self):
         result = self.store.commit(self.chapter["chapterId"],
                                    expected_version_id=self.chapter["currentVersionId"],

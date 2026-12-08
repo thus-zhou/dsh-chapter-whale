@@ -26,6 +26,10 @@ Windows 3.13 CI 的并发 style 计数用例返回 `lock_unavailable`。用真�
 
 补修前两个新用例分别得到 1 次断言失败、1 次 PermissionError；补修后 `integration.test_lock_manager` 与 `integration.test_style_rules` 共 28/28 通过。下表保留前一次整体验证，以便对照 CI 重跑。
 
+锁补修提交 `9d08d1f` 在本机将原并发计数场景连续重跑 50/50 次通过。完整 integration 执行 1,724 项，1,693 通过、4 失败、3 错误、24 跳过，余下为同一组凭据/协调进程用例。干净源码的发行门禁报告 49 项不一致。
+
+同次 Windows 3.11 CI 还观察到两个线程同时写同一内容对象时出现 `PermissionError`。本次对已经存在或由并发写入者提交的对象逐字节校验，只接受字节相同的结果，文件缺失或内容不同仍报错。测试覆盖三个竞争结果；领域、B09 和旅程聚焦 53/53 通过。[Windows 3.11 作业](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/47978986076/job/147183400579)
+
 ### 实际执行记录
 
 各集合存在交叉，不能相加当成不重复用例总数。Python 均使用 `PYTHONPATH=backend` 和 UTF-8。
