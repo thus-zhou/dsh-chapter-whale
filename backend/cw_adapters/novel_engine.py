@@ -69,8 +69,8 @@ PROVIDER_PRESETS = (
     {"presetId": "gemini", "name": "Google Gemini",
      "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
      "keyUrl": "https://aistudio.google.com/apikey"},
-    # Subscription with an API key: OpenCode Go's OpenAI-format endpoint.
-    {"presetId": "opencode-go", "name": "OpenCode Go（订阅）", "kind": "subscription",
+    # OpenCode Go's OpenAI-format endpoint, used with a pasted key.
+    {"presetId": "opencode-go", "name": "OpenCode Go",
      "baseUrl": "https://opencode.ai/inference/go/openai/v1", "keyUrl": "https://opencode.ai/auth",
      "fallbackModels": ["deepseek-v4-pro", "kimi-k3", "glm-5.4", "qwen3.8-max", "minimax-m4"]},
 )
@@ -381,32 +381,59 @@ class NovelEngineTools:
         return True
 
     # -- subscription sign-ins ---------------------------------------------
+    SIGN_INS = ("chatgpt", "openrouter")
+
     def subscriptions(self) -> list:
-        """Plan logins shown next to the API-key vendors."""
+        """Browser sign-ins shown next to the API-key vendors."""
         try:
             chatgpt = self.client.get("/api/ai/chatgpt") or {}
         except CwError:
             chatgpt = {}
-        opencode = next((p for p in self.providers_status() if p["presetId"] == "opencode-go"), {})
+        try:
+            openrouter = self.client.get("/api/ai/openrouter") or {}
+        except CwError:
+            openrouter = {}
         return [
             {"id": "chatgpt", "name": "ChatGPT", "method": "oauth", "available": True,
              "signedIn": bool(chatgpt.get("signedIn")), "planUsage": bool(chatgpt.get("planUsage")),
              "account": chatgpt.get("email") or chatgpt.get("name"), "providerId": chatgpt.get("providerId"),
              "note": "用 ChatGPT Plus / Pro 套餐额度，不另外花钱；需在浏览器里登录并允许"},
-            {"id": "opencode", "name": "OpenCode Go", "method": "apiKey", "presetId": "opencode-go",
-             "available": True, "signedIn": bool(opencode.get("configured")),
-             "providerId": opencode.get("providerId"), "keyUrl": opencode.get("keyUrl"),
-             "note": "订阅后在 opencode.ai/auth 复制 Key 粘贴即可"},
+            {"id": "openrouter", "name": "OpenRouter", "method": "oauth", "available": True,
+             "signedIn": bool(openrouter.get("signedIn")), "providerId": openrouter.get("providerId"),
+             "note": "在浏览器里登录 OpenRouter 并允许，自动拿到你自己的 Key；可在授权页设花费上限，按 OpenRouter 账户余额计费"},
         ]
 
+    def _sign_in(self, sub: str) -> str:
+        if sub not in self.SIGN_INS:
+            raise Invalid(f"unknown sign-in {sub}")
+        return sub
+
+    def subscription_login_start(self, sub: str) -> Dict[str, Any]:
+        return self.client.post(f"/api/ai/{self._sign_in(sub)}/login", {}) or {}
+
+    def subscription_login_poll(self, sub: str, login_id: str) -> Dict[str, Any]:
+        return self.client.get(f"/api/ai/{self._sign_in(sub)}/login/{urllib.parse.quote(str(login_id), safe='')}") or {}
+
+    def subscription_logout(self, sub: str) -> Dict[str, Any]:
+        return self.client.delete(f"/api/ai/{self._sign_in(sub)}") or {}
+
     def chatgpt_login_start(self) -> Dict[str, Any]:
-        return self.client.post("/api/ai/chatgpt/login", {}) or {}
+        return self.subscription_login_start("chatgpt")
 
     def chatgpt_login_poll(self, login_id: str) -> Dict[str, Any]:
-        return self.client.get(f"/api/ai/chatgpt/login/{urllib.parse.quote(str(login_id), safe='')}") or {}
+        return self.subscription_login_poll("chatgpt", login_id)
 
     def chatgpt_logout(self) -> Dict[str, Any]:
-        return self.client.delete("/api/ai/chatgpt") or {}
+        return self.subscription_logout("chatgpt")
+
+    def adopt_signed_in(self, provider_id: str) -> bool:
+        """After a sign-in, make that vendor the default if the current one cannot work."""
+        try:
+            listing = self.client.get("/api/ai/providers") or {}
+        except CwError:
+            return False
+        provider = next((p for p in listing.get("providers") or [] if p.get("id") == provider_id), None)
+        return self._adopt_as_default(provider_id, (provider or {}).get("models") or [])
 
     # -- spend cap -----------------------------------------------------------
     def daily_budget(self) -> Optional[str]:

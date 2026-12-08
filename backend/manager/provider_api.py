@@ -253,6 +253,66 @@ def install(app, load, config_path, *, costs_db=None):
         chatgpt_login.logout(config_path.parent)
         return chatgpt_status()
 
+    # -- Sign in with OpenRouter (OAuth PKCE -> the author's own API key) ----
+    from integration import openrouter_login
+
+    def _openrouter_provider(doc):
+        base=openrouter_login.API_BASE.rstrip('/')
+        return next((k for k,v in doc.get('providers',{}).items()
+                     if str(v.get('base_url','')).rstrip('/')==base and v.get('protocol','openai_compatible')=='openai_compatible'),None)
+
+    def _save_openrouter_key(key):
+        def change(doc):
+            identity=_openrouter_provider(doc)
+            payload={'api_key':key,'enabled':True}
+            if identity is None:
+                payload.update(name='OpenRouter',base_url=openrouter_login.API_BASE,protocol='openai_compatible')
+            updated,identity=providers.save(doc,identity,payload)
+            doc.clear();doc.update(updated)
+            return identity
+        identity=transaction(change)
+        try:
+            models(identity)
+        except (ValueError,KeyError,RuntimeError):
+            pass
+        return identity
+
+    @app.get('/api/ai/openrouter')
+    def openrouter_status():
+        doc=load();identity=_openrouter_provider(doc)
+        provider=(doc.get('providers') or {}).get(identity) or {}
+        return {'signedIn':bool(identity and provider.get('api_key')),'providerId':identity}
+
+    @app.post('/api/ai/openrouter/login')
+    def openrouter_login_start(payload: dict | None = None):
+        view=openrouter_login.start(on_key=_save_openrouter_key)
+        if (payload or {}).get('open_browser',True):
+            try:
+                import webbrowser
+                view['browserOpened']=bool(webbrowser.open(view['authorizeUrl']))
+            except Exception:
+                view['browserOpened']=False
+        return view
+
+    @app.get('/api/ai/openrouter/login/{login_id}')
+    def openrouter_login_poll(login_id: str):
+        return openrouter_login.poll(login_id)
+
+    @app.delete('/api/ai/openrouter')
+    def openrouter_logout():
+        """Forget the key here.  The key itself stays valid on OpenRouter until
+        the author deletes it at openrouter.ai/keys."""
+        openrouter_login.cancel_all()
+        def change(doc):
+            identity=_openrouter_provider(doc)
+            if identity is None:return
+            providers.detach(doc,identity)
+            if providers.referenced(doc,identity):raise ValueError('OpenRouter 还被写作角色或备选链使用，请先改绑')
+            updated,_=providers.save(doc,identity,{'api_key':''})
+            doc.clear();doc.update(updated)
+        transaction(change)
+        return openrouter_status()
+
     @app.post('/api/ai/providers/dsh/import')
     def dsh(payload: dict | None = None):
         payload=payload or {}

@@ -402,6 +402,8 @@ const WRITE_ROUTES = [
   'POST /api/ai/chatgpt/login',
   'PUT /api/ai/limits',
   'DELETE /api/ai/chatgpt',
+  'POST /api/ai/openrouter/login',
+  'DELETE /api/ai/openrouter',
   'POST /api/ai/free-channels/scan',
   'POST /api/ai/free-channels/import',
   'PUT /api/settings',

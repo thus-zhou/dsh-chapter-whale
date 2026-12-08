@@ -323,23 +323,23 @@ def create_app(
             raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
         return application.update_preferences(body)
 
-    @app.post(PREFIX + "/settings/subscriptions/chatgpt/login")
-    def chatgpt_login(request: Request):
+    @app.post(PREFIX + "/settings/subscriptions/{sub}/login")
+    def subscription_login(sub: Literal["chatgpt", "openrouter"], request: Request):
         if not _authorized(request):
             raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
-        return application.subscription_action("start")
+        return application.subscription_action("start", sub=sub)
 
-    @app.get(PREFIX + "/settings/subscriptions/chatgpt/login/{login_id}")
-    def chatgpt_login_poll(login_id: str, request: Request):
+    @app.get(PREFIX + "/settings/subscriptions/{sub}/login/{login_id}")
+    def subscription_login_poll(sub: Literal["chatgpt", "openrouter"], login_id: str, request: Request):
         if not _authorized(request):
             raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
-        return application.subscription_action("poll", login_id)
+        return application.subscription_action("poll", login_id, sub=sub)
 
-    @app.delete(PREFIX + "/settings/subscriptions/chatgpt")
-    def chatgpt_logout(request: Request):
+    @app.delete(PREFIX + "/settings/subscriptions/{sub}")
+    def subscription_logout(sub: Literal["chatgpt", "openrouter"], request: Request):
         if not _authorized(request):
             raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
-        return application.subscription_action("logout")
+        return application.subscription_action("logout", sub=sub)
 
     @app.post(PREFIX + "/settings/providers")
     def configure_provider(body: ProviderKeyBody, request: Request):

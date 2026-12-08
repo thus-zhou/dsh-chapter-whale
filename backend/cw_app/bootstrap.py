@@ -361,20 +361,25 @@ class Application:
             return "作者在设置里关闭了电脑操作"
         return None
 
-    def subscription_action(self, action: str, login_id: str = "") -> Dict[str, Any]:
+    def subscription_action(self, action: str, login_id: str = "", sub: str = "chatgpt") -> Dict[str, Any]:
         engine = getattr(self, "engine", None)
         if engine is None:
             from cw_core.errors import CapabilityUnavailable
             raise CapabilityUnavailable("subscription sign-in needs the writing engine")
         if action == "start":
-            return engine.chatgpt_login_start()
+            return engine.subscription_login_start(sub)
         if action == "poll":
-            view = engine.chatgpt_login_poll(login_id)
+            view = engine.subscription_login_poll(sub, login_id)
             if view.get("status") == "success":
+                if sub == "openrouter" and view.get("providerId"):
+                    try:
+                        view["adoptedAsDefault"] = engine.adopt_signed_in(view["providerId"])
+                    except Exception:  # noqa: BLE001 - signed in either way; the picker still works
+                        view["adoptedAsDefault"] = False
                 view["settings"] = self.agent_settings()
             return view
         if action == "logout":
-            engine.chatgpt_logout()
+            engine.subscription_logout(sub)
             return self.agent_settings()
         raise Invalid(f"unknown action {action}")
 

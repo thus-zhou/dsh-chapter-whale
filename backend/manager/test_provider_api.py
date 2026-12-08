@@ -120,3 +120,40 @@ class ProviderApiTests(unittest.TestCase):
         with patch.object(model_roles, 'service', return_value=_EmptyClient()):
             res_empty = self.client.post(f'/api/ai/providers/{pid}/test', headers=self.headers, json={'model_id': 'm1'})
         self.assertEqual(res_empty.status_code, 502)
+
+
+class OpenRouterSignInTests(unittest.TestCase):
+    setUp=fixture.ManagerTests.setUp
+    tearDown=fixture.ManagerTests.tearDown
+
+    def test_sign_in_saves_the_key_as_the_openrouter_provider_and_logout_forgets_it(self):
+        from integration import openrouter_login, providers
+        self.addCleanup(openrouter_login.cancel_all)
+        self.assertFalse(self.client.get('/api/ai/openrouter',headers=self.headers).json()['signedIn'])
+        with patch.object(providers,'discover',side_effect=ValueError('offline')):
+            started=self.client.post('/api/ai/openrouter/login',headers=self.headers,json={'open_browser':False})
+            self.assertEqual(started.status_code,200,started.text)
+            view=started.json()
+            self.assertEqual('pending',view['status'])
+            flow=openrouter_login._FLOWS[view['loginId']]
+            with patch.object(openrouter_login,'exchange',return_value='sk-or-v1-fixture'):
+                self.assertTrue(flow.complete({'state':flow.state,'code':'c1'}))
+        polled=self.client.get(f"/api/ai/openrouter/login/{view['loginId']}",headers=self.headers).json()
+        self.assertEqual('success',polled['status'])
+        status=self.client.get('/api/ai/openrouter',headers=self.headers).json()
+        self.assertTrue(status['signedIn'])
+        self.assertEqual(polled['providerId'],status['providerId'])
+        listing=self.client.get('/api/ai/providers',headers=self.headers)
+        self.assertNotIn('sk-or-v1-fixture',listing.text)
+        provider=next(p for p in listing.json()['providers'] if p['id']==status['providerId'])
+        self.assertEqual('https://openrouter.ai/api/v1',provider['base_url'])
+        # a second sign-in updates the same provider instead of adding another
+        again=openrouter_login.LoginFlow(on_key=flow.on_key)
+        self.addCleanup(again.stop)
+        with patch.object(providers,'discover',side_effect=ValueError('offline')), \
+             patch.object(openrouter_login,'exchange',return_value='sk-or-v1-second'):
+            self.assertTrue(again.complete({'state':again.state,'code':'c2'}))
+        self.assertEqual(status['providerId'],again.provider_id)
+        gone=self.client.delete('/api/ai/openrouter',headers=self.headers)
+        self.assertEqual(gone.status_code,200,gone.text)
+        self.assertFalse(gone.json()['signedIn'])

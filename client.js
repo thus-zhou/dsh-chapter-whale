@@ -4365,11 +4365,14 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           React.useEffect(() => {
             if (!login || login.status !== 'pending') return undefined;
             const timer = setInterval(() => {
-              api(`/v1/settings/subscriptions/chatgpt/login/${encodeURIComponent(login.loginId)}`)
+              api(`/v1/settings/subscriptions/${login.sub}/login/${encodeURIComponent(login.loginId)}`)
                 .then((view) => {
                   if (view.status === 'pending') return;
-                  setLogin(view);
-                  if (view.status === 'success') {
+                  setLogin({ ...view, sub: login.sub });
+                  if (view.status === 'success' && login.sub === 'openrouter') {
+                    toast.push(view.adoptedAsDefault ? '已用 OpenRouter 登录，并设为默认模型' : '已用 OpenRouter 登录，可以在模型里选它了', 'ok');
+                    if (view.settings) onSettings(view.settings);
+                  } else if (view.status === 'success') {
                     toast.push(view.planUsage ? `已用 ChatGPT 登录${view.email ? '：' + view.email : ''}` : '已登录，但这个账号没有允许在其他应用使用套餐额度', view.planUsage ? 'ok' : 'warn');
                     if (view.settings) onSettings(view.settings);
                   } else {
@@ -4380,20 +4383,20 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             }, 1500);
             return () => clearInterval(timer);
           }, [login && login.loginId, login && login.status]);
-          const startChatGPT = () => {
-            setBusy('chatgpt');
-            api('/v1/settings/subscriptions/chatgpt/login', { method: 'POST', body: {} })
+          const startLogin = (sub) => {
+            setBusy(sub);
+            api(`/v1/settings/subscriptions/${sub}/login`, { method: 'POST', body: {} })
               .then((view) => {
-                setLogin(view);
+                setLogin({ ...view, sub });
                 if (!view.browserOpened && view.authorizeUrl) window.open(view.authorizeUrl, '_blank', 'noopener');
               })
               .catch((error) => toast.push(agentErrorText(error), 'err'))
               .finally(() => setBusy(''));
           };
-          const logoutChatGPT = () => {
-            setBusy('chatgpt');
-            api('/v1/settings/subscriptions/chatgpt', { method: 'DELETE' })
-              .then((data) => { onSettings(data); toast.push('已退出 ChatGPT', 'ok'); })
+          const logout = (sub, name) => {
+            setBusy(sub);
+            api(`/v1/settings/subscriptions/${sub}`, { method: 'DELETE' })
+              .then((data) => { onSettings(data); toast.push(sub === 'openrouter' ? '已在本机移除 OpenRouter Key（要彻底作废请到 openrouter.ai/keys 删除）' : `已退出 ${name}`, 'ok'); })
               .catch((error) => toast.push(agentErrorText(error), 'err'))
               .finally(() => setBusy(''));
           };
@@ -4412,12 +4415,12 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 sub.id === 'chatgpt' && sub.signedIn && !sub.planUsage ? '这个账号没有允许在其他应用使用套餐额度，重新登录时请勾选允许。' : sub.note),
               sub.method === 'oauth'
                 ? (sub.signedIn
-                  ? e(Button, { size: 'sm', kind: 'ghost', busy: busy === sub.id, onClick: logoutChatGPT }, '退出登录')
-                  : e(Button, { size: 'sm', kind: 'primary', busy: busy === sub.id, disabled: waiting, onClick: startChatGPT },
-                    waiting ? '等待浏览器授权…' : `用 ${sub.name} 登录`))
+                  ? e(Button, { size: 'sm', kind: 'ghost', busy: busy === sub.id, onClick: () => logout(sub.id, sub.name) }, '退出登录')
+                  : e(Button, { size: 'sm', kind: 'primary', busy: busy === sub.id, disabled: waiting, onClick: () => startLogin(sub.id) },
+                    waiting && login.sub === sub.id ? '等待浏览器授权…' : `用 ${sub.name} 登录`))
                 : e(Button, { size: 'sm', kind: sub.signedIn ? 'ghost' : 'primary', onClick: () => onPickPreset(sub.presetId) },
                   sub.signedIn ? '更新 Key' : '粘贴订阅 Key'),
-              waiting && sub.method === 'oauth' && login.authorizeUrl
+              waiting && sub.method === 'oauth' && login.sub === sub.id && login.authorizeUrl
                 ? e('a', { className: 'nh-link cw-agent-subscription-link', href: login.authorizeUrl, target: '_blank', rel: 'noreferrer' }, '浏览器没打开？点这里')
                 : null))));
         }
