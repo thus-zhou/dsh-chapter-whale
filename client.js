@@ -3415,8 +3415,8 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           return e(
             'button',
             {
-              type: 'button',
-              className: 'nh-btn',
+              type: props.type === 'submit' ? 'submit' : 'button',
+              className: props.className ? `nh-btn ${props.className}` : 'nh-btn',
               'data-kind': props.kind || 'default',
               'data-size': props.size || 'md',
               disabled: props.disabled || props.busy,
@@ -4117,9 +4117,10 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
         const AGENT_ACTIVE_RUN = ['queued', 'running', 'awaiting_approval'];
         const AGENT_ACTIVE_TASK = ['queued', 'running', 'pending', 'starting', 'awaiting_login'];
         const AGENT_EFFORTS = [
+          { value: 'auto', label: '自动' },
           { value: 'off', label: '不思考' },
-          { value: 'low', label: '快速' },
-          { value: 'auto', label: '标准' },
+          { value: 'low', label: '轻度' },
+          { value: 'medium', label: '适中' },
           { value: 'high', label: '深度' },
           { value: 'max', label: '极致' },
         ];
@@ -4182,10 +4183,179 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               e(Button, { size: 'sm', kind: 'primary', type: 'submit', busy, disabled: !apiKey.trim() }, preset.configured ? '更新 Key' : '接入')) : null);
         }
 
+        /* Closes a popover on a click outside it or on Escape. */
+        function useDismiss(ref, open, onClose) {
+          React.useEffect(() => {
+            if (!open) return undefined;
+            const onPointer = (event) => {
+              if (ref.current && !ref.current.contains(event.target)) onClose();
+            };
+            const onKey = (event) => { if (event.key === 'Escape') onClose(); };
+            document.addEventListener('mousedown', onPointer, true);
+            document.addEventListener('touchstart', onPointer, true);
+            document.addEventListener('keydown', onKey, true);
+            return () => {
+              document.removeEventListener('mousedown', onPointer, true);
+              document.removeEventListener('touchstart', onPointer, true);
+              document.removeEventListener('keydown', onKey, true);
+            };
+          }, [open, onClose]);
+        }
+
+        const agentModelKey = (m) => `${m.providerId}::${m.modelId}`;
+        const agentEffortLabel = (options, id) => {
+          const found = (options || []).find((item) => item.id === id) || AGENT_EFFORTS.find((item) => item.value === id);
+          return found ? found.label : id;
+        };
+
+        /* Model picker: a button plus a listbox popover.  "follow" (if given)
+           is an extra first option, used by sub-agents for "跟随 DSH". */
+        function AgentModelMenu(props) {
+          const { models, value, onSelect, onAddProvider, disabled, label, follow } = props;
+          const [open, setOpen] = React.useState(false);
+          const ref = React.useRef(null);
+          const close = React.useCallback(() => setOpen(false), []);
+          useDismiss(ref, open, close);
+          const dsh = models.filter((m) => m.source !== 'custom');
+          const custom = models.filter((m) => m.source === 'custom');
+          const groups = {};
+          custom.forEach((m) => { (groups[m.providerName || '自定义'] = groups[m.providerName || '自定义'] || []).push(m); });
+          const selected = models.find((m) => agentModelKey(m) === value);
+          const caption = value === '__follow__' && follow ? follow.label
+            : selected ? (selected.source === 'custom' ? `${selected.providerName ? selected.providerName + ' · ' : ''}${selected.displayName || selected.modelId}` : (selected.displayName || selected.modelId))
+              : '选择模型';
+          const choose = (key) => { setOpen(false); onSelect(key); };
+          const option = (key, text, sub) => e('li', {
+            key, role: 'option', tabIndex: -1, 'aria-selected': key === value,
+            className: `cw-agent-model-option${key === value ? ' is-selected' : ''}`,
+            onClick: () => choose(key),
+            onKeyDown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose(key); } },
+          }, e('span', { className: 'cw-agent-model-option-name' }, text),
+            sub ? e('span', { className: 'cw-agent-model-option-sub' }, sub) : null);
+          return e('div', { className: `cw-agent-model-menu${open ? ' is-open' : ''}`, ref },
+            e('button', {
+              type: 'button', className: 'cw-agent-model-trigger', disabled,
+              'aria-haspopup': 'listbox', 'aria-expanded': open, 'aria-label': label || '选择模型',
+              onClick: () => setOpen((v) => !v),
+            }, e('span', { className: 'cw-agent-model-trigger-text' }, caption), e('span', { className: 'cw-agent-model-caret', 'aria-hidden': true }, '▾')),
+            open ? e('div', { className: 'cw-agent-model-popover' },
+              e('ul', { className: 'cw-agent-model-list', role: 'listbox', 'aria-label': label || '选择模型' },
+                follow ? option('__follow__', follow.label, follow.sub) : null,
+                !follow ? dsh.map((m) => option(agentModelKey(m), m.displayName || m.modelId, '使用 DSH 里正在用的模型')) : null,
+                Object.keys(groups).map((name) => e(React.Fragment, { key: name },
+                  e('li', { role: 'presentation', className: 'cw-agent-model-group' }, name),
+                  groups[name].map((m) => option(agentModelKey(m), m.displayName || m.modelId, null))))),
+              onAddProvider ? e('button', {
+                type: 'button', className: 'cw-agent-model-add',
+                onClick: () => { setOpen(false); onAddProvider(); },
+              }, '＋ 接入模型厂商') : null) : null);
+        }
+
+        /* Thinking control: a 深度思考 switch (only when the model can turn
+           thinking off) plus a slider over the levels the model really has. */
+        function AgentEffortControl(props) {
+          const { efforts, value, options, onChange, disabled } = props;
+          const allowed = efforts || ['auto'];
+          const steps = allowed.filter((id) => id !== 'auto' && id !== 'off');
+          if (!steps.length) return e('div', { className: 'cw-agent-effort is-fixed' }, e('span', { className: 'cw-agent-effort-note' }, '此模型不支持调节思考'));
+          const canOff = allowed.includes('off');
+          const thinking = value !== 'off';
+          const isAuto = value === 'auto' || !allowed.includes(value);
+          const index = isAuto ? Math.max(0, steps.indexOf('high')) : Math.max(0, steps.indexOf(value));
+          const hint = (options || []).find((item) => item.id === (isAuto ? 'auto' : value));
+          return e('div', { className: 'cw-agent-effort', 'data-auto': isAuto ? 'true' : 'false' },
+            canOff ? e('button', {
+              type: 'button', role: 'switch', 'aria-checked': thinking, disabled,
+              className: `cw-agent-think-switch${thinking ? ' is-on' : ''}`,
+              onClick: () => onChange(thinking ? 'off' : 'auto'),
+            }, e('span', { className: 'cw-agent-think-knob', 'aria-hidden': true }), e('span', { className: 'cw-agent-think-label' }, '深度思考')) : null,
+            thinking ? e('div', { className: 'cw-agent-effort-slider' },
+              e('input', {
+                type: 'range', className: 'cw-agent-effort-range', min: 0, max: steps.length - 1, step: 1,
+                value: index, disabled, 'aria-label': '思考强度',
+                'aria-valuetext': isAuto ? '自动' : agentEffortLabel(options, steps[index]),
+                onChange: (event) => onChange(steps[Number(event.target.value)] || steps[0]),
+              }),
+              e('div', { className: 'cw-agent-effort-ticks', 'aria-hidden': true }, steps.map((id, i) => e('button', {
+                key: id, type: 'button', tabIndex: -1, disabled,
+                className: `cw-agent-effort-tick${!isAuto && i === index ? ' is-active' : ''}`,
+                onClick: () => onChange(id),
+              }, agentEffortLabel(options, id)))),
+              e('button', {
+                type: 'button', className: `cw-agent-effort-auto${isAuto ? ' is-active' : ''}`, disabled,
+                'aria-pressed': isAuto, onClick: () => onChange('auto'),
+              }, '自动')) : null,
+            hint && hint.hint ? e('div', { className: 'cw-agent-effort-hint' }, hint.hint) : null);
+        }
+
+        function AgentSubAgentCard(props) {
+          const { agent, models, options, onSave, saving } = props;
+          const value = agent.mode === 'custom' ? `${agent.providerId}::${agent.modelId}` : '__follow__';
+          const custom = models.filter((m) => m.source === 'custom');
+          return e('li', { className: 'cw-agent-subagent-card', 'data-agent': agent.id, 'data-mode': agent.mode },
+            e('div', { className: 'cw-agent-subagent-head' },
+              e('strong', { className: 'cw-agent-subagent-name' }, agent.label),
+              e('span', { className: 'cw-agent-subagent-desc' }, agent.description)),
+            e('div', { className: 'cw-agent-subagent-field' },
+              e('span', { className: 'cw-agent-subagent-label' }, '模型'),
+              e(AgentModelMenu, {
+                models: custom, value, disabled: saving, label: `${agent.label}使用的模型`,
+                follow: { label: '跟随 DSH', sub: agent.mode === 'inherit' && agent.modelName ? `当前：${agent.modelName}` : '和默认模型保持一致' },
+                onSelect: (key) => {
+                  if (key === '__follow__') { onSave({ mode: 'inherit' }); return; }
+                  const [providerId, modelId] = key.split('::');
+                  onSave({ mode: 'custom', providerId, modelId });
+                },
+              })),
+            e('div', { className: 'cw-agent-subagent-field' },
+              e('span', { className: 'cw-agent-subagent-label' }, '思考'),
+              e(AgentEffortControl, { efforts: agent.efforts, value: agent.effort, options, disabled: saving, onChange: (effort) => onSave({ effort }) })),
+            agent.option ? e('label', { className: 'cw-agent-subagent-field' },
+              e('span', { className: 'cw-agent-subagent-label' }, agent.option.label),
+              e('select', {
+                className: 'nh-select cw-agent-subagent-option', value: agent.option.value, disabled: saving,
+                onChange: (event) => onSave({ option: event.target.value }),
+              }, agent.option.choices.map((c) => e('option', { key: c.id, value: c.id }, c.label)))) : null);
+        }
+
+        function AgentSubAgentsDialog(props) {
+          const { settings, onChange, onClose } = props;
+          const toast = useToast();
+          const [saving, setSaving] = React.useState('');
+          const ref = React.useRef(null);
+          useDismiss(ref, true, onClose);
+          const save = (agentId, patch) => {
+            setSaving(agentId);
+            api(`/v1/settings/sub-agents/${encodeURIComponent(agentId)}`, { method: 'PUT', body: patch })
+              .then((data) => { onChange(data); toast.push('已保存', 'ok'); })
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setSaving(''));
+          };
+          const agents = settings.subAgents || [];
+          return e('div', { className: 'cw-agent-dialog-backdrop' },
+            e('div', { className: 'cw-agent-dialog cw-agent-subagents', role: 'dialog', 'aria-modal': true, 'aria-label': '子智能体设置', ref },
+              e('div', { className: 'cw-agent-dialog-head' },
+                e('h3', null, '子智能体'),
+                e('button', { type: 'button', className: 'cw-agent-dialog-close', 'aria-label': '关闭', onClick: onClose }, '×')),
+              e('p', { className: 'cw-agent-dialog-lead' }, '主对话会把写书的活派给这些助手。每个助手可以单独选模型和思考强度，不改就跟随 DSH。'),
+              agents.length === 0
+                ? e('p', { className: 'nh-muted' }, '写作引擎还没就绪，稍后再打开。')
+                : e('ul', { className: 'cw-agent-subagent-list' }, agents.map((agent) => e(AgentSubAgentCard, {
+                  key: agent.id, agent, models: settings.models || [], options: settings.effortOptions,
+                  saving: saving === agent.id, onSave: (patch) => save(agent.id, patch),
+                })))));
+        }
+
         function AgentSettingsBar() {
+          const toast = useToast();
           const [settings, setSettings] = React.useState(null);
           const [saving, setSaving] = React.useState(false);
           const [adding, setAdding] = React.useState(false);
+          const [team, setTeam] = React.useState(false);
+          const sheetRef = React.useRef(null);
+          const closeSheet = React.useCallback(() => setAdding(false), []);
+          const closeTeam = React.useCallback(() => setTeam(false), []);
+          useDismiss(sheetRef, adding, closeSheet);
           React.useEffect(() => {
             let alive = true;
             api('/v1/settings/agent').then((data) => { if (alive) setSettings(data); }).catch(() => {});
@@ -4197,42 +4367,31 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const save = (patch) => {
             setSaving(true);
             api('/v1/settings/agent', { method: 'PUT', body: patch })
-              .then(setSettings).catch(() => {}).finally(() => setSaving(false));
+              .then(setSettings).catch((error) => toast.push(agentErrorText(error), 'err')).finally(() => setSaving(false));
           };
-          const keyOf = (m) => `${m.providerId}::${m.modelId}`;
           const modelKey = `${current.providerId}::${current.modelId}`;
-          const selected = models.find((m) => keyOf(m) === modelKey) || models[0] || {};
-          const allowed = selected.efforts || ['auto'];
-          const efforts = AGENT_EFFORTS.filter((item) => allowed.includes(item.value));
-          const effort = allowed.includes(current.effort) ? current.effort : 'auto';
-          const followDsh = models.filter((m) => m.source !== 'custom');
-          const custom = models.filter((m) => m.source === 'custom');
+          const selected = models.find((m) => agentModelKey(m) === modelKey) || models[0] || {};
+          const hasPresets = (settings.providers || []).length > 0;
           return e('div', { className: 'cw-agent-settings', 'aria-busy': saving },
-            e('select', {
-              className: 'nh-select cw-agent-model', 'aria-label': '对话模型', value: modelKey, disabled: saving,
-              onChange: (event) => {
-                if (event.target.value === '__add__') { setAdding(true); return; }
-                const [providerId, modelId] = String(event.target.value).split('::');
-                save({ providerId, modelId });
-              },
-            },
-              followDsh.map((m) => e('option', { key: keyOf(m), value: keyOf(m) }, m.displayName || m.modelId)),
-              custom.length ? e('optgroup', { label: '自己配置的模型' },
-                custom.map((m) => e('option', { key: keyOf(m), value: keyOf(m) }, `${m.providerName ? m.providerName + ' · ' : ''}${m.displayName || m.modelId}`))) : null,
-              (settings.providers || []).length ? e('option', { value: '__add__' }, '＋ 接入模型厂商…') : null),
-            efforts.length > 1 ? e('div', { className: 'cw-agent-effort', role: 'radiogroup', 'aria-label': '思考强度' },
-              efforts.map((item) => e('button', {
-                key: item.value, type: 'button', role: 'radio', disabled: saving,
-                'aria-checked': effort === item.value,
-                className: `cw-agent-effort-step${effort === item.value ? ' is-active' : ''}`,
-                onClick: () => save({ effort: item.value }),
-              }, item.label))) : null,
-            adding ? e('div', { className: 'cw-agent-provider-sheet', role: 'dialog', 'aria-label': '接入模型厂商' },
+            e(AgentModelMenu, {
+              models, value: agentModelKey(selected), disabled: saving, label: '对话模型',
+              onSelect: (key) => { const [providerId, modelId] = key.split('::'); save({ providerId, modelId }); },
+              onAddProvider: hasPresets ? () => setAdding(true) : null,
+            }),
+            e(AgentEffortControl, {
+              efforts: selected.efforts, value: current.effort || 'auto', options: settings.effortOptions,
+              disabled: saving, onChange: (effort) => save({ effort }),
+            }),
+            (settings.subAgents || []).length ? e('button', {
+              type: 'button', className: 'cw-agent-team-button', onClick: () => setTeam(true),
+            }, '子智能体') : null,
+            adding ? e('div', { className: 'cw-agent-provider-sheet', role: 'dialog', 'aria-label': '接入模型厂商', ref: sheetRef },
               e('div', { className: 'cw-agent-provider-head' },
                 e('strong', null, '接入模型厂商'),
-                e('button', { type: 'button', className: 'nh-link', onClick: () => setAdding(false) }, '关闭')),
-              e('p', { className: 'nh-muted' }, '选一个厂商，粘贴 API Key 即可；模型列表会自动读取。'),
-              e(AgentProviderForm, { providers: settings.providers || [], onSaved: (data) => { setSettings(data); } })) : null);
+                e('button', { type: 'button', className: 'cw-agent-dialog-close', 'aria-label': '关闭', onClick: closeSheet }, '×')),
+              e('p', { className: 'cw-agent-dialog-lead' }, '选一个厂商，粘贴 API Key 即可；模型列表会自动读取。'),
+              e(AgentProviderForm, { providers: settings.providers || [], onSaved: (data) => { setSettings(data); } })) : null,
+            team ? e(AgentSubAgentsDialog, { settings, onChange: setSettings, onClose: closeTeam }) : null);
         }
 
         function AgentApproval(props) {
@@ -4316,6 +4475,19 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             }
           };
 
+          const [stopping, setStopping] = React.useState(false);
+          const run = snap && snap.run;
+          const stoppable = Boolean(run && run.runId && AGENT_ACTIVE_RUN.includes(runStatus));
+          const stop = () => {
+            if (!stoppable) return;
+            setStopping(true);
+            api(`/v1/runs/${encodeURIComponent(run.runId)}/controls`, {
+              method: 'POST', body: { action: 'cancel', opId: `stop-${run.runId}-${Date.now().toString(36)}` },
+            }).then(() => { toast.push('已停止', 'ok'); return reload(); })
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setStopping(false));
+          };
+
           const suggestions = [
             '帮我看看这本书现在写到哪了，接下来该做什么',
             '按大纲续写下一章',
@@ -4367,7 +4539,9 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               }),
               e('div', { className: 'cw-chat-composer-foot' },
                 e('span', { className: 'nh-muted' }, 'Enter 发送 · Shift+Enter 换行'),
-                e(Button, { kind: 'primary', size: 'sm', type: 'submit', busy, disabled: !input.trim() || !session.sessionId }, busy ? '处理中…' : '发送'))));
+                stoppable
+                  ? e(Button, { kind: 'ghost', size: 'sm', type: 'button', className: 'cw-agent-stop', busy: stopping, onClick: stop }, '停止')
+                  : e(Button, { kind: 'primary', size: 'sm', type: 'submit', busy, disabled: !input.trim() || !session.sessionId }, busy ? '处理中…' : '发送'))));
         }
 
         function AgentTasks(props) {

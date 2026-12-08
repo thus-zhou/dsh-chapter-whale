@@ -207,6 +207,13 @@ class AIService:
         setting = self.reasoning_setting if effort is None else effort
         # Gateways accept OpenAI effort names and map their native levels.
         if setting!='auto':
+            try:
+                from integration import reasoning as _profiles
+            except ImportError:  # standalone writer without the integration package
+                _profiles = None
+            if _profiles is not None and _profiles.profile(self.model, self.base_url)[1]:
+                # Provider-native fields for the nearest level this model honours.
+                return _profiles.native_options(self.model, self.base_url, setting)
             native=self.model.casefold().split('/')[-1]
             local=urlsplit(self.base_url).hostname in {'127.0.0.1','localhost','::1'}
             if not local and (native.startswith('deepseek-') or native.startswith('glm-')):

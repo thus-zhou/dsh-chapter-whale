@@ -70,17 +70,66 @@ PROVIDER_PRESETS = (
      "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
      "keyUrl": "https://aistudio.google.com/apikey"},
 )
-_REASONING_HINTS = ("deepseek-flash", "deepseek-v4", "deepseek-reasoner", "o1", "o3", "o4", "gpt-5",
-                    "glm-4.5", "glm-4.6", "glm-5", "qwen3", "qwq", "kimi-k2", "thinking", "reasoner",
-                    "claude", "gemini-2.5", "gemini-3", "doubao-seed", "minimax-m", "grok-3", "grok-4", "r1")
+def model_efforts(model_id: str, base_url: str = "") -> list:
+    """Thinking levels this model really honours, in slider order ("auto" first).
+
+    The level table lives with the engine's request builder
+    (``integration.reasoning``), so a level offered here is exactly one that
+    the provider call can express (DeepSeek low/high/max, Qwen token budgets,
+    Doubao minimal..high, OpenAI none..xhigh ...).
+    """
+    try:
+        from integration.reasoning import levels_for
+    except ImportError:  # kernel used without the writing engine
+        return ["auto"]
+    return levels_for(model_id, base_url)
 
 
-def model_efforts(model_id: str) -> list:
-    """Thinking levels offered for one model ("auto" always lets the engine decide)."""
-    name = str(model_id or "").casefold().split("/")[-1]
-    if any(hint in name for hint in _REASONING_HINTS):
-        return ["auto", "off", "low", "medium", "high", "max"]
-    return ["auto"]
+EFFORT_ORDER = ["auto", "off", "low", "medium", "high", "max"]
+
+
+def effort_options() -> list:
+    try:
+        from integration.reasoning import HINTS, LABELS
+    except ImportError:
+        HINTS, LABELS = {}, {}
+    return [{"id": level, "label": LABELS.get(level, level), "hint": HINTS.get(level, "")}
+            for level in EFFORT_ORDER]
+
+
+def closest_effort(effort: str, efforts: list) -> str:
+    """The level actually used when a saved level is not offered by the chosen model."""
+    effort = effort if effort in EFFORT_ORDER else "auto"
+    if effort in efforts:
+        return effort
+    graded = [level for level in EFFORT_ORDER[1:] if level in efforts]
+    if effort == "auto" or not graded:
+        return "auto"
+    if effort == "off":
+        return graded[0]
+    rank = EFFORT_ORDER.index(effort)
+    above = [level for level in graded if EFFORT_ORDER.index(level) >= rank]
+    return above[0] if above else graded[-1]
+
+
+# Writing-engine roles A–E presented as sub-agents the chief editor dispatches.
+SUB_AGENTS = [
+    {"role": "A", "id": "planner", "label": "规划", "description": "写大纲、拆分章节、安排伏笔"},
+    {"role": "B", "id": "writer", "label": "执笔", "description": "按大纲写出章节初稿"},
+    {"role": "C", "id": "polisher", "label": "润色", "description": "打磨文字、统一文风",
+     "option": {"key": "polishMode", "field": "polish_mode", "label": "润色范围",
+                "choices": [{"id": "key", "label": "只润色关键章"}, {"id": "all", "label": "每章都润色"},
+                            {"id": "none", "label": "不润色"}]}},
+    {"role": "D", "id": "reviewer", "label": "审稿", "description": "检查连贯性、人设和质量",
+     "option": {"key": "reviewPolicy", "field": "review_policy", "label": "审稿意见",
+                "choices": [{"id": "strict", "label": "必须改到通过"},
+                            {"id": "e_decides", "label": "交给统筹判断"}]}},
+    {"role": "E", "id": "arbiter", "label": "统筹", "description": "决定返修还是放行，扩写你的创作要求"},
+]
+SUB_AGENT_BY_ID = {item["id"]: item for item in SUB_AGENTS}
+HIDDEN_PROTOCOLS = ("free_pool", "ofm_standalone")
+
+
 FINISHED = {"success", "failed", "cancelled", "interrupted", "completed"}
 
 
@@ -263,6 +312,97 @@ class NovelEngineTools:
             return {"providerId": provider_id, "models": fallback,
                     "warning": f"已保存，但在线读取模型列表失败：{exc.message}"}
         return {"providerId": provider_id, "models": (models or {}).get("models") or []}
+
+    # -- sub-agents (writing-engine roles A–E) ----------------------------
+    def _model_catalog(self, listing: Dict[str, Any]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for provider in listing.get("providers") or []:
+            if not isinstance(provider, dict) or provider.get("protocol") in HIDDEN_PROTOCOLS:
+                continue
+            out[str(provider.get("id"))] = provider
+        return out
+
+    def sub_agents(self) -> Dict[str, Any]:
+        """Each engine role with its model, thinking level and role option.
+
+        ``mode`` is ``inherit`` when the role follows the engine default
+        (the model behind "跟随 DSH"), otherwise ``custom``.  ``effectiveEffort``
+        is the level the provider call really uses for that model.
+        """
+        listing = self.client.get("/api/ai/providers") or {}
+        catalog = self._model_catalog(listing)
+        default = listing.get("default_binding") or {}
+        roles = listing.get("roles") or {}
+        multi = listing.get("multi_model") is True
+        default_provider = catalog.get(str(default.get("provider_id")), {})
+        default_name = str(default.get("model_id") or "")
+        agents = []
+        for spec in SUB_AGENTS:
+            own = roles.get(spec["role"]) or {}
+            custom = multi and bool(own.get("provider_id")) and str(own.get("provider_id")) in catalog
+            provider = catalog.get(str(own.get("provider_id"))) if custom else default_provider
+            model_id = str(own.get("model_id") or "") if custom else default_name
+            effort = str(own.get("reasoning_effort") or "auto") if multi else \
+                str(default.get("reasoning_effort") or "auto")
+            efforts = model_efforts(model_id, str((provider or {}).get("base_url") or ""))
+            item = {key: value for key, value in spec.items() if key != "option"}
+            item.update(mode="custom" if custom else "inherit",
+                        providerId=str(own.get("provider_id")) if custom else None,
+                        modelId=model_id if custom else None,
+                        modelName=model_id, providerName=str((provider or {}).get("name") or ""),
+                        effort=effort, efforts=efforts, effectiveEffort=closest_effort(effort, efforts))
+            if spec.get("option"):
+                option = spec["option"]
+                item["option"] = {"key": option["key"], "label": option["label"],
+                                  "choices": option["choices"],
+                                  "value": listing.get(option["field"]) or option["choices"][0]["id"]}
+            agents.append(item)
+        return {"subAgents": agents}
+
+    def update_sub_agent(self, agent_id: str, *, mode: Optional[str] = None,
+                         provider_id: Optional[str] = None, model_id: Optional[str] = None,
+                         effort: Optional[str] = None, option: Optional[str] = None) -> Dict[str, Any]:
+        spec = SUB_AGENT_BY_ID.get(str(agent_id or ""))
+        if spec is None:
+            raise Invalid(f"unknown sub-agent {agent_id}")
+        if effort is not None and effort not in EFFORT_ORDER:
+            raise Invalid("思考强度必须为 auto、off、low、medium、high 或 max")
+        if mode not in (None, "inherit", "custom"):
+            raise Invalid("mode must be inherit or custom")
+        listing = self.client.get("/api/ai/providers") or {}
+        catalog = self._model_catalog(listing)
+        roles = listing.get("roles") or {}
+        multi = listing.get("multi_model") is True
+        # Turning role routing on must not change the other roles: until now
+        # they all followed the default, so they keep following it.
+        current = dict(roles.get(spec["role"]) or {}) if multi else {}
+        binding: Dict[str, Any] = {}
+        if mode == "custom" or (mode is None and (provider_id or model_id)):
+            if not (provider_id and model_id):
+                raise Invalid("providerId and modelId must be set together")
+            provider = catalog.get(str(provider_id))
+            if provider is None or provider.get("enabled") is False:
+                raise Invalid(f"model provider {provider_id} is not available")
+            binding = {"provider_id": str(provider_id), "model_id": str(model_id)}
+        elif mode is None and current.get("provider_id"):
+            binding = {"provider_id": current["provider_id"], "model_id": current.get("model_id")}
+        level = effort if effort is not None else current.get("reasoning_effort")
+        if level is not None:
+            binding["reasoning_effort"] = level
+        payload: Dict[str, Any] = {"roles": {spec["role"]: binding}}
+        if not multi:
+            payload["multi_model"] = True
+            default_effort = (listing.get("default_binding") or {}).get("reasoning_effort")
+            for other in SUB_AGENTS:
+                if other["role"] != spec["role"] and default_effort:
+                    payload["roles"][other["role"]] = {"reasoning_effort": default_effort}
+        if option is not None:
+            choice = spec.get("option")
+            if not choice or option not in {c["id"] for c in choice["choices"]}:
+                raise Invalid(f"invalid option for {agent_id}")
+            payload[choice["field"]] = option
+        self.client.put("/api/ai/bindings", payload)
+        return self.sub_agents()
 
     def tasks(self, project_id: str = "", active: bool = False) -> Dict[str, Any]:
         query = {"limit": 30}

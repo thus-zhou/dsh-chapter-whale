@@ -66,6 +66,14 @@ class AgentSettingsBody(BaseModel):
     effort: Optional[str] = None
 
 
+class SubAgentBody(BaseModel):
+    mode: Optional[str] = None          # "inherit" (follow DSH) or "custom"
+    providerId: Optional[str] = None
+    modelId: Optional[str] = None
+    effort: Optional[str] = None
+    option: Optional[str] = None        # polisher: key/all/none; reviewer: strict/e_decides
+
+
 class ProviderKeyBody(BaseModel):
     presetId: str
     apiKey: str
@@ -256,6 +264,13 @@ def create_app(
             raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
         return application.update_agent_settings(provider_id=body.providerId, model_id=body.modelId,
                                                  effort=body.effort)
+
+    @app.put(PREFIX + "/settings/sub-agents/{agent_id}")
+    def update_sub_agent(agent_id: str, body: SubAgentBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.update_sub_agent(agent_id, mode=body.mode, provider_id=body.providerId,
+                                            model_id=body.modelId, effort=body.effort, option=body.option)
 
     @app.post(PREFIX + "/settings/providers")
     def configure_provider(body: ProviderKeyBody, request: Request):

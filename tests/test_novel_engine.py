@@ -19,6 +19,13 @@ from cw_core.errors import CapabilityUnavailable, Conflict, Invalid
 from cw_core.policy.engine import ToolSpec
 
 
+
+def _workspace(case):
+    """A temp dir removed after every other cleanup, so open SQLite files are closed first on Windows."""
+    tmp = tempfile.TemporaryDirectory()
+    case.addCleanup(tmp.cleanup)
+    return tmp.name
+
 class _Response(io.BytesIO):
     def __enter__(self):
         return self
@@ -169,7 +176,7 @@ class ProviderPresetTests(unittest.TestCase):
             tools.configure_provider("nope", "sk-abcdefgh12345")
         with self.assertRaises(Invalid):
             tools.configure_provider("deepseek", "short")
-        self.assertIn("high", model_efforts("deepseek-flash"))
+        self.assertIn("high", model_efforts("deepseek-flash", "https://api.deepseek.com/v1"))
         self.assertEqual(model_efforts("moonshot-v1-32k"), ["auto"])
 
 
@@ -185,16 +192,16 @@ class AutopilotTests(unittest.TestCase):
         self.assertFalse(autopilot_allows(self.spec("price.upsert", 3)))
 
     def test_application_policy_uses_the_rule_and_hides_the_empty_kernel_library(self):
-        with tempfile.TemporaryDirectory() as root:
-            app = Application(root, model=FakeModel([{"text": "ok"}]), auto_allow=autopilot_allows)
-            self.addCleanup(app.close)  # Windows cannot delete an open SQLite file
-            register_novel_engine_tools(app.tools, EngineClient("http://127.0.0.1:1", opener=FakeEngine()))
-            for tool_id in KERNEL_BOOK_TOOLS:
-                self.assertFalse(app.tools.has(tool_id), tool_id)
-            spec = app.tools.get("novel.create_book").spec
-            decision = app.policy.decide(subject="author:local", tool=spec, scope={"workspaceId": "w"})
-            self.assertEqual(decision.outcome, "allow")
-            self.assertEqual(decision.matched_rule, "autopilot")
+        root = _workspace(self)
+        app = Application(root, model=FakeModel([{"text": "ok"}]), auto_allow=autopilot_allows)
+        self.addCleanup(app.close)  # runs before the directory is removed (cleanups are LIFO)
+        register_novel_engine_tools(app.tools, EngineClient("http://127.0.0.1:1", opener=FakeEngine()))
+        for tool_id in KERNEL_BOOK_TOOLS:
+            self.assertFalse(app.tools.has(tool_id), tool_id)
+        spec = app.tools.get("novel.create_book").spec
+        decision = app.policy.decide(subject="author:local", tool=spec, scope={"workspaceId": "w"})
+        self.assertEqual(decision.outcome, "allow")
+        self.assertEqual(decision.matched_rule, "autopilot")
 
 
 class AgentSettingsTests(unittest.TestCase):
@@ -207,17 +214,17 @@ class AgentSettingsTests(unittest.TestCase):
                 return [{"providerId": "dsh-gateway", "modelId": "author-default", "default": True},
                         {"providerId": "ds", "modelId": "deepseek-v4.1-flash"}]
 
-        with tempfile.TemporaryDirectory() as root:
-            app = Application(root, model=Catalog([{"text": "ok"}]))
-            self.addCleanup(app.close)
-            settings = app.agent_settings()
-            self.assertEqual(settings["current"]["modelId"], "author-default")
-            self.assertIn("high", settings["efforts"])
-            updated = app.update_agent_settings(provider_id="ds", model_id="deepseek-v4.1-flash", effort="high")
-            self.assertEqual(updated["current"], {"providerId": "ds", "modelId": "deepseek-v4.1-flash",
-                                                  "effort": "high"})
-            with self.assertRaises(Invalid):
-                app.update_agent_settings(provider_id="nope", model_id="x")
+        root = _workspace(self)
+        app = Application(root, model=Catalog([{"text": "ok"}]))
+        self.addCleanup(app.close)
+        settings = app.agent_settings()
+        self.assertEqual(settings["current"]["modelId"], "author-default")
+        self.assertIn("high", settings["efforts"])
+        updated = app.update_agent_settings(provider_id="ds", model_id="deepseek-v4.1-flash", effort="high")
+        self.assertEqual(updated["current"], {"providerId": "ds", "modelId": "deepseek-v4.1-flash",
+                                              "effort": "high", "effectiveEffort": "high"})
+        with self.assertRaises(Invalid):
+            app.update_agent_settings(provider_id="nope", model_id="x")
 
 
 class GatewayPortTests(unittest.TestCase):
@@ -250,6 +257,173 @@ class GatewayPortTests(unittest.TestCase):
             self.assertEqual("override_binding" in made[-1].kwargs, expect_override)
             self.assertEqual(made[-1].kwargs["effort"], "high")
         self.assertGreaterEqual(len(made), 3)
+
+
+class ThinkingLevelTests(unittest.TestCase):
+    def test_levels_follow_what_each_provider_really_accepts(self):
+        from integration import reasoning
+        from cw_adapters.novel_engine import closest_effort, model_efforts
+
+        ds = "https://api.deepseek.com/v1"
+        self.assertEqual(model_efforts("deepseek-v4.1-flash", ds), ["auto", "off", "low", "high", "max"])
+        self.assertEqual(reasoning.native_options("deepseek-v4.1-flash", ds, "off"),
+                         {"thinking": {"type": "disabled"}})
+        # DeepSeek has no "medium": the nearest real level is sent, never a silent ignore.
+        self.assertEqual(reasoning.native_options("deepseek-v4.1-flash", ds, "medium"),
+                         {"thinking": {"type": "enabled"}, "reasoning_effort": "high"})
+        qwen = reasoning.native_options("qwen3.8-plus", "https://dashscope.aliyuncs.com/compatible-mode/v1", "low")
+        self.assertEqual(qwen, {"enable_thinking": True, "thinking_budget": 2048})
+        self.assertEqual(model_efforts("kimi-k3.1-pro", "https://api.moonshot.cn/v1"), ["auto", "low", "high", "max"])
+        self.assertEqual(reasoning.native_options("doubao-seed-2.0-pro", "https://ark.cn-beijing.volces.com/api/v3",
+                                                  "off"), {"reasoning_effort": "minimal"})
+        self.assertEqual(reasoning.native_options("gpt-5.2", "https://api.openai.com/v1", "max"),
+                         {"reasoning_effort": "xhigh"})
+        self.assertEqual(reasoning.native_options("deepseek/deepseek-v4-pro", "https://openrouter.ai/api/v1", "off"),
+                         {"reasoning": {"enabled": False}})
+        self.assertEqual(model_efforts("llama-3-70b", ""), ["auto"])
+        self.assertEqual(reasoning.native_options("llama-3-70b", "", "high"), {})
+        self.assertEqual(closest_effort("medium", ["auto", "off", "low", "high", "max"]), "high")
+        self.assertEqual(closest_effort("off", ["auto", "low", "high", "max"]), "low")
+        self.assertEqual(closest_effort("max", ["auto", "low", "medium", "high"]), "high")
+
+    def test_writer_request_carries_the_native_fields(self):
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend" / "webnovel-writer" / "backend"))
+        from services.ai_service import AIService
+
+        client = AIService(base_url="https://api.deepseek.com/v1", model="deepseek-v4.1-flash", api_key="sk-x")
+        self.assertEqual(client._reasoning_options("low"), {"thinking": {"type": "enabled"}, "reasoning_effort": "low"})
+        client = AIService(base_url="https://dashscope.aliyuncs.com/compatible-mode/v1", model="qwen3.8-plus",
+                           api_key="sk-x")
+        self.assertEqual(client._reasoning_options("off"), {"enable_thinking": False})
+
+
+class SubAgentEngine:
+    """Answers /api/ai/providers and /api/ai/bindings like the manager."""
+
+    def __init__(self, multi=False):
+        self.puts = []
+        self.state = {
+            "providers": [{"id": "ds", "name": "DeepSeek", "base_url": "https://api.deepseek.com/v1",
+                           "protocol": "openai_compatible", "models": ["deepseek-v4.1-flash"]},
+                          {"id": "qw", "name": "通义千问", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                           "protocol": "openai_compatible", "models": ["qwen3.8-plus"]}],
+            "default_binding": {"provider_id": "ds", "model_id": "deepseek-v4.1-flash", "reasoning_effort": "high"},
+            "roles": {}, "multi_model": multi, "polish_mode": "key", "review_policy": "strict"}
+
+    def __call__(self, request, timeout=None):
+        method = request.get_method()
+        path = request.full_url.split("127.0.0.1:1", 1)[1]
+        body = json.loads(request.data.decode("utf-8")) if request.data else None
+        if path == "/api/ai/providers" and method == "GET":
+            return _Response(json.dumps(self.state).encode())
+        if path == "/api/ai/bindings" and method == "PUT":
+            self.puts.append(body)
+            for role, value in body.get("roles", {}).items():
+                self.state["roles"][role] = value
+            for key in ("multi_model", "polish_mode", "review_policy"):
+                if key in body:
+                    self.state[key] = body[key]
+            return _Response(json.dumps(self.state).encode())
+        raise AssertionError(f"unexpected {method} {path}")
+
+
+class SubAgentTests(unittest.TestCase):
+    def tools(self, engine):
+        return register_novel_engine_tools(ToolRegistry(), EngineClient("http://127.0.0.1:1", opener=engine))
+
+    def test_every_role_starts_by_following_the_default(self):
+        agents = self.tools(SubAgentEngine()).sub_agents()["subAgents"]
+        self.assertEqual([a["id"] for a in agents], ["planner", "writer", "polisher", "reviewer", "arbiter"])
+        writer = agents[1]
+        self.assertEqual(writer["mode"], "inherit")
+        self.assertEqual(writer["modelName"], "deepseek-v4.1-flash")
+        self.assertEqual(writer["efforts"], ["auto", "off", "low", "high", "max"])
+        self.assertEqual(writer["effort"], "high")
+        self.assertEqual(agents[2]["option"]["value"], "key")
+
+    def test_custom_model_for_one_role_keeps_the_others_on_the_default(self):
+        engine = SubAgentEngine()
+        agents = self.tools(engine).update_sub_agent("writer", mode="custom", provider_id="qw",
+                                                     model_id="qwen3.8-plus", effort="medium")["subAgents"]
+        put = engine.puts[-1]
+        self.assertTrue(put["multi_model"])
+        self.assertEqual(put["roles"]["B"], {"provider_id": "qw", "model_id": "qwen3.8-plus",
+                                             "reasoning_effort": "medium"})
+        # the other roles keep the thinking level they had before routing was switched on
+        self.assertEqual(put["roles"]["A"], {"reasoning_effort": "high"})
+        by_id = {a["id"]: a for a in agents}
+        self.assertEqual(by_id["writer"]["mode"], "custom")
+        self.assertEqual(by_id["writer"]["efforts"], ["auto", "off", "low", "medium", "high", "max"])
+        self.assertEqual(by_id["planner"]["mode"], "inherit")
+
+    def test_back_to_inherit_effort_only_and_role_option(self):
+        engine = SubAgentEngine(multi=True)
+        engine.state["roles"]["D"] = {"provider_id": "qw", "model_id": "qwen3.8-plus", "reasoning_effort": "low"}
+        tools = self.tools(engine)
+        agents = tools.update_sub_agent("reviewer", effort="max", option="e_decides")["subAgents"]
+        self.assertEqual(engine.puts[-1]["roles"]["D"], {"provider_id": "qw", "model_id": "qwen3.8-plus",
+                                                         "reasoning_effort": "max"})
+        self.assertEqual(engine.puts[-1]["review_policy"], "e_decides")
+        self.assertEqual({a["id"]: a for a in agents}["reviewer"]["option"]["value"], "e_decides")
+        tools.update_sub_agent("reviewer", mode="inherit")
+        self.assertEqual(engine.puts[-1]["roles"]["D"], {"reasoning_effort": "max"})
+        with self.assertRaises(Invalid):
+            tools.update_sub_agent("ghost", effort="low")
+        with self.assertRaises(Invalid):
+            tools.update_sub_agent("writer", mode="custom", provider_id="nope", model_id="x")
+        with self.assertRaises(Invalid):
+            tools.update_sub_agent("polisher", option="strict")
+
+    def test_settings_api_lists_and_updates_sub_agents(self):
+        from fastapi.testclient import TestClient
+        from cw_adapters.api.server import create_app
+
+        root = _workspace(self)
+        app = Application(root, model=FakeModel([{"text": "ok"}]))
+        self.addCleanup(app.close)
+        engine = SubAgentEngine()
+        app.engine = self.tools(engine)
+        settings = app.agent_settings()
+        self.assertEqual(len(settings["subAgents"]), 5)
+        self.assertEqual([o["id"] for o in settings["effortOptions"]], ["auto", "off", "low", "medium", "high", "max"])
+        self.assertIn("effectiveEffort", settings["current"])
+        api = TestClient(create_app(app, author_token="tok"), base_url="http://127.0.0.1")
+        denied = api.put("/api/v1/settings/sub-agents/writer", json={"effort": "low"})
+        self.assertEqual(denied.status_code, 403)
+        ok = api.put("/api/v1/settings/sub-agents/writer", json={"effort": "low"},
+                     headers={"Authorization": "Bearer tok"})
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual({a["id"]: a for a in ok.json()["subAgents"]}["writer"]["effort"], "low")
+
+
+class FollowDshTests(unittest.TestCase):
+    def test_follow_dsh_uses_the_default_model_even_when_the_writer_is_rerouted(self):
+        from cw_core.ports.model import Binding, ModelRequest
+        from manager.agent_v1 import GatewayModelPort
+
+        seen = {}
+
+        class Gateway:
+            config = {"providers": {"ds": {"name": "DeepSeek", "models": ["deepseek-v4.1-flash"],
+                                           "base_url": "https://api.deepseek.com/v1"},
+                                    "qw": {"name": "Qwen", "models": ["qwen3.8-plus"]}},
+                      "multi_model": True,
+                      "default_binding": {"provider_id": "ds", "model_id": "deepseek-v4.1-flash"},
+                      "roles": {"B": {"provider_id": "qw", "model_id": "qwen3.8-plus"}}}
+
+            def invoke_sync(self, role, messages, **kwargs):
+                seen.update(kwargs)
+                return {"content": "好", "tool_calls": [], "usage": None}
+
+        port = GatewayModelPort(lambda: Gateway())
+        follow = port.list_models()[0]
+        self.assertEqual(follow["efforts"], ["auto", "off", "low", "high", "max"])
+        list(port.stream(ModelRequest(binding=Binding("dsh-gateway", "author-default"),
+                                      messages=[{"role": "user", "content": "hi"}], logical_call_id="lc")))
+        self.assertEqual(seen["override_binding"], {"provider_id": "ds", "model_id": "deepseek-v4.1-flash"})
 
 
 if __name__ == "__main__":

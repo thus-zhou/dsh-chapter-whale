@@ -220,8 +220,30 @@ class Application:
                 providers = engine.providers_status()
             except Exception:  # noqa: BLE001 - the picker still works without presets
                 providers = []
-        return {"models": models, "current": {**current, "effort": config.get("defaultEffort") or "auto"},
-                "efforts": list(EFFORTS), "revision": config.get("revision", 0), "providers": providers}
+        effort = config.get("defaultEffort") or "auto"
+        chosen = next((m for m in models if (m.get("providerId"), m.get("modelId")) ==
+                       (current.get("providerId"), current.get("modelId"))), None)
+        from cw_adapters.novel_engine import closest_effort, effort_options
+
+        offered = list((chosen or {}).get("efforts") or EFFORTS)
+        sub_agents: List[Dict[str, Any]] = []
+        if engine is not None:
+            try:
+                sub_agents = engine.sub_agents()["subAgents"]
+            except Exception:  # noqa: BLE001 - sub-agent routing needs the engine
+                sub_agents = []
+        return {"models": models,
+                "current": {**current, "effort": effort, "effectiveEffort": closest_effort(effort, offered)},
+                "efforts": list(EFFORTS), "effortOptions": effort_options(),
+                "revision": config.get("revision", 0), "providers": providers, "subAgents": sub_agents}
+
+    def update_sub_agent(self, agent_id: str, **changes: Any) -> Dict[str, Any]:
+        engine = getattr(self, "engine", None)
+        if engine is None:
+            from cw_core.errors import CapabilityUnavailable
+            raise CapabilityUnavailable("sub-agents need the writing engine")
+        engine.update_sub_agent(agent_id, **changes)
+        return self.agent_settings()
 
     def configure_provider(self, preset_id: str, api_key: str) -> Dict[str, Any]:
         engine = getattr(self, "engine", None)
@@ -242,6 +264,9 @@ class Application:
                 raise Invalid(f"model {provider_id}/{model_id} is not available")
             diff["defaultBinding"] = {"providerId": provider_id, "modelId": model_id}
         if effort is not None:
+            from cw_core.models.routing import EFFORTS
+            if effort not in EFFORTS:
+                raise Invalid(f"unknown effort {effort}")
             diff["defaultEffort"] = effort
         if not diff:
             return self.agent_settings()

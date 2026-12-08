@@ -58,11 +58,15 @@ class GatewayModelPort:
         from cw_adapters.novel_engine import model_efforts
 
         current = str(default.get("model_id") or config.get("model") or "")
+        providers = config.get("providers")
+        default_provider = (providers or {}).get(str(default.get("provider_id"))) or {}
+        current_url = str(default_provider.get("base_url") or config.get("base_url") or "") \
+            if isinstance(default_provider, dict) else ""
         label = f"跟随 DSH（当前：{current}）" if current else "跟随 DSH"
         models: List[Dict[str, Any]] = [{"providerId": DEFAULT_PROVIDER, "modelId": DEFAULT_MODEL,
                                          "displayName": label, "default": True, "source": "dsh",
-                                         "efforts": model_efforts(current)}]
-        providers = config.get("providers")
+                                         "currentModel": current,
+                                         "efforts": model_efforts(current, current_url)}]
         for provider_id, provider in (providers or {}).items():
             if not isinstance(provider, dict) or provider.get("enabled") is False:
                 continue
@@ -73,7 +77,7 @@ class GatewayModelPort:
             for model_id in _model_ids(provider):
                 models.append({"providerId": str(provider_id), "modelId": model_id,
                                "displayName": model_id, "providerName": name, "source": "custom",
-                               "efforts": model_efforts(model_id)})
+                               "efforts": model_efforts(model_id, str(provider.get("base_url") or ""))})
         return models
 
     def capabilities(self, binding) -> Dict[str, Any]:
@@ -100,6 +104,12 @@ class GatewayModelPort:
         # choice; the kernel's placeholder bindings mean "follow the settings".
         if binding is not None and binding.model_id and binding.provider_id in providers:
             override = {"provider_id": binding.provider_id, "model_id": binding.model_id}
+        elif isinstance(config, dict) and config.get("multi_model"):
+            # "Follow DSH" means the default model, not whatever the writer
+            # sub-agent (role B) was routed to.
+            default = config.get("default_binding") or {}
+            if default.get("provider_id") in providers and default.get("model_id"):
+                override = {"provider_id": default["provider_id"], "model_id": default["model_id"]}
         params = {
             "op_id": op_id,
             "logical_call_id": request.logical_call_id,
