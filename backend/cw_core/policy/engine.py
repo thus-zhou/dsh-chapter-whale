@@ -100,6 +100,11 @@ class PolicyEngine:
             host_reason = self.host_policy.denies(tool.id, tool.risk)
             if host_reason:
                 return Decision("deny", host_reason, matched_rule="host")
+        hook = getattr(self, "deny_hook", None)
+        if hook is not None:
+            author_reason = hook(tool)
+            if author_reason:
+                return Decision("deny", author_reason, matched_rule="author-preference")
 
         grants = self.grants.for_subject(subject)
         # explicit deny wins

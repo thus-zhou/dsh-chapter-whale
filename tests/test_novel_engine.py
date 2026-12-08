@@ -430,5 +430,29 @@ class FollowDshTests(unittest.TestCase):
         self.assertEqual(seen["override_binding"], {"provider_id": "ds", "model_id": "deepseek-v4.1-flash"})
 
 
+class PreferenceTests(unittest.TestCase):
+    def test_settings_page_preferences_shape_policy_and_prompt(self):
+        from cw_core.policy.engine import ToolSpec
+
+        root = _workspace(self)
+        app = Application(root, model=FakeModel([{"text": "ok"}]), auto_allow=autopilot_allows)
+        self.addCleanup(app.close)
+        self.assertEqual(app.agent_settings()["preferences"]["autonomy"], "auto")
+        write = ToolSpec(id="novel.write_chapters", version="1", risk=2, effect="x")
+        web = ToolSpec(id="web.search", version="1", risk=1, effect="x")
+        scope = {"workspaceId": "w"}
+        self.assertEqual(app.policy.decide(subject="author:local", tool=write, scope=scope).outcome, "allow")
+        app.update_preferences({"autonomy": "ask", "webAccess": False, "customInstructions": "每章结尾留钩子"})
+        self.assertNotEqual(app.policy.decide(subject="author:local", tool=write, scope=scope).outcome, "allow")
+        self.assertEqual(app.policy.decide(subject="author:local", tool=web, scope=scope).outcome, "deny")
+        self.assertEqual(app.loop.author_instructions(), "每章结尾留钩子")
+        with self.assertRaises(Invalid):
+            app.update_preferences({"confirmPublish": False})
+        with self.assertRaises(Invalid):
+            app.update_preferences({"ghost": 1})
+        # a fresh Application on the same workspace reads the saved preferences
+        self.assertEqual(app.preferences()["webAccess"], False)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
@@ -128,6 +129,14 @@ class Application:
                               router=self._route, services=self.services,
                               limits=LoopLimits(max_rounds=16, max_calls=32),
                               system_prompt=system_prompt)
+        # Author preferences (settings page): standing instructions, autonomy
+        # and tool switches, applied live to the policy and every turn.
+        self._preferences_path = self.root / ".chapterwhale" / "preferences.json"
+        base_allow = auto_allow
+        self.policy.auto_allow = (lambda spec: self.preferences()["autonomy"] == "auto" and base_allow(spec)) \
+            if base_allow is not None else None
+        self.policy.deny_hook = self._preference_denies
+        self.loop.author_instructions = lambda: self.preferences()["customInstructions"]
         self._turn_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="chapterwhale-turn")
         # A new Application owns a freshly opened workspace: recover provider
         # attempts left by a previous process before any new reservation.
@@ -241,7 +250,51 @@ class Application:
                 "current": {**current, "effort": effort, "effectiveEffort": closest_effort(effort, offered)},
                 "efforts": list(EFFORTS), "effortOptions": effort_options(), "effortScale": ["low", "medium", "high", "max"],
                 "revision": config.get("revision", 0), "providers": providers, "subAgents": sub_agents,
-                "subscriptions": subscriptions}
+                "subscriptions": subscriptions, "preferences": self.preferences()}
+
+    PREFERENCE_DEFAULTS = {"customInstructions": "", "autonomy": "auto", "webAccess": True,
+                           "computerAccess": True, "confirmPublish": True}
+
+    def preferences(self) -> Dict[str, Any]:
+        prefs = dict(self.PREFERENCE_DEFAULTS)
+        try:
+            stored = json.loads(self._preferences_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            stored = {}
+        if isinstance(stored, dict):
+            prefs.update({k: v for k, v in stored.items() if k in prefs and k != "confirmPublish"})
+        return prefs
+
+    def update_preferences(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        patch = {k: v for k, v in (patch or {}).items() if v is not None}
+        unknown = set(patch) - set(self.PREFERENCE_DEFAULTS)
+        if unknown:
+            raise Invalid(f"unknown preference {', '.join(sorted(unknown))}")
+        if "confirmPublish" in patch and patch["confirmPublish"] is not True:
+            raise Invalid("发布到平台始终需要作者确认，不能关闭")
+        if "customInstructions" in patch:
+            text = patch["customInstructions"]
+            if not isinstance(text, str) or len(text) > 4000:
+                raise Invalid("自定义指令最多 4000 字")
+        if "autonomy" in patch and patch["autonomy"] not in ("auto", "ask"):
+            raise Invalid("autonomy must be auto or ask")
+        for key in ("webAccess", "computerAccess"):
+            if key in patch and not isinstance(patch[key], bool):
+                raise Invalid(f"{key} must be true or false")
+        prefs = {**self.preferences(), **patch}
+        self._preferences_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._preferences_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(prefs, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, self._preferences_path)
+        return prefs
+
+    def _preference_denies(self, tool) -> Optional[str]:
+        prefs = self.preferences()
+        if not prefs["webAccess"] and tool.id.startswith("web."):
+            return "作者在设置里关闭了联网"
+        if not prefs["computerAccess"] and tool.id.startswith(("shell.", "fs.")):
+            return "作者在设置里关闭了电脑操作"
+        return None
 
     def subscription_action(self, action: str, login_id: str = "") -> Dict[str, Any]:
         engine = getattr(self, "engine", None)

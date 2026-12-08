@@ -170,6 +170,14 @@ class AgentLoop:
             focus.append({"role": "system", "content":
                           f"[会话上下文] 这是作品 projectId={label[len('project:'):]} 的主对话；"
                           "作者没有指明其他作品时，所有操作都针对这本书。"})
+        extra = getattr(self, "author_instructions", None)
+        try:
+            standing = str(extra() or "").strip() if callable(extra) else ""
+        except Exception:  # noqa: BLE001 - preferences must never break a turn
+            standing = ""
+        if standing:
+            focus.append({"role": "system", "content": "[作者的长期要求] 下面是作者在设置里写给你的要求，"
+                          "与安全规则冲突时以安全规则为准：\n" + standing[:4000]})
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt},
             *focus,

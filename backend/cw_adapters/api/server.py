@@ -272,6 +272,16 @@ def create_app(
         return application.update_sub_agent(agent_id, mode=body.mode, provider_id=body.providerId,
                                             model_id=body.modelId, effort=body.effort, option=body.option)
 
+    @app.get(PREFIX + "/settings/preferences")
+    def preferences():
+        return application.preferences()
+
+    @app.put(PREFIX + "/settings/preferences")
+    def update_preferences(body: Dict[str, Any], request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.update_preferences(body)
+
     @app.post(PREFIX + "/settings/subscriptions/chatgpt/login")
     def chatgpt_login(request: Request):
         if not _authorized(request):

@@ -4322,34 +4322,6 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               }, agent.option.choices.map((c) => e('option', { key: c.id, value: c.id }, c.label)))) : null);
         }
 
-        function AgentSubAgentsDialog(props) {
-          const { settings, onChange, onClose } = props;
-          const toast = useToast();
-          const [saving, setSaving] = React.useState('');
-          const ref = React.useRef(null);
-          useDismiss(ref, true, onClose);
-          const save = (agentId, patch) => {
-            setSaving(agentId);
-            api(`/v1/settings/sub-agents/${encodeURIComponent(agentId)}`, { method: 'PUT', body: patch })
-              .then((data) => { onChange(data); toast.push('已保存', 'ok'); })
-              .catch((error) => toast.push(agentErrorText(error), 'err'))
-              .finally(() => setSaving(''));
-          };
-          const agents = settings.subAgents || [];
-          return e('div', { className: 'cw-agent-dialog-backdrop' },
-            e('div', { className: 'cw-agent-dialog cw-agent-subagents', role: 'dialog', 'aria-modal': true, 'aria-label': '子智能体设置', ref },
-              e('div', { className: 'cw-agent-dialog-head' },
-                e('h3', null, '子智能体'),
-                e('button', { type: 'button', className: 'cw-agent-dialog-close', 'aria-label': '关闭', onClick: onClose }, '×')),
-              e('p', { className: 'cw-agent-dialog-lead' }, '主对话会把写书的活派给这些助手。每个助手可以单独选模型和思考强度，不改就跟随 DSH。'),
-              agents.length === 0
-                ? e('p', { className: 'nh-muted' }, '写作引擎还没就绪，稍后再打开。')
-                : e('ul', { className: 'cw-agent-subagent-list' }, agents.map((agent) => e(AgentSubAgentCard, {
-                  key: agent.id, agent, models: settings.models || [], options: settings.effortOptions,
-                  saving: saving === agent.id, onSave: (patch) => save(agent.id, patch),
-                })))));
-        }
-
         /* Subscription sign-ins: ChatGPT (browser OAuth, billed to the plan)
            and OpenCode Go (subscription key). */
         function AgentSubscriptions(props) {
@@ -4417,17 +4389,130 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 : null))));
         }
 
+        /* Full settings page (like mature agents): sections on the left,
+           content on the right.  Every change saves immediately. */
+        const AGENT_SETTING_SECTIONS = [
+          { id: 'model', label: '模型与思考' },
+          { id: 'accounts', label: '订阅与厂商' },
+          { id: 'team', label: '子智能体' },
+          { id: 'instructions', label: '自定义指令' },
+          { id: 'permissions', label: '权限与自动化' },
+        ];
+
+        function AgentToggle(props) {
+          const { label, hint, checked, disabled, onChange } = props;
+          return e('div', { className: 'cw-agent-setting-row' },
+            e('div', { className: 'cw-agent-setting-text' },
+              e('div', { className: 'cw-agent-setting-label' }, label),
+              hint ? e('div', { className: 'cw-agent-setting-hint' }, hint) : null),
+            e('button', {
+              type: 'button', role: 'switch', 'aria-checked': Boolean(checked), 'aria-label': label, disabled,
+              className: `cw-agent-toggle${checked ? ' is-on' : ''}`, onClick: () => onChange(!checked),
+            }, e('span', { className: 'cw-agent-toggle-knob', 'aria-hidden': true })));
+        }
+
+        function AgentSettingsPage(props) {
+          const { settings, onSettings, onClose, initialSection } = props;
+          const toast = useToast();
+          const [section, setSection] = React.useState(initialSection || 'model');
+          const [saving, setSaving] = React.useState('');
+          const [pickedPreset, setPickedPreset] = React.useState('');
+          const prefs = settings.preferences || {};
+          const [draft, setDraft] = React.useState(prefs.customInstructions || '');
+          const ref = React.useRef(null);
+          useDismiss(ref, true, onClose);
+          const current = settings.current || {};
+          const models = settings.models || [];
+          const selected = models.find((m) => agentModelKey(m) === `${current.providerId}::${current.modelId}`) || models[0] || {};
+          const call = (key, path, method, body, done) => {
+            setSaving(key);
+            return api(path, { method, body })
+              .then((data) => { done(data); toast.push('已保存', 'ok'); })
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setSaving(''));
+          };
+          const saveAgent = (patch) => call('agent', '/v1/settings/agent', 'PUT', patch, onSettings);
+          const savePrefs = (patch) => call('prefs', '/v1/settings/preferences', 'PUT', patch,
+            (data) => onSettings({ ...settings, preferences: data }));
+          const saveSub = (agentId, patch) => call(agentId, `/v1/settings/sub-agents/${encodeURIComponent(agentId)}`, 'PUT', patch, onSettings);
+          const body = {
+            model: () => e('div', { className: 'cw-agent-settings-section' },
+              e('h4', null, '主对话模型'),
+              e('p', { className: 'cw-agent-setting-hint' }, '你在对话里说的话由这个模型理解和安排；写章等具体工作交给子智能体。'),
+              e(AgentModelMenu, {
+                models, value: agentModelKey(selected), disabled: saving === 'agent', label: '主对话模型',
+                onSelect: (key) => { const [providerId, modelId] = key.split('::'); saveAgent({ providerId, modelId }); },
+                onAddProvider: () => setSection('accounts'),
+              }),
+              e('h4', null, '思考强度'),
+              e(AgentEffortControl, {
+                efforts: selected.efforts, map: selected.effortMap, value: current.effort || 'auto',
+                options: settings.effortOptions, disabled: saving === 'agent', onChange: (effort) => saveAgent({ effort }),
+              })),
+            accounts: () => e('div', { className: 'cw-agent-settings-section' },
+              e(AgentSubscriptions, { subscriptions: settings.subscriptions, onSettings, onPickPreset: setPickedPreset }),
+              e('h4', null, '用 API Key 接入厂商'),
+              e(AgentProviderForm, { providers: settings.providers || [], preset: pickedPreset, onSaved: onSettings })),
+            team: () => e('div', { className: 'cw-agent-settings-section' },
+              e('p', { className: 'cw-agent-setting-hint' }, '主对话会把写书的活派给这些助手。每个助手可以单独选模型和思考强度，不改就跟随 DSH。'),
+              e('ul', { className: 'cw-agent-subagent-list' }, (settings.subAgents || []).map((agent) => e(AgentSubAgentCard, {
+                key: agent.id, agent, models, options: settings.effortOptions,
+                saving: saving === agent.id, onSave: (patch) => saveSub(agent.id, patch),
+              })))),
+            instructions: () => e('div', { className: 'cw-agent-settings-section' },
+              e('p', { className: 'cw-agent-setting-hint' }, '写给 AI 的长期要求，每次对话都会带上。比如文风偏好、禁写内容、每章字数、称呼习惯。'),
+              e('textarea', {
+                className: 'cw-agent-instructions', rows: 10, maxLength: 4000, value: draft,
+                placeholder: '例如：文风偏轻松幽默；每章 3000 字左右，结尾留钩子；不要写血腥场面。',
+                onChange: (event) => setDraft(event.target.value),
+              }),
+              e('div', { className: 'cw-agent-instructions-foot' },
+                e('span', { className: 'cw-agent-setting-hint' }, `${draft.length} / 4000`),
+                e(Button, {
+                  size: 'sm', kind: 'primary', busy: saving === 'prefs', disabled: draft === (prefs.customInstructions || ''),
+                  onClick: () => savePrefs({ customInstructions: draft }),
+                }, '保存'))),
+            permissions: () => e('div', { className: 'cw-agent-settings-section' },
+              e(AgentToggle, {
+                label: '自动执行写作任务', checked: prefs.autonomy !== 'ask', disabled: saving === 'prefs',
+                hint: prefs.autonomy === 'ask' ? '现在每次改动书稿、大纲或排期前都会先问你。' : '写章、改大纲、排日更等直接执行，不再逐一询问。',
+                onChange: (on) => savePrefs({ autonomy: on ? 'auto' : 'ask' }),
+              }),
+              e(AgentToggle, {
+                label: '允许联网搜索', checked: prefs.webAccess !== false, disabled: saving === 'prefs',
+                hint: '查资料、看同题材热门套路时会用到。', onChange: (on) => savePrefs({ webAccess: on }),
+              }),
+              e(AgentToggle, {
+                label: '允许操作电脑文件和命令', checked: prefs.computerAccess !== false, disabled: saving === 'prefs',
+                hint: '只限作品所在的工作目录。', onChange: (on) => savePrefs({ computerAccess: on }),
+              }),
+              e(AgentToggle, {
+                label: '发布到番茄前必须确认', checked: true, disabled: true,
+                hint: '为了安全，这一项始终开启。', onChange: () => {},
+              })),
+          };
+          return e('div', { className: 'cw-agent-dialog-backdrop' },
+            e('div', { className: 'cw-agent-dialog cw-agent-settings-page', role: 'dialog', 'aria-modal': true, 'aria-label': '设置', ref },
+              e('nav', { className: 'cw-agent-settings-nav', 'aria-label': '设置分类' },
+                e('h3', null, '设置'),
+                AGENT_SETTING_SECTIONS.map((item) => e('button', {
+                  key: item.id, type: 'button', 'aria-current': section === item.id ? 'page' : undefined,
+                  className: `cw-agent-settings-tab${section === item.id ? ' is-active' : ''}`,
+                  onClick: () => setSection(item.id),
+                }, item.label))),
+              e('div', { className: 'cw-agent-settings-body' },
+                e('div', { className: 'cw-agent-dialog-head' },
+                  e('h3', null, (AGENT_SETTING_SECTIONS.find((item) => item.id === section) || {}).label),
+                  e('button', { type: 'button', className: 'cw-agent-dialog-close', 'aria-label': '关闭', onClick: onClose }, '×')),
+                body[section]())));
+        }
+
         function AgentSettingsBar() {
           const toast = useToast();
           const [settings, setSettings] = React.useState(null);
           const [saving, setSaving] = React.useState(false);
-          const [adding, setAdding] = React.useState(false);
           const [team, setTeam] = React.useState(false);
-          const [pickedPreset, setPickedPreset] = React.useState('');
-          const sheetRef = React.useRef(null);
-          const closeSheet = React.useCallback(() => setAdding(false), []);
           const closeTeam = React.useCallback(() => setTeam(false), []);
-          useDismiss(sheetRef, adding, closeSheet);
           React.useEffect(() => {
             let alive = true;
             api('/v1/settings/agent').then((data) => { if (alive) setSettings(data); }).catch(() => {});
@@ -4448,23 +4533,19 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             e(AgentModelMenu, {
               models, value: agentModelKey(selected), disabled: saving, label: '对话模型',
               onSelect: (key) => { const [providerId, modelId] = key.split('::'); save({ providerId, modelId }); },
-              onAddProvider: hasPresets ? () => setAdding(true) : null,
+              onAddProvider: hasPresets ? () => setTeam('accounts') : null,
             }),
             e(AgentEffortControl, {
               efforts: selected.efforts, map: selected.effortMap, value: current.effort || 'auto', options: settings.effortOptions,
               disabled: saving, onChange: (effort) => save({ effort }),
             }),
-            (settings.subAgents || []).length ? e('button', {
-              type: 'button', className: 'cw-agent-team-button', onClick: () => setTeam(true),
-            }, '子智能体') : null,
-            adding ? e('div', { className: 'cw-agent-provider-sheet', role: 'dialog', 'aria-label': '接入模型厂商', ref: sheetRef },
-              e('div', { className: 'cw-agent-provider-head' },
-                e('strong', null, '接入模型'),
-                e('button', { type: 'button', className: 'cw-agent-dialog-close', 'aria-label': '关闭', onClick: closeSheet }, '×')),
-              e(AgentSubscriptions, { subscriptions: settings.subscriptions, onSettings: setSettings, onPickPreset: setPickedPreset }),
-              e('p', { className: 'cw-agent-dialog-lead' }, '或者选一个厂商，粘贴 API Key 即可；模型列表会自动读取。'),
-              e(AgentProviderForm, { providers: settings.providers || [], preset: pickedPreset, onSaved: (data) => { setSettings(data); } })) : null,
-            team ? e(AgentSubAgentsDialog, { settings, onChange: setSettings, onClose: closeTeam }) : null);
+            e('button', {
+              type: 'button', className: 'cw-agent-team-button', onClick: () => setTeam('team'),
+            }, '子智能体'),
+            e('button', {
+              type: 'button', className: 'cw-agent-settings-button', 'aria-label': '设置', onClick: () => setTeam('model'),
+            }, '设置'),
+            team ? e(AgentSettingsPage, { settings, onSettings: setSettings, onClose: closeTeam, initialSection: team }) : null);
         }
 
         function AgentApproval(props) {
