@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-PROTOCOLS = {'openai_compatible', 'dsh_local', 'dsh_channel'}
+PROTOCOLS = {'openai_compatible', 'dsh_local', 'dsh_channel', 'chatgpt_plan'}
 RETIRED_PROTOCOLS = {'ofm_standalone', 'free_pool'}
 
 
@@ -142,6 +142,12 @@ def save(config, identity, payload):
     if protocol in RETIRED_PROTOCOLS:
         raise ValueError('免费渠道功能已移出发行包，请改用自有 API 或 DSH 宿主模型')
     if protocol not in PROTOCOLS:raise ValueError('不支持的供应商协议')
+    if protocol=='chatgpt_plan':
+        # Billed to the author's ChatGPT plan: fixed official endpoint, the
+        # OAuth tokens live in chatgpt_auth.json, the key is only a marker.
+        from .chatgpt_login import API_BASE, PLAN_KEY
+        if url!=API_BASE:raise ValueError('ChatGPT 套餐只能使用 OpenAI 官方接口')
+        payload={**payload,'api_key':PLAN_KEY}
     if protocol in {'dsh_local','dsh_channel'}:
         from urllib.parse import urlsplit
         if urlsplit(url).hostname not in {'127.0.0.1', 'localhost', '::1'}:
@@ -195,6 +201,12 @@ def discover(config, identity):
     if not item.get('api_key'):raise ValueError('此供应商尚未保存密钥，不会借用环境或其他供应商凭据')
     if item.get('protocol') in RETIRED_PROTOCOLS:
         raise ValueError('免费渠道功能已移出发行包，请改用自有 API 或 DSH 宿主模型')
+    if item.get('protocol')=='chatgpt_plan':
+        from . import chatgpt_login
+        from .model_roles import config_path
+        models=chatgpt_login.list_models(config_path().parent)
+        item.update(models=models,last_check={'at':datetime.now(timezone.utc).isoformat(),'status':'models_read','count':len(models)})
+        return {'models':models,'count':len(models)}
     if item.get('protocol')=='dsh_channel':
         from . import free_channels
         from urllib.parse import urlsplit

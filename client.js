@@ -4146,9 +4146,10 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
         }
 
         function AgentProviderForm(props) {
-          const { providers, onSaved } = props;
+          const { providers, onSaved, preset: picked } = props;
           const toast = useToast();
-          const [presetId, setPresetId] = React.useState('');
+          const [presetId, setPresetId] = React.useState(picked || '');
+          React.useEffect(() => { if (picked) setPresetId(picked); }, [picked]);
           const [apiKey, setApiKey] = React.useState('');
           const [busy, setBusy] = React.useState(false);
           const preset = providers.find((p) => p.presetId === presetId) || null;
@@ -4248,7 +4249,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               onAddProvider ? e('button', {
                 type: 'button', className: 'cw-agent-model-add',
                 onClick: () => { setOpen(false); onAddProvider(); },
-              }, '＋ 接入模型厂商') : null) : null);
+              }, '＋ 接入模型或订阅登录') : null) : null);
         }
 
         /* Thinking control: a 深度思考 switch (only when the model can turn
@@ -4346,12 +4347,80 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 })))));
         }
 
+        /* Subscription sign-ins: ChatGPT (browser OAuth, billed to the plan)
+           and OpenCode Go (subscription key). */
+        function AgentSubscriptions(props) {
+          const { subscriptions, onSettings, onPickPreset } = props;
+          const toast = useToast();
+          const [login, setLogin] = React.useState(null);
+          const [busy, setBusy] = React.useState('');
+          React.useEffect(() => {
+            if (!login || login.status !== 'pending') return undefined;
+            const timer = setInterval(() => {
+              api(`/v1/settings/subscriptions/chatgpt/login/${encodeURIComponent(login.loginId)}`)
+                .then((view) => {
+                  if (view.status === 'pending') return;
+                  setLogin(view);
+                  if (view.status === 'success') {
+                    toast.push(view.planUsage ? `已用 ChatGPT 登录${view.email ? '：' + view.email : ''}` : '已登录，但这个账号没有允许在其他应用使用套餐额度', view.planUsage ? 'ok' : 'warn');
+                    if (view.settings) onSettings(view.settings);
+                  } else {
+                    toast.push(view.error || '登录没有完成', 'err');
+                  }
+                })
+                .catch((error) => { setLogin(null); toast.push(agentErrorText(error), 'err'); });
+            }, 1500);
+            return () => clearInterval(timer);
+          }, [login && login.loginId, login && login.status]);
+          const startChatGPT = () => {
+            setBusy('chatgpt');
+            api('/v1/settings/subscriptions/chatgpt/login', { method: 'POST', body: {} })
+              .then((view) => {
+                setLogin(view);
+                if (!view.browserOpened && view.authorizeUrl) window.open(view.authorizeUrl, '_blank', 'noopener');
+              })
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setBusy(''));
+          };
+          const logoutChatGPT = () => {
+            setBusy('chatgpt');
+            api('/v1/settings/subscriptions/chatgpt', { method: 'DELETE' })
+              .then((data) => { onSettings(data); toast.push('已退出 ChatGPT', 'ok'); })
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setBusy(''));
+          };
+          if (!subscriptions || !subscriptions.length) return null;
+          const waiting = login && login.status === 'pending';
+          return e('div', { className: 'cw-agent-subscriptions' },
+            e('div', { className: 'cw-agent-subscriptions-title' }, '订阅登录'),
+            e('ul', { className: 'cw-agent-subscription-list' }, subscriptions.map((sub) => e('li', {
+              key: sub.id, className: `cw-agent-subscription${sub.signedIn ? ' is-signed-in' : ''}`, 'data-subscription': sub.id,
+            },
+              e('div', { className: 'cw-agent-subscription-head' },
+                e('strong', { className: 'cw-agent-subscription-name' }, sub.name),
+                e('span', { className: 'cw-agent-subscription-state' },
+                  sub.signedIn ? (sub.account ? `已登录 · ${sub.account}` : '已接入') : '未登录')),
+              e('p', { className: 'cw-agent-subscription-note' },
+                sub.id === 'chatgpt' && sub.signedIn && !sub.planUsage ? '这个账号没有允许在其他应用使用套餐额度，重新登录时请勾选允许。' : sub.note),
+              sub.method === 'oauth'
+                ? (sub.signedIn
+                  ? e(Button, { size: 'sm', kind: 'ghost', busy: busy === sub.id, onClick: logoutChatGPT }, '退出登录')
+                  : e(Button, { size: 'sm', kind: 'primary', busy: busy === sub.id, disabled: waiting, onClick: startChatGPT },
+                    waiting ? '等待浏览器授权…' : `用 ${sub.name} 登录`))
+                : e(Button, { size: 'sm', kind: sub.signedIn ? 'ghost' : 'primary', onClick: () => onPickPreset(sub.presetId) },
+                  sub.signedIn ? '更新 Key' : '粘贴订阅 Key'),
+              waiting && sub.method === 'oauth' && login.authorizeUrl
+                ? e('a', { className: 'nh-link cw-agent-subscription-link', href: login.authorizeUrl, target: '_blank', rel: 'noreferrer' }, '浏览器没打开？点这里')
+                : null))));
+        }
+
         function AgentSettingsBar() {
           const toast = useToast();
           const [settings, setSettings] = React.useState(null);
           const [saving, setSaving] = React.useState(false);
           const [adding, setAdding] = React.useState(false);
           const [team, setTeam] = React.useState(false);
+          const [pickedPreset, setPickedPreset] = React.useState('');
           const sheetRef = React.useRef(null);
           const closeSheet = React.useCallback(() => setAdding(false), []);
           const closeTeam = React.useCallback(() => setTeam(false), []);
@@ -4387,10 +4456,11 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             }, '子智能体') : null,
             adding ? e('div', { className: 'cw-agent-provider-sheet', role: 'dialog', 'aria-label': '接入模型厂商', ref: sheetRef },
               e('div', { className: 'cw-agent-provider-head' },
-                e('strong', null, '接入模型厂商'),
+                e('strong', null, '接入模型'),
                 e('button', { type: 'button', className: 'cw-agent-dialog-close', 'aria-label': '关闭', onClick: closeSheet }, '×')),
-              e('p', { className: 'cw-agent-dialog-lead' }, '选一个厂商，粘贴 API Key 即可；模型列表会自动读取。'),
-              e(AgentProviderForm, { providers: settings.providers || [], onSaved: (data) => { setSettings(data); } })) : null,
+              e(AgentSubscriptions, { subscriptions: settings.subscriptions, onSettings: setSettings, onPickPreset: setPickedPreset }),
+              e('p', { className: 'cw-agent-dialog-lead' }, '或者选一个厂商，粘贴 API Key 即可；模型列表会自动读取。'),
+              e(AgentProviderForm, { providers: settings.providers || [], preset: pickedPreset, onSaved: (data) => { setSettings(data); } })) : null,
             team ? e(AgentSubAgentsDialog, { settings, onChange: setSettings, onClose: closeTeam }) : null);
         }
 

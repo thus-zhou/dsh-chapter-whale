@@ -190,6 +190,51 @@ def install(app, load, config_path, *, costs_db=None):
                 if role=='default':doc['default_binding']=copy.deepcopy(value);doc.update(providers.resolve(doc,value))
                 else:doc.setdefault('roles',{})[role]={**doc.get('roles',{}).get(role,{}),**copy.deepcopy(value),**providers.resolve(doc,value)}
         transaction(change);return listing()
+    # -- Sign in with ChatGPT (plan usage) ------------------------------
+    from integration import chatgpt_login
+
+    def _chatgpt_provider(doc):
+        return next((k for k,v in doc.get('providers',{}).items() if v.get('protocol')=='chatgpt_plan'),None)
+
+    def _ensure_chatgpt_provider():
+        """After a successful sign-in, register the plan as a provider with its models."""
+        def change(doc):
+            identity=_chatgpt_provider(doc)
+            if identity is None:
+                updated,identity=providers.save(doc,None,{'name':'ChatGPT 套餐','base_url':chatgpt_login.API_BASE,'protocol':'chatgpt_plan'})
+                doc.clear();doc.update(updated)
+            return identity
+        identity=transaction(change)
+        try:
+            models(identity)
+        except (ValueError,KeyError,RuntimeError,chatgpt_login.LoginError,chatgpt_login.LoginRequired):
+            pass
+        return identity
+
+    @app.get('/api/ai/chatgpt')
+    def chatgpt_status():
+        return {**chatgpt_login.status(config_path.parent),'providerId':_chatgpt_provider(load())}
+
+    @app.post('/api/ai/chatgpt/login')
+    def chatgpt_login_start(payload: dict | None = None):
+        view=chatgpt_login.start(config_path.parent,on_success=_ensure_chatgpt_provider)
+        if (payload or {}).get('open_browser',True):
+            try:
+                import webbrowser
+                view['browserOpened']=bool(webbrowser.open(view['authorizeUrl']))
+            except Exception:
+                view['browserOpened']=False
+        return view
+
+    @app.get('/api/ai/chatgpt/login/{login_id}')
+    def chatgpt_login_poll(login_id: str):
+        return chatgpt_login.poll(login_id)
+
+    @app.delete('/api/ai/chatgpt')
+    def chatgpt_logout():
+        chatgpt_login.logout(config_path.parent)
+        return chatgpt_status()
+
     @app.post('/api/ai/providers/dsh/import')
     def dsh(payload: dict | None = None):
         payload=payload or {}

@@ -227,15 +227,38 @@ class Application:
 
         offered = list((chosen or {}).get("efforts") or EFFORTS)
         sub_agents: List[Dict[str, Any]] = []
+        subscriptions: List[Dict[str, Any]] = []
         if engine is not None:
             try:
                 sub_agents = engine.sub_agents()["subAgents"]
             except Exception:  # noqa: BLE001 - sub-agent routing needs the engine
                 sub_agents = []
+            try:
+                subscriptions = engine.subscriptions()
+            except Exception:  # noqa: BLE001
+                subscriptions = []
         return {"models": models,
                 "current": {**current, "effort": effort, "effectiveEffort": closest_effort(effort, offered)},
                 "efforts": list(EFFORTS), "effortOptions": effort_options(),
-                "revision": config.get("revision", 0), "providers": providers, "subAgents": sub_agents}
+                "revision": config.get("revision", 0), "providers": providers, "subAgents": sub_agents,
+                "subscriptions": subscriptions}
+
+    def subscription_action(self, action: str, login_id: str = "") -> Dict[str, Any]:
+        engine = getattr(self, "engine", None)
+        if engine is None:
+            from cw_core.errors import CapabilityUnavailable
+            raise CapabilityUnavailable("subscription sign-in needs the writing engine")
+        if action == "start":
+            return engine.chatgpt_login_start()
+        if action == "poll":
+            view = engine.chatgpt_login_poll(login_id)
+            if view.get("status") == "success":
+                view["settings"] = self.agent_settings()
+            return view
+        if action == "logout":
+            engine.chatgpt_logout()
+            return self.agent_settings()
+        raise Invalid(f"unknown action {action}")
 
     def update_sub_agent(self, agent_id: str, **changes: Any) -> Dict[str, Any]:
         engine = getattr(self, "engine", None)

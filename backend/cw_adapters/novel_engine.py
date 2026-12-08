@@ -69,7 +69,12 @@ PROVIDER_PRESETS = (
     {"presetId": "gemini", "name": "Google Gemini",
      "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
      "keyUrl": "https://aistudio.google.com/apikey"},
+    # Subscription with an API key: OpenCode Go's OpenAI-format endpoint.
+    {"presetId": "opencode-go", "name": "OpenCode Go（订阅）", "kind": "subscription",
+     "baseUrl": "https://opencode.ai/inference/go/openai/v1", "keyUrl": "https://opencode.ai/auth",
+     "fallbackModels": ["deepseek-v4-pro", "kimi-k3", "glm-5.4", "qwen3.8-max", "minimax-m4"]},
 )
+
 def model_efforts(model_id: str, base_url: str = "") -> list:
     """Thinking levels this model really honours, in slider order ("auto" first).
 
@@ -194,6 +199,9 @@ class EngineClient:
     def put(self, path: str, body: Any = None) -> Any:
         return self.request("PUT", path, body)
 
+    def delete(self, path: str) -> Any:
+        return self.request("DELETE", path)
+
 
 def _error_detail(raw: bytes) -> str:
     try:
@@ -273,7 +281,8 @@ class NovelEngineTools:
     # -- model providers (author settings, not model tools) ---------------
     def providers_status(self) -> list:
         listing = self.client.get("/api/ai/providers") or {}
-        existing = {str(p.get("base_url") or "").rstrip("/"): p for p in listing.get("providers") or []}
+        existing = {str(p.get("base_url") or "").rstrip("/"): p for p in listing.get("providers") or []
+                    if p.get("protocol") not in ("chatgpt_plan",) + HIDDEN_PROTOCOLS}
         out = []
         for preset in PROVIDER_PRESETS:
             found = existing.get(preset["baseUrl"].rstrip("/"))
@@ -312,6 +321,34 @@ class NovelEngineTools:
             return {"providerId": provider_id, "models": fallback,
                     "warning": f"已保存，但在线读取模型列表失败：{exc.message}"}
         return {"providerId": provider_id, "models": (models or {}).get("models") or []}
+
+    # -- subscription sign-ins ---------------------------------------------
+    def subscriptions(self) -> list:
+        """Plan logins shown next to the API-key vendors."""
+        try:
+            chatgpt = self.client.get("/api/ai/chatgpt") or {}
+        except CwError:
+            chatgpt = {}
+        opencode = next((p for p in self.providers_status() if p["presetId"] == "opencode-go"), {})
+        return [
+            {"id": "chatgpt", "name": "ChatGPT", "method": "oauth", "available": True,
+             "signedIn": bool(chatgpt.get("signedIn")), "planUsage": bool(chatgpt.get("planUsage")),
+             "account": chatgpt.get("email") or chatgpt.get("name"), "providerId": chatgpt.get("providerId"),
+             "note": "用 ChatGPT Plus / Pro 套餐额度，不另外花钱；需在浏览器里登录并允许"},
+            {"id": "opencode", "name": "OpenCode Go", "method": "apiKey", "presetId": "opencode-go",
+             "available": True, "signedIn": bool(opencode.get("configured")),
+             "providerId": opencode.get("providerId"), "keyUrl": opencode.get("keyUrl"),
+             "note": "订阅后在 opencode.ai/auth 复制 Key 粘贴即可"},
+        ]
+
+    def chatgpt_login_start(self) -> Dict[str, Any]:
+        return self.client.post("/api/ai/chatgpt/login", {}) or {}
+
+    def chatgpt_login_poll(self, login_id: str) -> Dict[str, Any]:
+        return self.client.get(f"/api/ai/chatgpt/login/{urllib.parse.quote(str(login_id), safe='')}") or {}
+
+    def chatgpt_logout(self) -> Dict[str, Any]:
+        return self.client.delete("/api/ai/chatgpt") or {}
 
     # -- sub-agents (writing-engine roles A–E) ----------------------------
     def _model_catalog(self, listing: Dict[str, Any]) -> Dict[str, Any]:

@@ -272,6 +272,24 @@ def create_app(
         return application.update_sub_agent(agent_id, mode=body.mode, provider_id=body.providerId,
                                             model_id=body.modelId, effort=body.effort, option=body.option)
 
+    @app.post(PREFIX + "/settings/subscriptions/chatgpt/login")
+    def chatgpt_login(request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.subscription_action("start")
+
+    @app.get(PREFIX + "/settings/subscriptions/chatgpt/login/{login_id}")
+    def chatgpt_login_poll(login_id: str, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.subscription_action("poll", login_id)
+
+    @app.delete(PREFIX + "/settings/subscriptions/chatgpt")
+    def chatgpt_logout(request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.subscription_action("logout")
+
     @app.post(PREFIX + "/settings/providers")
     def configure_provider(body: ProviderKeyBody, request: Request):
         if not _authorized(request):

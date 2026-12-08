@@ -399,6 +399,8 @@ const WRITE_ROUTES = [
   'PUT /api/ai/bindings',
   'POST /api/ai/providers/migrate',
   'POST /api/ai/providers/dsh/import',
+  'POST /api/ai/chatgpt/login',
+  'DELETE /api/ai/chatgpt',
   'POST /api/ai/free-channels/scan',
   'POST /api/ai/free-channels/import',
   'PUT /api/settings',

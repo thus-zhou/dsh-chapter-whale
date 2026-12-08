@@ -108,8 +108,9 @@ def profile(model,base_url=''):
         return 'gemini',levels,_effort_field({'off':'none'})
     if name.startswith('gemini-') and not name.startswith(('gemini-1','gemini-2.0')):
         return 'gemini',('low','medium','high'),_effort_field({})
-    if name.startswith('gpt-5'):
-        dotted=name.startswith('gpt-5.')
+    major=name[4:].split('.')[0].split('-')[0] if name.startswith('gpt-') else ''
+    if major.isdigit() and int(major)>=5:
+        dotted=not name.startswith('gpt-5') or name.startswith('gpt-5.')
         levels=('off','low','medium','high','max') if dotted else ('off','low','medium','high')
         return 'openai',levels,_effort_field({'off':'none' if dotted else 'minimal','max':'xhigh'})
     if name[:2] in {'o1','o3','o4'} and (len(name)==2 or not name[2].isdigit()):
