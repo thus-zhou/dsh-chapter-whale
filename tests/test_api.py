@@ -314,6 +314,18 @@ class ApiTests(unittest.TestCase):
         again = self.client.post(f"/api/v1/questions/{question['questionId']}/answer", json={"delegate": True})
         self.assertEqual(409, again.status_code)
 
+    def test_task_limits_default_to_none_and_can_be_set_and_cleared(self):
+        prefs = self.client.get("/api/v1/settings/preferences").json()
+        self.assertIsNone(prefs["taskMaxMinutes"])
+        self.assertEqual({"maxSeconds": None, "maxModelCalls": None}, self.app._task_limits())
+        saved = self.client.put("/api/v1/settings/preferences", json={"taskMaxMinutes": 20, "taskMaxModelCalls": 50})
+        self.assertEqual(200, saved.status_code, saved.text)
+        self.assertEqual({"maxSeconds": 1200, "maxModelCalls": 50}, self.app._task_limits())
+        cleared = self.client.put("/api/v1/settings/preferences", json={"taskMaxMinutes": None})
+        self.assertIsNone(cleared.json()["taskMaxMinutes"])
+        self.assertEqual(50, cleared.json()["taskMaxModelCalls"])
+        self.assertEqual(422, self.client.put("/api/v1/settings/preferences", json={"taskMaxModelCalls": 2.5}).status_code)
+
     def test_snapshot_keeps_older_pending_approval(self):
         target = str(self.app._books[self.book_id].root / "pending.txt")
         self.app.loop.model = FakeModel([

@@ -31,11 +31,12 @@ class LoopLimits:
     max_rounds: int = 16
     max_calls: int = 32
     no_progress_limit: int = 2
-    # Per-task guard rails.  Hitting one pauses the task (it can be resumed)
-    # instead of failing it; a run's budget {"maxSeconds", "maxModelCalls"}
-    # overrides these.
-    max_seconds: float = 1800.0
-    max_model_calls: int = 60
+    # Optional per-task guard rails (None = no limit, the default).  Hitting
+    # one pauses the task (it can be resumed) instead of failing it.  The
+    # author's settings (loop.task_limits) and a run budget
+    # {"maxSeconds", "maxModelCalls"} override these.
+    max_seconds: Optional[float] = None
+    max_model_calls: Optional[int] = None
 
 
 class AgentLoop:
@@ -207,8 +208,14 @@ class AgentLoop:
         rounds = 0
         started_at = time.monotonic()
         budget = run.get("budget") or {}
-        max_seconds = float(budget.get("maxSeconds") or self.limits.max_seconds)
-        max_model_calls = int(budget.get("maxModelCalls") or self.limits.max_model_calls)
+        author_limits: Dict[str, Any] = {}
+        limits_source = getattr(self, "task_limits", None)
+        try:
+            author_limits = dict(limits_source() or {}) if callable(limits_source) else {}
+        except Exception:  # noqa: BLE001 - settings must never break a turn
+            author_limits = {}
+        max_seconds = budget.get("maxSeconds") or author_limits.get("maxSeconds") or self.limits.max_seconds
+        max_model_calls = budget.get("maxModelCalls") or author_limits.get("maxModelCalls") or self.limits.max_model_calls
         # Limits count from this execution, so "继续" gives a fresh allowance.
         steps_before = self._model_steps(run_id)
         try:
@@ -219,10 +226,10 @@ class AgentLoop:
                 if current["state"] == "paused":
                     return {"run": current, "events": [], "paused": True}
                 limit_note = None
-                if time.monotonic() - started_at > max_seconds:
-                    limit_note = f"这个任务已经连续跑了 {int(max_seconds // 60)} 分钟"
-                elif self._model_steps(run_id) - steps_before >= max_model_calls:
-                    limit_note = f"这个任务已经调用了 {max_model_calls} 次模型"
+                if max_seconds and time.monotonic() - started_at > float(max_seconds):
+                    limit_note = f"这个任务已经连续跑了 {int(float(max_seconds) // 60)} 分钟，到了你设的上限"
+                elif max_model_calls and self._model_steps(run_id) - steps_before >= int(max_model_calls):
+                    limit_note = f"这个任务已经调用了 {max_model_calls} 次模型，到了你设的上限"
                 if limit_note:
                     paused = self.store.transition(run_id, "paused")
                     self.journal.add_message(current["sessionId"], role="assistant",

@@ -4498,6 +4498,26 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               e(Button, { size: 'sm', kind: 'ghost', className: 'cw-agent-grant-revoke', busy: busy === g.grantId, disabled: Boolean(busy), onClick: () => revoke(g.grantId) }, '撤销')))));
         }
 
+        function AgentLimitRow(props) {
+          const { id, label, hint, unit, max, value, disabled, onSave } = props;
+          const initial = value ? String(value) : '';
+          const [draft, setDraft] = React.useState(initial);
+          React.useEffect(() => { setDraft(initial); }, [initial]);
+          const clean = draft.trim();
+          const valid = clean === '' || (/^\d+$/.test(clean) && Number(clean) >= 1 && Number(clean) <= max);
+          return e('div', { className: 'cw-agent-setting-row cw-agent-limit-row' },
+            e('div', { className: 'cw-agent-setting-text' },
+              e('label', { className: 'cw-agent-setting-label', htmlFor: id }, label),
+              e('div', { className: 'cw-agent-setting-hint' }, clean === '' ? `不限。${hint}` : hint)),
+            e('div', { className: 'cw-agent-budget-input' },
+              e('input', {
+                id, className: 'nh-input', inputMode: 'numeric', placeholder: '不限', value: draft,
+                'aria-invalid': !valid, disabled, onChange: (event) => setDraft(event.target.value),
+              }),
+              e('span', { 'aria-hidden': true }, unit),
+              e(Button, { size: 'sm', disabled: disabled || !valid || clean === initial, onClick: () => onSave(clean === '' ? null : Number(clean)) }, '保存')));
+        }
+
         function AgentSettingsPage(props) {
           const { settings, onSettings, onClose, initialSection } = props;
           const toast = useToast();
@@ -4589,6 +4609,16 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 hint: '为了安全，这一项始终开启。', onChange: () => {},
               }),
               e(AgentBudgetRow, { value: prefs.dailyBudgetCny, disabled: saving === 'prefs', onSave: (value) => savePrefs({ dailyBudgetCny: value }) }),
+              e(AgentLimitRow, {
+                id: 'cw-agent-task-minutes', label: '单个任务最长运行', unit: '分钟', max: 1440, value: prefs.taskMaxMinutes,
+                hint: '到了会自动暂停，做完的部分都保留，点“继续”接着做。', disabled: saving === 'prefs',
+                onSave: (value) => savePrefs({ taskMaxMinutes: value }),
+              }),
+              e(AgentLimitRow, {
+                id: 'cw-agent-task-calls', label: '单个任务最多调用模型', unit: '次', max: 10000, value: prefs.taskMaxModelCalls,
+                hint: '防止一件事花太多额度；到了会自动暂停，可以继续。', disabled: saving === 'prefs',
+                onSave: (value) => savePrefs({ taskMaxModelCalls: value }),
+              }),
               e(AgentGrants)),
           };
           return e('div', { className: 'cw-agent-dialog-backdrop' },

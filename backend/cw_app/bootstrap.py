@@ -140,7 +140,7 @@ class Application:
         self.loop = AgentLoop(model=self.model, tools=self.tools, policy=self.policy, journal=self.journal,
                               store=self.store, clock=self.clock, ledger=self.ledger,
                               router=self._route, services=self.services,
-                              limits=LoopLimits(max_rounds=16, max_calls=32),
+                              limits=LoopLimits(max_rounds=100_000, max_calls=100_000),
                               system_prompt=system_prompt)
         # Author preferences (settings page): standing instructions, autonomy
         # and tool switches, applied live to the policy and every turn.
@@ -149,6 +149,7 @@ class Application:
         self.policy.auto_allow = self._autopilot_with(base_allow) if base_allow is not None else None
         self.policy.deny_hook = self._preference_denies
         self.loop.author_instructions = lambda: self.preferences()["customInstructions"]
+        self.loop.task_limits = self._task_limits
         self._turn_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="chapterwhale-turn")
         # A new Application owns a freshly opened workspace: recover provider
         # attempts left by a previous process before any new reservation.
@@ -266,7 +267,7 @@ class Application:
 
     PREFERENCE_DEFAULTS = {"customInstructions": "", "autonomy": "auto", "webAccess": True,
                            "computerAccess": True, "confirmPublish": True, "askBeforeOverwrite": False,
-                           "workflow": "auto"}
+                           "workflow": "auto", "taskMaxMinutes": None, "taskMaxModelCalls": None}
     # Tools that replace author text (old text is kept as a version/backup).
     OVERWRITE_TOOLS = ("novel.write_outline", "novel.write_settings", "novel.restore_chapter")
 
@@ -284,7 +285,9 @@ class Application:
         raw = dict(patch or {})
         budget_given = "dailyBudgetCny" in raw
         budget = raw.pop("dailyBudgetCny", None)
-        patch = {k: v for k, v in raw.items() if v is not None}
+        # A task limit set to null/0 means "no limit" and must be storable.
+        cleared = {k: None for k in ("taskMaxMinutes", "taskMaxModelCalls") if k in raw and not raw[k]}
+        patch = {k: v for k, v in raw.items() if v is not None and k not in cleared}
         unknown = set(patch) - set(self.PREFERENCE_DEFAULTS)
         if unknown:
             raise Invalid(f"unknown preference {', '.join(sorted(unknown))}")
@@ -294,6 +297,10 @@ class Application:
             text = patch["customInstructions"]
             if not isinstance(text, str) or len(text) > 4000:
                 raise Invalid("自定义指令最多 4000 字")
+        for key, top in (("taskMaxMinutes", 24 * 60), ("taskMaxModelCalls", 10000)):
+            if key in patch and (type(patch[key]) is not int or not 1 <= patch[key] <= top):
+                raise Invalid(f"{key} must be a whole number between 1 and {top}, or empty for no limit")
+        patch.update(cleared)
         if "workflow" in patch and patch["workflow"] not in ("auto", "direct", "light", "standard", "full"):
             raise Invalid("workflow must be auto, direct, light, standard or full")
         if "autonomy" in patch and patch["autonomy"] not in ("auto", "ask"):
@@ -315,6 +322,11 @@ class Application:
         tmp.write_text(json.dumps(prefs, ensure_ascii=False, indent=1), encoding="utf-8")
         os.replace(tmp, self._preferences_path)
         return self.preferences_view()
+
+    def _task_limits(self) -> Dict[str, Any]:
+        prefs = self.preferences()
+        minutes, calls = prefs.get("taskMaxMinutes"), prefs.get("taskMaxModelCalls")
+        return {"maxSeconds": minutes * 60 if minutes else None, "maxModelCalls": calls or None}
 
     def preferences_view(self) -> Dict[str, Any]:
         """Preferences plus the engine-held spend cap, as the settings page shows them."""
