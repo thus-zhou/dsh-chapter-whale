@@ -2,7 +2,7 @@
 
 ## 0.8.5 候选分支（对话式 Agent v1 · 未发布）
 
-本分支在 0.8.0 基础上引入 `backend/cw_core|cw_domain|cw_adapters|cw_migrate|cw_app`、`contracts/v1`、`packages/workbench/dist` 与 `packages/host-dsh/dist`，并彻底移除了第三方 `our-free-model`（OFM）免费渠道产物与运行时，将其余受管文件（含 `deploy/macos/requirements-macos.txt`）全部纳入受管清单：`buildId = b659bd80619f22c9433d7f97d2b5562ca0324f7813a42b7c86d7acb4af0c6394`，`node scripts/check-release.mjs --local` 校验 1203 个文件（清单共 3456 项；跳过 2253 个缺席 runtime 项）。
+本分支在 0.8.0 基础上引入 `backend/cw_core|cw_domain|cw_adapters|cw_migrate|cw_app`、`contracts/v1`、`packages/workbench/dist` 与 `packages/host-dsh/dist`，并彻底移除了第三方 `our-free-model`（OFM）免费渠道产物与运行时，将其余受管文件（含 `deploy/macos/requirements-macos.txt`）全部纳入受管清单：`buildId = df4b70c11286faab08429001585d774cf92a5af38ce3a11b82f6814e3a8c6fc5`，`node scripts/check-release.mjs --local` 校验 1203 个文件（清单共 3456 项；跳过 2253 个缺席 runtime 项）。
 
 候选分支**未**创建 GitHub Release、未发布 npm，也未重建 Windows 轻量包运行时；安装包仍复用已发布的 v0.7.0 运行时。切换开关为 `CW_AGENT_V1=1`（后端挂载）与插件配置 `agentV1=true`（语义工具），关闭即回退旧入口。
 

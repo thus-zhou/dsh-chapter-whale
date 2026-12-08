@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-07T00:16:09Z",
+  "generatedAt": "2026-12-08T08:41:39Z",
   "phase": 5,
   "command": "PLAYWRIGHT_BROWSERS_PATH=<playwright cache> python tests/workbench/run.py",
   "viewport": {
@@ -8,7 +8,7 @@
   },
   "browser": {
     "version": "143.0.7499.4",
-    "executable": "/home/ubuntu/.cache/ms-playwright/chromium-1200/chrome-linux64/chrome"
+    "executable": null
   },
   "summary": {
     "total": 104,
@@ -22,7 +22,7 @@
       "expected": "产物不含作者数据、本机路径或密钥",
       "actual": "clean",
       "status": "PASS",
-      "details": "427819 bytes · clean"
+      "details": "431761 bytes · clean"
     },
     {
       "id": "bundle-exports",
@@ -35,14 +35,14 @@
     {
       "id": "node-unit-tests",
       "category": "unit",
-      "expected": "reducer、宿主通道与 HTTP 契约 25 项通过",
+      "expected": "reducer、宿主通道与 HTTP 契约测试实际执行且全部通过",
       "actual": {
-        "passed": 25,
+        "passed": 29,
         "failed": 0,
         "exit": 0
       },
       "status": "PASS",
-      "details": "pass 25 · fail 0 · exit 0"
+      "details": "pass 29 · fail 0 · exit 0"
     },
     {
       "id": "layout-320",
@@ -69,11 +69,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 6,
+        "tested": 7,
         "failures": []
       },
       "status": "PASS",
-      "details": "6 个按钮"
+      "details": "7 个按钮"
     },
     {
       "id": "hit-bottom-320",
@@ -608,11 +608,11 @@
       "category": "layout",
       "expected": "双栏 chat>=360 canvas>=420",
       "actual": {
-        "chat": 398,
-        "canvas": 519
+        "chat": 413,
+        "canvas": 521
       },
       "status": "PASS",
-      "details": "chat 398 · canvas 519"
+      "details": "chat 413 · canvas 521"
     },
     {
       "id": "hit-top-960",
@@ -654,11 +654,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 9,
+        "tested": 11,
         "failures": []
       },
       "status": "PASS",
-      "details": "9 个按钮"
+      "details": "11 个按钮"
     },
     {
       "id": "canvas-close-960",
@@ -696,11 +696,11 @@
       "category": "layout",
       "expected": "双栏 chat>=360 canvas>=420",
       "actual": {
-        "chat": 539,
-        "canvas": 698
+        "chat": 553,
+        "canvas": 701
       },
       "status": "PASS",
-      "details": "chat 539 · canvas 698"
+      "details": "chat 553 · canvas 701"
     },
     {
       "id": "hit-top-1280",
@@ -742,11 +742,11 @@
       "category": "hit-test",
       "expected": "每个可见按钮中心命中自身或后代",
       "actual": {
-        "tested": 9,
+        "tested": 11,
         "failures": []
       },
       "status": "PASS",
-      "details": "9 个按钮"
+      "details": "11 个按钮"
     },
     {
       "id": "canvas-close-1280",
@@ -764,12 +764,12 @@
       "category": "settings",
       "expected": "弹层适配面板宽度且无横向溢出",
       "actual": {
-        "width": 294,
-        "scroll": 292,
-        "client": 292
+        "width": 311,
+        "scroll": 309,
+        "client": 309
       },
       "status": "PASS",
-      "details": "dialog 294px · 292/292"
+      "details": "dialog 311px · 309/309"
     },
     {
       "id": "hit-settings-320",
@@ -787,12 +787,12 @@
       "category": "settings",
       "expected": "弹层适配面板宽度且无横向溢出",
       "actual": {
-        "width": 598,
-        "scroll": 596,
-        "client": 596
+        "width": 650,
+        "scroll": 648,
+        "client": 648
       },
       "status": "PASS",
-      "details": "dialog 598px · 596/596"
+      "details": "dialog 650px · 648/648"
     },
     {
       "id": "hit-settings-960",
@@ -1148,15 +1148,15 @@
         "rootClient": 620,
         "bodyScroll": 620,
         "bodyClient": 620,
-        "headerScroll": 594,
-        "headerClient": 594,
+        "headerScroll": 570,
+        "headerClient": 570,
         "box": {
           "width": 620,
           "height": 720
         }
       },
       "status": "PASS",
-      "details": "root 620/620 · header 594/594"
+      "details": "root 620/620 · header 570/570"
     },
     {
       "id": "zoom-200-proxy",
@@ -1178,22 +1178,22 @@
       "category": "accessibility",
       "expected": "浅色 muted 对比度 >= 4.5:1",
       "actual": {
-        "var": "rgba(51, 60, 76, 0.86)",
-        "ratio": 5.07
+        "var": "rgba(50, 47, 41, 0.90)",
+        "ratio": 6.62
       },
       "status": "PASS",
-      "details": "rgba(51, 60, 76, 0.86) · 5.07:1"
+      "details": "rgba(50, 47, 41, 0.90) · 6.62:1"
     },
     {
       "id": "muted-contrast-frost",
       "category": "accessibility",
       "expected": "浅色 muted 对比度 >= 4.5:1",
       "actual": {
-        "var": "rgba(56, 68, 88, 0.88)",
-        "ratio": 4.76
+        "var": "rgba(50, 47, 41, 0.90)",
+        "ratio": 6.62
       },
       "status": "PASS",
-      "details": "rgba(56, 68, 88, 0.88) · 4.76:1"
+      "details": "rgba(50, 47, 41, 0.90) · 6.62:1"
     },
     {
       "id": "book-switch-dirty-confirm",
@@ -1306,26 +1306,26 @@
     }
   ],
   "screenshots": [
-    "tests/workbench/artifacts/screens/layout-320.png",
-    "tests/workbench/artifacts/screens/canvas-320.png",
-    "tests/workbench/artifacts/screens/layout-360.png",
-    "tests/workbench/artifacts/screens/canvas-360.png",
-    "tests/workbench/artifacts/screens/layout-420.png",
-    "tests/workbench/artifacts/screens/canvas-420.png",
-    "tests/workbench/artifacts/screens/layout-599.png",
-    "tests/workbench/artifacts/screens/canvas-599.png",
-    "tests/workbench/artifacts/screens/layout-600.png",
-    "tests/workbench/artifacts/screens/canvas-600.png",
-    "tests/workbench/artifacts/screens/layout-620.png",
-    "tests/workbench/artifacts/screens/canvas-620.png",
-    "tests/workbench/artifacts/screens/layout-959.png",
-    "tests/workbench/artifacts/screens/canvas-959.png",
-    "tests/workbench/artifacts/screens/layout-960.png",
-    "tests/workbench/artifacts/screens/canvas-960.png",
-    "tests/workbench/artifacts/screens/layout-1280.png",
-    "tests/workbench/artifacts/screens/canvas-1280.png",
-    "tests/workbench/artifacts/screens/settings-320.png",
-    "tests/workbench/artifacts/screens/settings-960.png",
+    "tests\\workbench\\artifacts\\screens\\layout-320.png",
+    "tests\\workbench\\artifacts\\screens\\canvas-320.png",
+    "tests\\workbench\\artifacts\\screens\\layout-360.png",
+    "tests\\workbench\\artifacts\\screens\\canvas-360.png",
+    "tests\\workbench\\artifacts\\screens\\layout-420.png",
+    "tests\\workbench\\artifacts\\screens\\canvas-420.png",
+    "tests\\workbench\\artifacts\\screens\\layout-599.png",
+    "tests\\workbench\\artifacts\\screens\\canvas-599.png",
+    "tests\\workbench\\artifacts\\screens\\layout-600.png",
+    "tests\\workbench\\artifacts\\screens\\canvas-600.png",
+    "tests\\workbench\\artifacts\\screens\\layout-620.png",
+    "tests\\workbench\\artifacts\\screens\\canvas-620.png",
+    "tests\\workbench\\artifacts\\screens\\layout-959.png",
+    "tests\\workbench\\artifacts\\screens\\canvas-959.png",
+    "tests\\workbench\\artifacts\\screens\\layout-960.png",
+    "tests\\workbench\\artifacts\\screens\\canvas-960.png",
+    "tests\\workbench\\artifacts\\screens\\layout-1280.png",
+    "tests\\workbench\\artifacts\\screens\\canvas-1280.png",
+    "tests\\workbench\\artifacts\\screens\\settings-320.png",
+    "tests\\workbench\\artifacts\\screens\\settings-960.png",
     "tests/workbench/artifacts/screens/settings-price-receipt.png",
     "tests/workbench/artifacts/screens/draft-isolation.png",
     "tests/workbench/artifacts/screens/approval-resolved.png",
@@ -1334,18 +1334,18 @@
     "tests/workbench/artifacts/screens/zoom-200-proxy.png"
   ],
   "build": {
-    "workbenchJs": "packages/workbench/dist/workbench.js",
-    "workbenchJsBytes": 427819,
-    "workbenchCss": "packages/workbench/dist/workbench.css",
-    "workbenchCssBytes": 36278,
+    "workbenchJs": "packages\\workbench\\dist\\workbench.js",
+    "workbenchJsBytes": 431761,
+    "workbenchCss": "packages\\workbench\\dist\\workbench.css",
+    "workbenchCssBytes": 35860,
     "hygiene": "clean"
   },
   "nodeTests": {
     "command": "node --test tests/workbench/node/core.test.mjs tests/workbench/node/host-dsh.test.mjs tests/workbench/node/http-contract.test.mjs",
     "exitCode": 0,
-    "passed": 25,
+    "passed": 29,
     "failed": 0,
-    "outputTail": "✔ 乐观消息在 ack 与事件重放后只保留一条 (3.048074ms)\n✔ 旧书/旧代次的异步结果被拒收 (0.274575ms)\n✔ 事件 seq 单调，重放不重复追加卡片 (0.395233ms)\n✔ 草稿按 bookId 隔离，切书不丢另一本 (0.422423ms)\n✔ 画布固定或未保存时自动打开只进入待查看 (0.552878ms)\n✔ 另一本书的画布目标不会在当前书打开 (0.385304ms)\n✔ 切书清空上一本的授权与成本，SNAPSHOT 容忍缺省集合 (1.007843ms)\n✔ 布局测量只按容器宽度切换三档 (0.354225ms)\n✔ SNAPSHOT 恢复 pending approval 并把它挂到消息卡片 (0.427633ms)\n✔ 审批挑战签发后只能消费一次 (2.430134ms)\n✔ 策略版本变化与过期都返回 stale_approval (0.288442ms)\n✔ 模型路径永远不能提交审批决定 (0.321294ms)\n✔ 同一元素重复挂载只创建一套根，引用计数归零才卸载 (0.33574ms)\n✔ Cordis effect 释放时只卸载一次 (0.322816ms)\n✔ DshTransport 以 nonce + X-Author-Channel 提交审批，失败不烧挑战 (36.491481ms)\n✔ 宿主收到 approval.requested 时自动签发挑战 (12.253522ms)\n✔ GET /books 解包 {books: []} 并拒绝非数组 (43.237128ms)\n✔ tokenProvider 为空时自动取 auth/session；取不到给出明确 403 (13.096275ms)\n✔ 真实 snapshot {session,asOfSeq,messages} 展平后驱动 SNAPSHOT 就绪 (27.703817ms)\n✔ bootstrap 遇到非数组 books 显示 contract_mismatch 而不是卡在 loading (5.851199ms)\n✔ SSE 正常结束后带 last seq 指数退避重连，取消后停止 (100.502109ms)\n✔ costs 使用服务端 fromUtc/toUtc 参数并归一化真实报表 (4.091284ms)\n✔ 价目保存发送数字 expectedRev 并归一化真实回执 (5.945876ms)\n✔ legacyLinks 只接受本地/相对入口 (0.572214ms)\n✔ 采纳建议不清空作者未发送的输入框草稿 (3.78626ms)\nℹ tests 25\nℹ suites 0\nℹ pass 25\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 347.301342"
+    "outputTail": "✔ 乐观消息在 ack 与事件重放后只保留一条 (6.0305ms)\n✔ 旧书/旧代次的异步结果被拒收 (0.3561ms)\n✔ 事件 seq 单调，重放不重复追加卡片 (0.5516ms)\n✔ 草稿按 bookId 隔离，切书不丢另一本 (0.3613ms)\n✔ 画布固定或未保存时自动打开只进入待查看 (0.5543ms)\n✔ 另一本书的画布目标不会在当前书打开 (0.401ms)\n✔ 切书清空上一本的授权与成本，SNAPSHOT 容忍缺省集合 (1.1193ms)\n✔ 布局测量只按容器宽度切换三档 (0.4172ms)\n✔ SNAPSHOT 恢复 pending approval 并把它挂到消息卡片 (0.5406ms)\n✔ 审批挑战签发后只能消费一次 (3.5686ms)\n✔ 策略版本变化与过期都返回 stale_approval (0.4451ms)\n✔ 模型路径永远不能提交审批决定 (1.0725ms)\n✔ 同一元素重复挂载只创建一套根，引用计数归零才卸载 (0.4252ms)\n✔ Cordis effect 释放时只卸载一次 (0.3415ms)\n✔ DshTransport 以 nonce + X-Author-Channel 提交审批，失败不烧挑战 (50.0132ms)\n✔ 宿主收到 approval.requested 时自动签发挑战 (14.1352ms)\n✔ GET /books 解包 {books: []} 并拒绝非数组 (61.4339ms)\n✔ tokenProvider 为空时自动取 auth/session；取不到给出明确 403 (31.7337ms)\n✔ 真实 snapshot {session,asOfSeq,messages} 展平后驱动 SNAPSHOT 就绪 (56.8128ms)\n✔ bootstrap 遇到非数组 books 显示 contract_mismatch 而不是卡在 loading (8.3039ms)\n✔ SSE 正常结束后带 last seq 指数退避重连，取消后停止 (146.0245ms)\n✔ costs 使用服务端 fromUtc/toUtc 参数并归一化真实报表 (5.5434ms)\n✔ 价目保存发送数字 expectedRev 并归一化真实回执 (6.4175ms)\n✔ legacyLinks 只接受本地/相对入口 (0.5095ms)\n✔ 采纳建议不清空作者未发送的输入框草稿 (3.5998ms)\n✔ 成本报表展开完整 totals，且不会把分页 groups 当作总额 (4.1458ms)\n✔ truncated 旧成本响应缺少完整 totals 时明确失败 (2.8211ms)\n✔ HTTP 请求超时主动 abort，不会永久 pending (22.9153ms)\n✔ loadGrants 对服务端跨书结果做防御性过滤 (0.8264ms)\nℹ tests 29\nℹ suites 0\nℹ pass 29\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 492.8248"
   },
   "consoleErrors": []
 }

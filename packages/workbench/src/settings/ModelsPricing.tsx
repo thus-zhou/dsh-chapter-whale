@@ -73,46 +73,56 @@ function PriceRow({
         save();
       }}
     >
-      <div className="wb-price-ident">
-        <strong>{providerLabel}</strong>
-        <span className="wb-muted wb-small">{modelLabel}</span>
-        <code>{modelId}</code>
+      <div className="wb-price-head">
+        <div className="wb-price-ident">
+          <strong>{providerLabel}</strong>
+          <span className="wb-muted wb-small">{modelLabel}</span>
+        </div>
+        <code className="wb-price-model-code">{modelId}</code>
       </div>
-      <label>
-        <span>币种</span>
-        <select value={currency} onChange={(event) => setCurrency(event.target.value as Currency)} data-field="currency">
-          <option value="CNY">CNY</option>
-          <option value="USD">USD</option>
-        </select>
-      </label>
-      <label>
-        <span>输入 / 百万</span>
-        <input inputMode="decimal" value={input} onChange={(event) => setInput(event.target.value)} data-field="input" />
-      </label>
-      <label>
-        <span>输出 / 百万</span>
-        <input inputMode="decimal" value={output} onChange={(event) => setOutput(event.target.value)} data-field="output" />
-      </label>
-      <label>
-        <span>缓存读</span>
-        <input inputMode="decimal" value={cacheRead} onChange={(event) => setCacheRead(event.target.value)} data-field="cacheRead" />
-      </label>
-      <label>
-        <span>缓存写</span>
-        <input inputMode="decimal" value={cacheWrite} onChange={(event) => setCacheWrite(event.target.value)} data-field="cacheWrite" />
-      </label>
-      <label>
-        <span>推理</span>
-        <input inputMode="decimal" value={reasoning} onChange={(event) => setReasoning(event.target.value)} data-field="reasoning" />
-      </label>
-      <label>
-        <span>生效日期</span>
-        <input type="date" value={effective} onChange={(event) => setEffective(event.target.value)} data-field="effectiveFrom" />
-      </label>
-      <button type="submit" className="wb-btn wb-btn-small wb-btn-primary" data-action="save-price" disabled={saving}>
-        保存价目
-      </button>
-      {localError ? <p className="wb-error-text wb-small">{localError}</p> : null}
+      <div className="wb-price-grid">
+        <label className="wb-price-field">
+          <span>币种</span>
+          <select value={currency} onChange={(event) => setCurrency(event.target.value as Currency)} data-field="currency">
+            <option value="CNY">CNY</option>
+            <option value="USD">USD</option>
+          </select>
+        </label>
+        <label className="wb-price-field">
+          <span>输入 / 百万</span>
+          <input inputMode="decimal" placeholder="例如 2.0" value={input} onChange={(event) => setInput(event.target.value)} data-field="input" />
+        </label>
+        <label className="wb-price-field">
+          <span>输出 / 百万</span>
+          <input inputMode="decimal" placeholder="例如 8.0" value={output} onChange={(event) => setOutput(event.target.value)} data-field="output" />
+        </label>
+        <label className="wb-price-field">
+          <span>缓存读</span>
+          <input inputMode="decimal" placeholder="留空表示未知" value={cacheRead} onChange={(event) => setCacheRead(event.target.value)} data-field="cacheRead" />
+        </label>
+        <label className="wb-price-field">
+          <span>缓存写</span>
+          <input inputMode="decimal" placeholder="留空表示未知" value={cacheWrite} onChange={(event) => setCacheWrite(event.target.value)} data-field="cacheWrite" />
+        </label>
+        <label className="wb-price-field">
+          <span>推理</span>
+          <input inputMode="decimal" placeholder="留空表示未知" value={reasoning} onChange={(event) => setReasoning(event.target.value)} data-field="reasoning" />
+        </label>
+        <label className="wb-price-field wb-price-field-date">
+          <span>生效日期</span>
+          <input type="date" value={effective} onChange={(event) => setEffective(event.target.value)} data-field="effectiveFrom" />
+        </label>
+      </div>
+      <div className="wb-price-foot">
+        {localError ? (
+          <p className="wb-error-text wb-small">{localError}</p>
+        ) : (
+          <span className="wb-muted wb-small">单位：元 / 美元每百万 Token</span>
+        )}
+        <button type="submit" className="wb-btn wb-btn-small wb-btn-primary" data-action="save-price" disabled={saving}>
+          保存价目
+        </button>
+      </div>
     </form>
   );
 }

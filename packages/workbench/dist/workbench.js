@@ -9285,44 +9285,50 @@ function PriceRow({
         save();
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "wb-price-ident", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("strong", { children: providerLabel }),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "wb-muted wb-small", children: modelLabel }),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("code", { children: modelId })
+        /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "wb-price-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "wb-price-ident", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("strong", { children: providerLabel }),
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "wb-muted wb-small", children: modelLabel })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("code", { className: "wb-price-model-code", children: modelId })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("label", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "币种" }),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("select", { value: currency, onChange: (event) => setCurrency(event.target.value), "data-field": "currency", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("option", { value: "CNY", children: "CNY" }),
-            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("option", { value: "USD", children: "USD" })
+        /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "wb-price-grid", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("label", { className: "wb-price-field", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "币种" }),
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("select", { value: currency, onChange: (event) => setCurrency(event.target.value), "data-field": "currency", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("option", { value: "CNY", children: "CNY" }),
+              /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("option", { value: "USD", children: "USD" })
+            ] })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("label", { className: "wb-price-field", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "输入 / 百万" }),
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("input", { inputMode: "decimal", placeholder: "例如 2.0", value: input, onChange: (event) => setInput(event.target.value), "data-field": "input" })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("label", { className: "wb-price-field", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "输出 / 百万" }),
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("input", { inputMode: "decimal", placeholder: "例如 8.0", value: output, onChange: (event) => setOutput(event.target.value), "data-field": "output" })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("label", { className: "wb-price-field", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "缓存读" }),
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("input", { inputMode: "decimal", placeholder: "留空表示未知", value: cacheRead, onChange: (event) => setCacheRead(event.target.value), "data-field": "cacheRead" })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("label", { className: "wb-price-field", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "缓存写" }),
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("input", { inputMode: "decimal", placeholder: "留空表示未知", value: cacheWrite, onChange: (event) => setCacheWrite(event.target.value), "data-field": "cacheWrite" })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("label", { className: "wb-price-field", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "推理" }),
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("input", { inputMode: "decimal", placeholder: "留空表示未知", value: reasoning, onChange: (event) => setReasoning(event.target.value), "data-field": "reasoning" })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("label", { className: "wb-price-field wb-price-field-date", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "生效日期" }),
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("input", { type: "date", value: effective, onChange: (event) => setEffective(event.target.value), "data-field": "effectiveFrom" })
           ] })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("label", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "输入 / 百万" }),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("input", { inputMode: "decimal", value: input, onChange: (event) => setInput(event.target.value), "data-field": "input" })
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("label", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "输出 / 百万" }),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("input", { inputMode: "decimal", value: output, onChange: (event) => setOutput(event.target.value), "data-field": "output" })
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("label", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "缓存读" }),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("input", { inputMode: "decimal", value: cacheRead, onChange: (event) => setCacheRead(event.target.value), "data-field": "cacheRead" })
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("label", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "缓存写" }),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("input", { inputMode: "decimal", value: cacheWrite, onChange: (event) => setCacheWrite(event.target.value), "data-field": "cacheWrite" })
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("label", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "推理" }),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("input", { inputMode: "decimal", value: reasoning, onChange: (event) => setReasoning(event.target.value), "data-field": "reasoning" })
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("label", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "生效日期" }),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("input", { type: "date", value: effective, onChange: (event) => setEffective(event.target.value), "data-field": "effectiveFrom" })
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("button", { type: "submit", className: "wb-btn wb-btn-small wb-btn-primary", "data-action": "save-price", disabled: saving, children: "保存价目" }),
-        localError ? /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("p", { className: "wb-error-text wb-small", children: localError }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "wb-price-foot", children: [
+          localError ? /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("p", { className: "wb-error-text wb-small", children: localError }) : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "wb-muted wb-small", children: "单位：元 / 美元每百万 Token" }),
+          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("button", { type: "submit", className: "wb-btn wb-btn-small wb-btn-primary", "data-action": "save-price", disabled: saving, children: "保存价目" })
+        ] })
       ]
     }
   );
