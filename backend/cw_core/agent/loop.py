@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -30,6 +31,11 @@ class LoopLimits:
     max_rounds: int = 16
     max_calls: int = 32
     no_progress_limit: int = 2
+    # Per-task guard rails.  Hitting one pauses the task (it can be resumed)
+    # instead of failing it; a run's budget {"maxSeconds", "maxModelCalls"}
+    # overrides these.
+    max_seconds: float = 1800.0
+    max_model_calls: int = 60
 
 
 class AgentLoop:
@@ -199,6 +205,12 @@ class AgentLoop:
         no_progress = 0
         last_signature: Optional[str] = None
         rounds = 0
+        started_at = time.monotonic()
+        budget = run.get("budget") or {}
+        max_seconds = float(budget.get("maxSeconds") or self.limits.max_seconds)
+        max_model_calls = int(budget.get("maxModelCalls") or self.limits.max_model_calls)
+        # Limits count from this execution, so "继续" gives a fresh allowance.
+        steps_before = self._model_steps(run_id)
         try:
             while rounds < self.limits.max_rounds:
                 current = self.store.run(run_id)
@@ -206,6 +218,18 @@ class AgentLoop:
                     return self._finish(run_id, "cancelled", "已取消", messages, fence)
                 if current["state"] == "paused":
                     return {"run": current, "events": [], "paused": True}
+                limit_note = None
+                if time.monotonic() - started_at > max_seconds:
+                    limit_note = f"这个任务已经连续跑了 {int(max_seconds // 60)} 分钟"
+                elif self._model_steps(run_id) - steps_before >= max_model_calls:
+                    limit_note = f"这个任务已经调用了 {max_model_calls} 次模型"
+                if limit_note:
+                    paused = self.store.transition(run_id, "paused")
+                    self.journal.add_message(current["sessionId"], role="assistant",
+                                             text=f"{limit_note}，先暂停在这里，做完的部分都保留着。点“继续”我就接着做。")
+                    self.journal.append("run.paused", {"runId": run_id, "reason": "limit"},
+                                        session_id=current["sessionId"], book_id=current["bookId"])
+                    return {"run": paused, "events": [], "paused": True, "limit": True}
                 if current["amendment"] and not current["amendment"].get("consumed"):
                     messages.append(
                         {"role": "user", "content": f"作者改令：{current['amendment']['text']}。旧计划尚未执行的步骤作废。"}
@@ -466,6 +490,12 @@ class AgentLoop:
             self.store.release_lease(run_id, owner)
             self.current_fence.pop(run_id, None)
             self.cancel_tokens.pop(run_id, None)
+
+    def _model_steps(self, run_id: str) -> int:
+        try:
+            return int(self.store.db.scalar("SELECT COUNT(*) FROM steps WHERE run_id=? AND kind='model'", (run_id,)) or 0)
+        except Exception:  # noqa: BLE001
+            return 0
 
     @staticmethod
     def _call_line(call: Dict[str, Any], prefix: str = "") -> str:

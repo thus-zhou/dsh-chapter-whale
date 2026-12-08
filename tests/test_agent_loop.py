@@ -150,6 +150,29 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(1, len(tools))
         self.assertEqual(call_id, tools[0]["tool_call_id"])
 
+    def test_task_limit_pauses_and_resume_gets_a_fresh_allowance(self):
+        from cw_core.agent.loop import LoopLimits
+
+        target = self.book_dir / "limit.txt"
+        target.write_text("x", encoding="utf-8")
+        loop = self._loop([
+            {"toolCalls": [{"name": "fs.read", "args": {"path": str(target)}}]},
+            {"toolCalls": [{"name": "fs.read", "args": {"path": str(target), "maxChars": 10}}]},
+            {"text": "完成"},
+        ])
+        loop.limits = LoopLimits(max_model_calls=1)
+        started = self._start(loop, text="读文件", cid="cm_limit")
+        run_id = started["run"]["runId"]
+        result = loop.execute(run_id, user_text="读文件", scope=self.scope)
+        self.assertTrue(result.get("limit"))
+        self.assertEqual("paused", self.store.run(run_id)["state"])
+        texts = [m["text"] for m in self.journal.messages(self.session["sessionId"])]
+        self.assertTrue(any("先暂停" in t for t in texts))
+        self.store.transition(run_id, "queued")
+        loop.limits = LoopLimits(max_model_calls=5)
+        result = loop.execute(run_id, user_text="读文件", scope=self.scope)
+        self.assertEqual("completed", result["run"]["state"])
+
     def test_thinking_reasoning_goes_back_with_tool_call_turn(self):
         # DeepSeek with thinking on answers HTTP 400 when the reasoning of a
         # tool-call turn is not sent back on the next call.

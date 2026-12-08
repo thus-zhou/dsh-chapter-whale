@@ -272,6 +272,40 @@ class GatewayPortTests(unittest.TestCase):
         self.assertGreaterEqual(len(made), 3)
 
 
+class FailoverTests(unittest.TestCase):
+    def test_backup_model_answers_when_the_main_one_fails(self):
+        from cw_core.ports.model import Binding, ModelRequest
+        from manager.agent_v1 import GatewayModelPort
+
+        seen = []
+
+        class Gateway:
+            config = {"providers": {"ds": {"models": ["deepseek-flash"]}, "km": {"models": ["kimi-k3"]}},
+                      "default_binding": {"provider_id": "ds", "model_id": "deepseek-flash",
+                                          "fallbacks": [{"provider_id": "km", "model_id": "kimi-k3"}]}}
+
+            def invoke_sync(self, role, messages, **kwargs):
+                seen.append(kwargs.get("override_binding"))
+                if len(seen) == 1:
+                    raise RuntimeError("AI API returned HTTP 503")
+                return {"content": "备选答了", "tool_calls": [], "usage": None}
+
+        port = GatewayModelPort(lambda: Gateway())
+        request = ModelRequest(binding=Binding("dsh-gateway", "author-default"),
+                               messages=[{"role": "user", "content": "hi"}], logical_call_id="lc1")
+        events = list(port.stream(request))
+        self.assertEqual(events[0].text, "备选答了")
+        self.assertEqual(seen, [None, {"provider_id": "km", "model_id": "kimi-k3"}])
+
+        class Broken(Gateway):
+            def invoke_sync(self, role, messages, **kwargs):
+                raise RuntimeError("down")
+
+        events = list(GatewayModelPort(lambda: Broken()).stream(request))
+        self.assertEqual(events[-1].type, "error")
+        self.assertIn("备选模型也失败", events[-1].error)
+
+
 class ThinkingLevelTests(unittest.TestCase):
     def test_levels_follow_what_each_provider_really_accepts(self):
         from integration import reasoning

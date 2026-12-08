@@ -127,17 +127,40 @@ class GatewayModelPort:
             "metadata": dict(request.metadata or {}),
             "external_ledger_owner": request.attempt_id or op_id,
         }
-        if override is not None:
-            params["override_binding"] = override
-        try:
-            if request.tools:
-                response = gateway.invoke_with_tools_sync(
-                    self.role, request.messages, tools=request.tools, **params)
-            else:
-                response = gateway.invoke_sync(self.role, request.messages, return_response=True, **params)
-        except Exception as exc:  # noqa: BLE001 - mapped to a typed event
-            yield ModelEvent("error", error=str(exc))
-            return
+        # Failover: the author's backup models (default_binding.fallbacks) are
+        # tried in order when the chosen model fails before answering.  Budget
+        # stops and cancellation never fail over.
+        default = (config.get("default_binding") or {}) if isinstance(config, dict) else {}
+        candidates = [override]
+        for item in default.get("fallbacks") or []:
+            if isinstance(item, dict) and item.get("provider_id") in providers and item.get("model_id"):
+                backup = {"provider_id": item["provider_id"], "model_id": item["model_id"]}
+                if backup != override and backup not in candidates:
+                    candidates.append(backup)
+        failures = []
+        response = None
+        for index, candidate in enumerate(candidates):
+            attempt = dict(params)
+            if candidate is not None:
+                attempt["override_binding"] = candidate
+            if index:
+                attempt["op_id"] = f"{op_id}:fb{index}"
+            try:
+                if request.tools:
+                    response = gateway.invoke_with_tools_sync(
+                        self.role, request.messages, tools=request.tools, **attempt)
+                else:
+                    response = gateway.invoke_sync(self.role, request.messages, return_response=True, **attempt)
+                break
+            except Exception as exc:  # noqa: BLE001 - mapped to a typed event
+                failures.append(str(exc))
+                stop = type(exc).__name__ in ("BudgetExceeded", "PolicyDenied") or \
+                    (cancel is not None and cancel.cancelled)
+                if stop or index == len(candidates) - 1:
+                    message = failures[0] if len(failures) == 1 else \
+                        f"{failures[0]}（备选模型也失败：{'；'.join(failures[1:])}）"
+                    yield ModelEvent("error", error=message)
+                    return
         if cancel is not None and cancel.cancelled:
             yield ModelEvent("final", finish_reason="cancelled")
             return
