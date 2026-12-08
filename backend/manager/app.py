@@ -2395,6 +2395,12 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
         from integration import version_history
         return version_history.history(Path(project(identity)["path"]), chapter, config=load_ai())
 
+    @app.get("/api/projects/{identity}/changes-since")
+    def chapter_changes_since(identity: str, at: str = ""):
+        """Rewind preview: chapters changed after a moment and what undoing them would do."""
+        from integration import version_history
+        return version_history.changes_since(Path(project(identity)["path"]), at)
+
     @app.get("/api/projects/{identity}/chapters/{chapter}/versions/{version}")
     def chapter_version_body(identity: str, chapter: int, version: str):
         if chapter <= 0: raise ValueError("章节号无效")

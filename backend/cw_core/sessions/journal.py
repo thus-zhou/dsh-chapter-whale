@@ -187,9 +187,10 @@ class SessionJournal:
         }
 
     def messages(self, session_id: str, limit: int = 200) -> List[Dict[str, Any]]:
+        """The visible conversation; messages the author rewound past are left out."""
         rows = self.db.query(
             "SELECT * FROM (SELECT messages.*, messages.rowid AS _rowid FROM messages WHERE session_id=?"
-            " ORDER BY created_utc DESC, _rowid DESC LIMIT ?) ORDER BY created_utc, _rowid",
+            " AND status!='rewound' ORDER BY created_utc DESC, _rowid DESC LIMIT ?) ORDER BY created_utc, _rowid",
             (session_id, int(limit)),
         )
         return [self._message_row(r) for r in rows]

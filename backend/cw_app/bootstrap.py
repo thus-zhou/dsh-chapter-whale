@@ -64,6 +64,11 @@ DENIED_LABELS = {
 }
 
 
+
+def _clip_text(text: Any, limit: int) -> str:
+    value = " ".join(str(text or "").split())
+    return value if len(value) <= limit else value[:limit - 1] + "…"
+
 class Application:
     def __init__(
         self,
@@ -432,6 +437,13 @@ class Application:
         if not project_id or len(project_id) > 64 or not all(ch.isalnum() or ch in "-_" for ch in project_id):
             raise Invalid("invalid projectId")
         label = f"project:{project_id}"
+        self._rewind_tables()
+        pointer = self.db.one("SELECT session_id FROM session_pointers WHERE label=?", (label,))
+        if pointer is not None:
+            try:
+                return self.journal.session(pointer["session_id"])
+            except NotFound:
+                pass
         return self.journal.session_by_label(label) or self.journal.create_session(label=label)
 
     def create_session(self, *, book_id: Optional[str] = None, label: str = "") -> Dict[str, Any]:
@@ -545,6 +557,346 @@ class Application:
             self._turn_executor.submit(self._execute_submitted_turn, session_id, response["runId"],
                                        response["messageId"], client_message_id, run_mode)
         return response
+
+    # -- rewind: go back to before one of the author's messages -----------
+    REWIND_MODES = ("conversation", "content", "all", "fork")
+    REWIND_ACTIVE = ("queued", "running", "awaiting_approval", "paused", "waiting_dependency")
+    # What a rewind never takes back: it happened outside this book's text, or
+    # it has no saved history to go back to.
+    NOT_UNDONE = {
+        "novel.create_book": "新建的作品不会删除",
+        "novel.write_outline": "改过的大纲不会自动退回",
+        "novel.write_settings": "改过的设定不会自动退回",
+        "novel.schedule_daily": "设好的定时写作不会取消",
+        "novel.publish": "已发布到平台的章节撤不回来",
+        "novel.schedule_daily_publish": "设好的定时发布不会取消",
+        "novel.fanqie_login": "番茄登录状态不变",
+    }
+    REWIND_BLOCKED = {
+        "published": "已经发布，平台上的内容撤不回来",
+        "staged": "已进入发布队列，先在发布页撤下",
+        "receipts_unreadable": "发布记录读不出来，为安全起见不动它",
+        "not_last_chapter": "后面还有更新的章节，不能单独移走",
+    }
+
+    def _rewind_tables(self) -> bool:
+        self.db.execute("CREATE TABLE IF NOT EXISTS rewinds (rewind_id TEXT PRIMARY KEY, session_id TEXT NOT NULL,"
+                        " message_id TEXT NOT NULL, mode TEXT NOT NULL, at_utc TEXT NOT NULL,"
+                        " result_json TEXT NOT NULL DEFAULT '{}', created_utc TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS rewound_runs (run_id TEXT PRIMARY KEY, rewind_id TEXT NOT NULL,"
+                        " session_id TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS session_pointers (label TEXT PRIMARY KEY,"
+                        " session_id TEXT NOT NULL, updated_utc TEXT NOT NULL)")
+        return True
+
+    def _checkpoint(self, session_id: str, message_id: str) -> Dict[str, Any]:
+        self._rewind_tables()
+        row = self.db.one("SELECT rowid AS _rowid, * FROM messages WHERE message_id=? AND session_id=?",
+                          (message_id, session_id))
+        if row is None:
+            raise NotFound("这条消息不在当前对话里")
+        if row["role"] != "user":
+            raise Invalid("只能回到你自己发的某条消息之前")
+        if row["status"] == "rewound":
+            raise Conflict("这条消息已经被撤回了")
+        later = self.db.query(
+            "SELECT message_id FROM messages WHERE session_id=? AND status!='rewound'"
+            " AND (created_utc>? OR (created_utc=? AND rowid>=?))",
+            (session_id, row["created_utc"], row["created_utc"], row["_rowid"]))
+        # The run a message started is named in its run.queued event; it and
+        # every run created after it go.  A message folded into a running task
+        # (steer) started none, so only later runs go.
+        anchor = None
+        for event in self.db.query("SELECT payload_json FROM events WHERE session_id=? AND type='run.queued'"
+                                   " AND payload_json LIKE ? ORDER BY seq", (session_id, f"%{message_id}%")):
+            payload = json.loads(event["payload_json"] or "{}")
+            if payload.get("messageId") == message_id:
+                anchor = payload.get("runId")
+                break
+        if anchor:
+            runs = self.db.query(
+                "SELECT run_id, state FROM runs WHERE session_id=? AND rowid>=(SELECT rowid FROM runs WHERE run_id=?)"
+                " AND run_id NOT IN (SELECT run_id FROM rewound_runs)", (session_id, anchor))
+        else:
+            runs = self.db.query(
+                "SELECT run_id, state FROM runs WHERE session_id=? AND created_utc>?"
+                " AND run_id NOT IN (SELECT run_id FROM rewound_runs)", (session_id, row["created_utc"]))
+        return {"message": self.journal._message_row(row), "at": row["created_utc"],
+                "messageIds": [r["message_id"] for r in later],
+                "runs": [{"runId": r["run_id"], "state": r["state"]} for r in runs]}
+
+    @staticmethod
+    def _session_project(session: Dict[str, Any]) -> Optional[str]:
+        label = str(session.get("label") or "")
+        if label.startswith("project:"):
+            pid = label[len("project:"):]
+            if pid and pid != "home":
+                return pid
+        return None
+
+    def _rewind_effects(self, run_ids: List[str]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"notUndone": [], "operations": [], "spent": {"calls": 0, "amounts": {}}}
+        if not run_ids:
+            return out
+        marks = ",".join("?" for _ in run_ids)
+        seen = set()
+        for call in self.db.query(f"SELECT tool_id, result_json FROM tool_calls WHERE run_id IN ({marks})"
+                                  " AND status='succeeded' ORDER BY created_utc", tuple(run_ids)):
+            label = self.NOT_UNDONE.get(call["tool_id"])
+            if label and label not in seen:
+                seen.add(label)
+                out["notUndone"].append(label)
+            try:
+                result = json.loads(call["result_json"] or "{}")
+            except ValueError:
+                result = {}
+            task = result.get("task") if isinstance(result, dict) else None
+            if isinstance(task, dict) and task.get("id"):
+                out["operations"].append(str(task["id"]))
+        out["spent"]["calls"] = int(self.db.scalar(
+            f"SELECT COUNT(*) FROM model_attempts WHERE run_id IN ({marks})", tuple(run_ids)) or 0)
+        for row in self.db.query(
+                f"SELECT c.currency AS currency, SUM(CAST(c.amount AS REAL)) AS total FROM charge_entries c"
+                f" JOIN model_attempts a ON a.attempt_id=c.attempt_id WHERE a.run_id IN ({marks})"
+                " AND c.amount IS NOT NULL GROUP BY c.currency", tuple(run_ids)):
+            if row["total"]:
+                out["spent"]["amounts"][row["currency"] or "CNY"] = round(float(row["total"]), 4)
+        return out
+
+    def _content_rows(self, raw: Dict[str, Any]) -> List[Dict[str, Any]]:
+        rows = []
+        for item in raw.get("chapters") or []:
+            blocked = item.get("blocked")
+            rows.append({
+                "chapter": int(item.get("chapter") or 0),
+                "title": item.get("title") or "",
+                "action": item.get("action"),
+                "changes": int(item.get("changes") or 0),
+                "toCreatedAt": item.get("to_created_at"),
+                "conflict": item.get("conflict"),
+                "blocked": blocked,
+                "blockedLabel": self.REWIND_BLOCKED.get(blocked, blocked) if blocked else None,
+                "_to": item.get("to_version") or item.get("to_sha256"),
+                "_from": item.get("from_sha256"),
+            })
+        return rows
+
+    def rewind_preview(self, session_id: str, message_id: str) -> Dict[str, Any]:
+        """What going back to before ``message_id`` would change, before anything changes."""
+        session = self.journal.session(session_id)
+        point = self._checkpoint(session_id, message_id)
+        run_ids = [run["runId"] for run in point["runs"]]
+        effects = self._rewind_effects(run_ids)
+        engine = getattr(self, "engine", None)
+        project_id = self._session_project(session)
+        content: Optional[Dict[str, Any]] = None
+        content_error = None
+        if project_id and engine is not None:
+            try:
+                raw = engine.changes_since(project_id, point["at"])
+                rows = [{k: v for k, v in row.items() if not k.startswith("_")}
+                        for row in self._content_rows(raw)]
+                content = {"chapters": rows, "unknown": raw.get("unknown") or [],
+                           "willChange": sum(1 for row in rows if not row["blocked"])}
+            except Exception as exc:  # noqa: BLE001 - the preview still shows the conversation side
+                content_error = str(exc)[:300]
+        running = 0
+        if engine is not None:
+            running = sum(1 for op in effects["operations"] if engine.operation_active(op))
+        has_content = bool(content and content["willChange"])
+        return {
+            "checkpoint": {"messageId": message_id, "text": point["message"]["text"],
+                           "createdUtc": point["at"]},
+            "conversation": {"messages": len(point["messageIds"]),
+                             "activeRuns": sum(1 for run in point["runs"] if run["state"] in self.REWIND_ACTIVE)},
+            "content": content,
+            "contentError": content_error,
+            "runningTasks": running,
+            "notUndone": effects["notUndone"],
+            "spent": effects["spent"],
+            "modes": {"conversation": True, "content": has_content, "all": True, "fork": True},
+        }
+
+    def _stop_runs(self, runs: List[Dict[str, Any]]) -> None:
+        from cw_core.agent.controls import RunControls
+
+        self._queue_table()
+        for run in runs:
+            run_id = run["runId"]
+            with self.db.tx():
+                self.db.execute("DELETE FROM turn_queue WHERE run_id=?", (run_id,))
+            if run["state"] not in self.REWIND_ACTIVE:
+                continue
+            try:
+                RunControls(self.store).apply(run_id, action="cancel", op_id=new_id("op"))
+            except Exception:  # noqa: BLE001 - fall back to a plain transition
+                try:
+                    self.store.transition(run_id, "cancelled")
+                except Exception:  # noqa: BLE001
+                    logging.getLogger(__name__).warning("could not cancel %s during rewind", run_id)
+            self.loop.cancel(run_id)
+        self._question_table()
+        if runs:
+            marks = ",".join("?" for _ in runs)
+            with self.db.tx():
+                self.db.execute(f"UPDATE questions SET status='cancelled' WHERE status='open' AND run_id IN ({marks})",
+                                tuple(run["runId"] for run in runs))
+
+    def _rewind_content(self, project_id: str, at: str, rewind_id: str, include_edited: bool,
+                        operations: List[str]) -> Dict[str, Any]:
+        from types import SimpleNamespace
+
+        engine = self.engine
+        for op in operations:
+            if engine.operation_active(op):
+                engine.cancel_operation(op)
+        rows = self._content_rows(engine.changes_since(project_id, at))
+        done: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
+        restores = [row for row in rows if row["action"] == "restore"]
+        trashes = sorted((row for row in rows if row["action"] == "trash"), key=lambda row: -row["chapter"])
+        for row in restores + trashes:
+            label = {"chapter": row["chapter"], "title": row["title"]}
+            if row["blocked"]:
+                skipped.append({**label, "reason": row["blockedLabel"]})
+                continue
+            if row["conflict"] == "author_edit" and not include_edited:
+                skipped.append({**label, "reason": "你后来亲手改过，没有动它"})
+                continue
+            try:
+                if row["action"] == "restore":
+                    engine.restore_chapter({"projectId": project_id, "chapter": row["chapter"],
+                                            "versionId": row["_to"]},
+                                           SimpleNamespace(op_id=f"{rewind_id}-r{row['chapter']}"))
+                    done.append({**label, "action": "restore"})
+                else:
+                    engine.trash_new_chapter(project_id, row["chapter"], row["_from"] or "",
+                                             f"{rewind_id}-t{row['chapter']}")
+                    done.append({**label, "action": "trash"})
+            except Exception as exc:  # noqa: BLE001 - one chapter must not stop the rest
+                skipped.append({**label, "reason": str(exc)[:200]})
+        return {"done": done, "skipped": skipped}
+
+    def rewind(self, session_id: str, message_id: str, *, mode: str,
+               include_edited: bool = False) -> Dict[str, Any]:
+        """Go back to just before one of the author's messages.
+
+        ``conversation`` hides that message and everything after it (the
+        model forgets it too), ``content`` puts the book's chapters back the
+        way they were then, ``all`` does both, ``fork`` leaves this
+        conversation alone and continues in a copy that ends before it.
+        Restored chapters keep their newer text as history, so a rewind can
+        itself be undone from the chapter history; published chapters and
+        spent quota are never touched."""
+        if mode not in self.REWIND_MODES:
+            raise Invalid("mode must be conversation, content, all or fork")
+        if mode == "fork":
+            return self.fork_session(session_id, message_id)
+        session = self.journal.session(session_id)
+        point = self._checkpoint(session_id, message_id)
+        effects = self._rewind_effects([run["runId"] for run in point["runs"]])
+        rewind_id = new_id("rwd")
+        project_id = self._session_project(session)
+        result: Dict[str, Any] = {"rewindId": rewind_id, "mode": mode, "draft": point["message"]["text"]}
+        if mode in ("conversation", "all"):
+            self._stop_runs(point["runs"])
+        if mode in ("content", "all"):
+            if not project_id or getattr(self, "engine", None) is None:
+                raise Invalid("这段对话没有关联作品，没有正文可以退回")
+            result["content"] = self._rewind_content(project_id, point["at"], rewind_id, include_edited,
+                                                     effects["operations"])
+        now = iso_utc(self.clock.now())
+        with self.db.tx():
+            if mode in ("conversation", "all"):
+                marks = ",".join("?" for _ in point["messageIds"]) or "''"
+                self.db.execute(f"UPDATE messages SET status='rewound' WHERE message_id IN ({marks})",
+                                tuple(point["messageIds"]))
+                for run in point["runs"]:
+                    self.db.execute("INSERT OR IGNORE INTO rewound_runs (run_id, rewind_id, session_id)"
+                                    " VALUES (?,?,?)", (run["runId"], rewind_id, session_id))
+            self.db.execute("INSERT INTO rewinds (rewind_id, session_id, message_id, mode, at_utc, result_json,"
+                            " created_utc) VALUES (?,?,?,?,?,?,?)",
+                            (rewind_id, session_id, message_id, mode, point["at"],
+                             json.dumps(result, ensure_ascii=False), now))
+        if mode in ("conversation", "all"):
+            result["conversation"] = {"hidden": len(point["messageIds"])}
+        content = result.get("content") or {}
+        if mode == "content" or content.get("skipped"):
+            # Tell the model what happened to the text it may still remember.
+            done = "、".join(f"第{row['chapter']}章" for row in content.get("done") or []) or "没有章节"
+            note = f"作者把正文退回到了「{_clip_text(point['message']['text'], 30)}」之前：{done}已退回。"
+            if content.get("skipped"):
+                note += "没有退回：" + "；".join(f"第{row['chapter']}章（{row['reason']}）"
+                                              for row in content["skipped"]) + "。"
+            self.journal.add_message(session_id, role="assistant", text=note)
+        self.journal.bump_session_revision(session_id)
+        self.journal.append("session.rewound", {"rewindId": rewind_id, "mode": mode},
+                            session_id=session_id, book_id=session["bookId"])
+        return result
+
+    def fork_session(self, session_id: str, message_id: str) -> Dict[str, Any]:
+        """Continue in a new conversation that ends just before ``message_id``.
+
+        The old conversation stays as it is and can be switched back to."""
+        session = self.journal.session(session_id)
+        point = self._checkpoint(session_id, message_id)
+        fork = self.journal.create_session(book_id=session["bookId"], label=session["label"])
+        cutoff = set(point["messageIds"])
+        rows = self.db.query("SELECT * FROM messages WHERE session_id=? AND status!='rewound'"
+                             " ORDER BY created_utc, rowid", (session_id,))
+        with self.db.tx():
+            for row in rows:
+                if row["message_id"] in cutoff:
+                    continue
+                self.db.execute(
+                    "INSERT INTO messages (message_id, session_id, client_message_id, role, text, attachments_json,"
+                    " status, request_digest, response_json, created_utc) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (new_id("msg"), fork["sessionId"], None, row["role"], row["text"], row["attachments_json"],
+                     "completed", None, None, row["created_utc"]))
+            self.db.execute("INSERT INTO rewinds (rewind_id, session_id, message_id, mode, at_utc, result_json,"
+                            " created_utc) VALUES (?,?,?,?,?,?,?)",
+                            (new_id("rwd"), session_id, message_id, "fork", point["at"],
+                             json.dumps({"forkSessionId": fork["sessionId"]}), iso_utc(self.clock.now())))
+        self._point_session(fork)
+        return {"mode": "fork", "session": self.journal.session(fork["sessionId"]),
+                "forkedFrom": session_id, "draft": point["message"]["text"]}
+
+    def _point_session(self, session: Dict[str, Any]) -> None:
+        self._rewind_tables()
+        if not session.get("label"):
+            return
+        with self.db.tx():
+            self.db.execute("INSERT INTO session_pointers (label, session_id, updated_utc) VALUES (?,?,?)"
+                            " ON CONFLICT(label) DO UPDATE SET session_id=excluded.session_id,"
+                            " updated_utc=excluded.updated_utc",
+                            (session["label"], session["sessionId"], iso_utc(self.clock.now())))
+
+    def project_sessions(self, project_id: str) -> Dict[str, Any]:
+        """All conversations of one book: the main one plus the branches forked from it."""
+        current = self.project_session(project_id)
+        rows = self.db.query("SELECT session_id, created_utc FROM sessions WHERE workspace_id=? AND label=?"
+                             " ORDER BY created_utc DESC", (self.workspace_id, current["label"]))
+        out = []
+        for row in rows:
+            first = self.db.one("SELECT text FROM messages WHERE session_id=? AND role='user' AND status!='rewound'"
+                                " ORDER BY created_utc, rowid LIMIT 1", (row["session_id"],))
+            last = self.db.one("SELECT text, created_utc FROM messages WHERE session_id=? AND status!='rewound'"
+                               " ORDER BY created_utc DESC, rowid DESC LIMIT 1", (row["session_id"],))
+            count = int(self.db.scalar("SELECT COUNT(*) FROM messages WHERE session_id=? AND status!='rewound'",
+                                       (row["session_id"],)) or 0)
+            out.append({"sessionId": row["session_id"], "createdUtc": row["created_utc"],
+                        "current": row["session_id"] == current["sessionId"], "messages": count,
+                        "title": _clip_text(first["text"] if first else "", 40) or "空对话",
+                        "lastText": _clip_text(last["text"] if last else "", 60),
+                        "lastUtc": last["created_utc"] if last else row["created_utc"]})
+        return {"projectId": project_id, "current": current["sessionId"], "sessions": out}
+
+    def activate_session(self, session_id: str) -> Dict[str, Any]:
+        session = self.journal.session(session_id)
+        if not str(session.get("label") or "").startswith("project:"):
+            raise Invalid("只能切换作品下的对话")
+        self._point_session(session)
+        return session
 
     # -- ask card ---------------------------------------------------------
     def _question_table(self) -> bool:
@@ -1078,9 +1430,11 @@ class Application:
         messages = self.journal.messages(session_id)
         message_id = messages[-1]["messageId"] if messages else ""
         self._queue_table()
+        self._rewind_tables()
         # Messages waiting in the queue are listed under "queue", not as the run.
         row = self.db.one(
             "SELECT run_id FROM runs WHERE session_id=? AND run_id NOT IN (SELECT run_id FROM turn_queue)"
+            " AND run_id NOT IN (SELECT run_id FROM rewound_runs)"
             " ORDER BY state IN ('queued','running','awaiting_approval','paused') DESC,"
             " created_utc DESC, rowid DESC LIMIT 1",
             (session_id,),
@@ -1093,6 +1447,7 @@ class Application:
                 "SELECT a.approval_id, a.run_id FROM approvals a"
                 " JOIN runs r ON r.run_id=a.run_id"
                 " WHERE r.session_id=? AND a.state='pending'"
+                " AND a.run_id NOT IN (SELECT run_id FROM rewound_runs)"
                 " AND (a.expires_at IS NULL OR a.expires_at > ?)"
                 " ORDER BY a.created_utc, a.rowid",
                 (session_id, iso_utc(self.clock.now())),

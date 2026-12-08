@@ -616,6 +616,30 @@ class NovelEngineTools:
         result = self.client.post(f"/api/projects/{pid}/chapters/{number}/restore", body) or {}
         return {"chapter": number, "restored": version, "result": result}
 
+    # -- rewind (author action, not a model tool) -------------------------
+    def changes_since(self, project_id: str, at: str) -> Dict[str, Any]:
+        pid = _pid({"projectId": project_id})
+        return self.client.get(f"/api/projects/{pid}/changes-since", at=at) or {}
+
+    def trash_new_chapter(self, project_id: str, chapter: int, expected_sha256: str, op_id: str) -> Any:
+        pid = _pid({"projectId": project_id})
+        body = {"expected_content_sha256": expected_sha256,
+                "op_id": "".join(ch for ch in op_id if ch.isalnum() or ch in "-_")[-64:]}
+        return self.client.request("DELETE", f"/api/projects/{pid}/chapters/{int(chapter)}", body)
+
+    def operation_active(self, op_id: str) -> bool:
+        try:
+            op = self.client.get(f"/api/operations/{urllib.parse.quote(str(op_id), safe='')}") or {}
+        except Exception:  # noqa: BLE001 - an unknown operation is not running
+            return False
+        return str(op.get("status")) not in FINISHED
+
+    def cancel_operation(self, op_id: str) -> None:
+        try:
+            self.client.post(f"/api/operations/{urllib.parse.quote(str(op_id), safe='')}/cancel", {})
+        except Exception:  # noqa: BLE001 - best effort; the preview already warned
+            pass
+
     def read_outline(self, args, ctx):
         data = self.client.get(f"/api/projects/{_pid(args)}/outline")
         return {"content": _clip(data.get("content"), 20000), "revision": data.get("revision"),

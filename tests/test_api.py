@@ -374,6 +374,110 @@ class ApiTests(unittest.TestCase):
                               (self.session_id,))
         self.assertEqual("failed", run["state"])
 
+    def _two_turns(self, session_id):
+        self.app.loop.model = FakeModel([{"text": "第一段好了"}, {"text": "第二段好了"}, {"text": "重来好了"}])
+        self.app.submit_turn(session_id, "写第一段")
+        self.app.submit_turn(session_id, "写第二段")
+        messages = self.client.get(f"/api/v1/sessions/{session_id}/snapshot").json()["messages"]
+        return next(m for m in messages if m["text"] == "写第二段")
+
+    def test_rewind_conversation_hides_later_messages_and_the_model_forgets_them(self):
+        second = self._two_turns(self.session_id)
+        preview = self.client.get(f"/api/v1/sessions/{self.session_id}/rewind",
+                                  params={"messageId": second["messageId"]}).json()
+        self.assertEqual(2, preview["conversation"]["messages"])
+        self.assertIsNone(preview["content"])
+        self.assertFalse(preview["modes"]["content"])
+        done = self.client.post(f"/api/v1/sessions/{self.session_id}/rewind",
+                                json={"messageId": second["messageId"], "mode": "conversation"})
+        self.assertEqual(200, done.status_code, done.text)
+        self.assertEqual("写第二段", done.json()["draft"])
+        texts = [m["text"] for m in self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()["messages"]]
+        self.assertEqual(["写第一段", "第一段好了"], texts)
+        seen = []
+        self.app.loop.model = FakeModel([lambda request, requests: seen.append(
+            [m.get("content") for m in request.messages]) or {"text": "好"}])
+        self.app.submit_turn(self.session_id, "换个写法")
+        self.assertFalse(any("写第二段" in str(c) for c in seen[0]))
+        again = self.client.post(f"/api/v1/sessions/{self.session_id}/rewind",
+                                 json={"messageId": second["messageId"], "mode": "conversation"})
+        self.assertEqual(409, again.status_code)
+        assistant = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()["messages"][1]
+        refused = self.client.post(f"/api/v1/sessions/{self.session_id}/rewind",
+                                   json={"messageId": assistant["messageId"], "mode": "conversation"})
+        self.assertEqual(422, refused.status_code)
+
+    def test_rewind_content_restores_chapters_and_skips_published_and_hand_edited(self):
+        calls = []
+
+        class Engine:
+            def changes_since(self, project_id, at):
+                return {"chapters": [
+                    {"chapter": 1, "title": "开端", "action": "restore", "to_version": "ver_0001_aa",
+                     "from_sha256": "x1", "changes": 1, "conflict": None, "blocked": None},
+                    {"chapter": 2, "title": "雨夜", "action": "restore", "to_version": "ver_0001_bb",
+                     "from_sha256": "x2", "changes": 2, "conflict": "author_edit", "blocked": None},
+                    {"chapter": 3, "title": "发了", "action": "restore", "to_version": "ver_0001_cc",
+                     "from_sha256": "x3", "changes": 1, "conflict": None, "blocked": "published"},
+                    {"chapter": 4, "title": "新章", "action": "trash", "from_sha256": "x4", "changes": 1,
+                     "conflict": None, "blocked": None},
+                    {"chapter": 5, "title": "再新", "action": "trash", "from_sha256": "x5", "changes": 1,
+                     "conflict": None, "blocked": None},
+                ], "unknown": []}
+
+            def restore_chapter(self, args, ctx=None):
+                calls.append(("restore", args["chapter"], args["versionId"]))
+
+            def trash_new_chapter(self, project_id, chapter, sha, op_id):
+                calls.append(("trash", chapter, sha))
+
+            def operation_active(self, op_id):
+                return False
+
+            def cancel_operation(self, op_id):
+                calls.append(("cancel", op_id))
+
+        self.app.engine = Engine()
+        session = self.client.post("/api/v1/projects/p1/session", json={}).json()
+        second = self._two_turns(session["sessionId"])
+        preview = self.client.get(f"/api/v1/sessions/{session['sessionId']}/rewind",
+                                  params={"messageId": second["messageId"]}).json()
+        self.assertEqual(4, preview["content"]["willChange"])
+        self.assertTrue(preview["modes"]["content"])
+        self.assertEqual("已经发布，平台上的内容撤不回来", preview["content"]["chapters"][2]["blockedLabel"])
+        self.assertNotIn("_to", preview["content"]["chapters"][0])
+        done = self.client.post(f"/api/v1/sessions/{session['sessionId']}/rewind",
+                                json={"messageId": second["messageId"], "mode": "content"}).json()
+        self.assertEqual([("restore", 1, "ver_0001_aa"), ("trash", 5, "x5"), ("trash", 4, "x4")], calls)
+        self.assertEqual({2, 3}, {row["chapter"] for row in done["content"]["skipped"]})
+        texts = [m["text"] for m in self.client.get(f"/api/v1/sessions/{session['sessionId']}/snapshot").json()["messages"]]
+        self.assertIn("写第二段", texts)  # content only: the conversation stays
+        self.assertIn("第1章、第5章、第4章已退回", texts[-1])
+        calls.clear()
+        self.client.post(f"/api/v1/sessions/{session['sessionId']}/rewind",
+                         json={"messageId": second["messageId"], "mode": "all", "includeEdited": True})
+        self.assertIn(("restore", 2, "ver_0001_bb"), calls)
+        self.assertNotIn(3, [c[1] for c in calls])
+
+    def test_fork_continues_in_a_copy_and_the_old_conversation_can_come_back(self):
+        session = self.client.post("/api/v1/projects/p2/session", json={}).json()
+        second = self._two_turns(session["sessionId"])
+        fork = self.client.post(f"/api/v1/sessions/{session['sessionId']}/rewind",
+                                json={"messageId": second["messageId"], "mode": "fork"}).json()
+        new_id = fork["session"]["sessionId"]
+        self.assertNotEqual(session["sessionId"], new_id)
+        self.assertEqual(new_id, self.client.post("/api/v1/projects/p2/session", json={}).json()["sessionId"])
+        texts = [m["text"] for m in self.client.get(f"/api/v1/sessions/{new_id}/snapshot").json()["messages"]]
+        self.assertEqual(["写第一段", "第一段好了"], texts)
+        old = [m["text"] for m in self.client.get(f"/api/v1/sessions/{session['sessionId']}/snapshot").json()["messages"]]
+        self.assertEqual(4, len(old))
+        listing = self.client.get("/api/v1/projects/p2/sessions").json()
+        self.assertEqual(2, len(listing["sessions"]))
+        self.assertEqual(new_id, listing["current"])
+        self.assertEqual(200, self.client.post(f"/api/v1/sessions/{session['sessionId']}/activate").status_code)
+        self.assertEqual(session["sessionId"],
+                         self.client.post("/api/v1/projects/p2/session", json={}).json()["sessionId"])
+
     def test_events_after_turn(self):
         self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
                          json={"clientMessageId": "m2", "text": "写一句"})

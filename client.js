@@ -4148,6 +4148,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
 
         function useAgentSession(project) {
           const [state, setState] = React.useState({ sessionId: null, error: null });
+          const switchTo = React.useCallback((sessionId) => setState({ sessionId, error: null }), []);
           // Without a book the conversation still works (e.g. "start a new book").
           const key = project ? project.id : 'home';
           React.useEffect(() => {
@@ -4158,7 +4159,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               .catch((error) => { if (alive) setState({ sessionId: null, error: agentErrorText(error) }); });
             return () => { alive = false; };
           }, [key]);
-          return state;
+          return { ...state, switchTo };
         }
 
         function AgentProviderForm(props) {
@@ -4874,6 +4875,136 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 : null));
         }
 
+        const AGENT_REWIND_MODES = [
+          { id: 'all', label: '全部退回', hint: '对话和正文都回到这条消息之前' },
+          { id: 'conversation', label: '只撤对话', hint: '正文保持现在的样子' },
+          { id: 'content', label: '只撤正文', hint: '对话保留，章节回到当时的版本' },
+          { id: 'fork', label: '从这里分叉', hint: '原对话不动，开一个新分支从这里重来' },
+        ];
+
+        function agentMoney(spent) {
+          const amounts = (spent && spent.amounts) || {};
+          const parts = Object.keys(amounts).map((cur) => `${cur === 'CNY' ? '¥' : `${cur} `}${Number(amounts[cur]).toFixed(2)}`);
+          return parts.join(' + ');
+        }
+
+        function AgentRewindDialog(props) {
+          const { sessionId, message, onClose, onDone } = props;
+          const toast = useToast();
+          const ref = React.useRef(null);
+          useDismiss(ref, true, onClose);
+          const [preview, setPreview] = React.useState(null);
+          const [busy, setBusy] = React.useState('');
+          const [includeEdited, setIncludeEdited] = React.useState(false);
+          const base = `/v1/sessions/${encodeURIComponent(sessionId)}/rewind`;
+          React.useEffect(() => {
+            let alive = true;
+            api(`${base}?messageId=${encodeURIComponent(message.messageId)}`)
+              .then((data) => { if (alive) setPreview(data); })
+              .catch((error) => { if (alive) { toast.push(agentErrorText(error), 'err'); onClose(); } });
+            return () => { alive = false; };
+          }, [base, message.messageId]);
+          const go = (mode) => {
+            setBusy(mode);
+            api(base, { method: 'POST', body: { messageId: message.messageId, mode, includeEdited } })
+              .then((result) => {
+                const content = result.content || {};
+                const done = (content.done || []).length;
+                const skipped = (content.skipped || []).length;
+                const text = mode === 'fork' ? '已开新分支，原来的对话还在“对话分支”里'
+                  : mode === 'conversation' ? '已撤回这条消息之后的对话'
+                    : `已退回 ${done} 章${skipped ? `，${skipped} 章没动` : ''}${mode === 'all' ? '，对话也撤回了' : ''}`;
+                toast.push(text, 'ok');
+                onDone(mode, result);
+              })
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setBusy(''));
+          };
+          const p = preview;
+          const chapters = (p && p.content && p.content.chapters) || [];
+          const edited = chapters.filter((row) => row.conflict === 'author_edit' && !row.blocked);
+          const rowText = (row) => {
+            const name = `第 ${row.chapter} 章${row.title ? `《${row.title}》` : ''}`;
+            if (row.blocked) return [name, row.blockedLabel, 'is-blocked'];
+            if (row.conflict === 'author_edit') return [name, includeEdited ? '你后来手动改过，也会退回（改过的版本留在历史里）' : '你后来手动改过，默认不动', 'is-conflict'];
+            if (row.action === 'trash') return [name, '这之后新写的，移到回收站（可恢复）', 'is-trash'];
+            const when = row.toCreatedAt ? String(row.toCreatedAt).replace('T', ' ').slice(5, 16) : '';
+            return [name, `退回到${when ? ` ${when} ` : '当时'}的版本（现在的版本留在历史里）`, 'is-restore'];
+          };
+          const money = p ? agentMoney(p.spent) : '';
+          return e('div', { className: 'cw-agent-dialog-backdrop' },
+            e('div', { className: 'cw-agent-dialog cw-agent-rewind', role: 'dialog', 'aria-modal': true, 'aria-label': '回到这条消息之前', ref },
+              e('div', { className: 'cw-agent-dialog-head' },
+                e('h3', null, '回到这条消息之前'),
+                e('button', { type: 'button', className: 'cw-agent-dialog-close', 'aria-label': '关闭', onClick: onClose }, '×')),
+              e('blockquote', { className: 'cw-agent-rewind-quote' }, message.text),
+              !p ? e('p', { className: 'nh-muted' }, '正在看看会影响什么…')
+                : e('div', { className: 'cw-agent-rewind-body' },
+                    e('section', { className: 'cw-agent-rewind-section' },
+                      e('h4', null, '对话'),
+                      e('p', null, `这条消息和之后的 ${Math.max(0, p.conversation.messages - 1)} 条回复会撤回，AI 也会忘掉它们。你的这条消息会放回输入框，可以改了再发。`),
+                      p.conversation.activeRuns ? e('p', { className: 'cw-agent-setting-hint' }, `正在进行的 ${p.conversation.activeRuns} 个任务会先停止。`) : null),
+                    e('section', { className: 'cw-agent-rewind-section' },
+                      e('h4', null, '正文'),
+                      p.contentError ? e('p', { className: 'cw-agent-error' }, `读不到章节变化：${p.contentError}`)
+                        : !p.content ? e('p', { className: 'nh-muted' }, '这段对话没有关联作品，没有正文要退回。')
+                          : chapters.length === 0 ? e('p', { className: 'nh-muted' }, '这之后没有章节被改过。')
+                            : e('ul', { className: 'cw-agent-rewind-chapters' }, chapters.map((row) => {
+                              const [name, what, tone] = rowText(row);
+                              return e('li', { key: row.chapter, className: `cw-agent-rewind-chapter ${tone}` },
+                                e('strong', null, name), e('span', null, what));
+                            })),
+                      edited.length ? e('label', { className: 'cw-agent-rewind-edited' },
+                        e('input', { type: 'checkbox', checked: includeEdited, onChange: (event) => setIncludeEdited(event.target.checked) }),
+                        `也退回我手动改过的 ${edited.length} 章`) : null,
+                      p.content && (p.content.unknown || []).length
+                        ? e('p', { className: 'cw-agent-setting-hint' }, `第 ${p.content.unknown.join('、')} 章没有保存过历史，不会动。`) : null,
+                      p.runningTasks ? e('p', { className: 'cw-agent-setting-hint' }, `还有 ${p.runningTasks} 个后台写作任务在跑，退回正文前会先停止它们。`) : null),
+                    (p.notUndone || []).length || p.spent.calls
+                      ? e('section', { className: 'cw-agent-rewind-section cw-agent-rewind-kept' },
+                          e('h4', null, '不会退回的'),
+                          e('ul', null,
+                            (p.notUndone || []).map((text) => e('li', { key: text }, text)),
+                            p.spent.calls ? e('li', null, `已经用掉的模型额度（${p.spent.calls} 次调用${money ? `，约 ${money}` : ''}）不会退回`) : null))
+                      : null),
+              p ? e('div', { className: 'cw-agent-rewind-actions' }, AGENT_REWIND_MODES.map((item) => e(Button, {
+                key: item.id, size: 'sm', type: 'button',
+                kind: item.id === 'all' ? 'primary' : 'ghost',
+                className: `cw-agent-rewind-${item.id}`, title: item.hint,
+                busy: busy === item.id,
+                disabled: Boolean(busy) || (item.id === 'content' && !(p.modes && p.modes.content)),
+                onClick: () => go(item.id),
+              }, item.label))) : null));
+        }
+
+        function AgentBranches(props) {
+          const { project, sessionId, onSwitch } = props;
+          const toast = useToast();
+          const [list, setList] = React.useState(null);
+          React.useEffect(() => {
+            if (!project || !sessionId) { setList(null); return undefined; }
+            let alive = true;
+            api(`/v1/projects/${encodeURIComponent(project.id)}/sessions`)
+              .then((data) => { if (alive) setList(data); })
+              .catch(() => { if (alive) setList(null); });
+            return () => { alive = false; };
+          }, [project && project.id, sessionId]);
+          const sessions = (list && list.sessions) || [];
+          if (sessions.length < 2) return null;
+          return e('label', { className: 'cw-agent-branches' },
+            e('span', { className: 'cw-agent-branches-label' }, '对话分支'),
+            e('select', {
+              value: sessionId,
+              onChange: (event) => {
+                const next = event.target.value;
+                api(`/v1/sessions/${encodeURIComponent(next)}/activate`, { method: 'POST', body: {} })
+                  .then(() => onSwitch(next))
+                  .catch((error) => toast.push(agentErrorText(error), 'err'));
+              },
+            }, sessions.map((row) => e('option', { key: row.sessionId, value: row.sessionId },
+              `${row.title}（${row.messages} 条 · ${String(row.lastUtc || '').replace('T', ' ').slice(5, 16)}）`))));
+        }
+
         function AgentChat(props) {
           const { project, onChanged } = props;
           const toast = useToast();
@@ -4883,6 +5014,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const [pending, setPending] = React.useState(null);
           const [snap, setSnap] = React.useState(null);
           const [mode, setMode] = React.useState('auto');
+          const [rewinding, setRewinding] = React.useState(null);
           const streamRef = React.useRef(null);
           const runStatus = snap && snap.run ? snap.run.status : null;
           const busy = sending || AGENT_ACTIVE_RUN.includes(runStatus);
@@ -4963,7 +5095,18 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           return e('section', { className: 'cw-pane cw-chat-pane cw-agent-chat', 'aria-label': 'AI 对话' },
             e('div', { className: 'cw-pane-head' },
               e('div', { className: 'cw-pane-title' }, e(Icon, { name: 'spark', size: 15 }), e('h2', null, '码章鲸 AI')),
+              e(AgentBranches, { project, sessionId: session.sessionId, onSwitch: session.switchTo }),
               e(AgentSettingsBar)),
+            rewinding && session.sessionId ? e(AgentRewindDialog, {
+              sessionId: session.sessionId, message: rewinding, onClose: () => setRewinding(null),
+              onDone: (how, result) => {
+                setRewinding(null);
+                if (how !== 'content' && result.draft) setInput(result.draft);
+                if (how === 'fork' && result.session) session.switchTo(result.session.sessionId);
+                else reload();
+                if (how !== 'conversation' && onChanged) onChanged();
+              },
+            }) : null,
             e('div', { className: 'cw-chat-stream cw-agent-stream', ref: streamRef, 'aria-live': 'polite' },
               session.error ? e('div', { className: 'cw-agent-error' }, session.error) : null,
               messages.length === 0 && !pending
@@ -4975,7 +5118,11 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                       onClick: () => send(text),
                     }, text))))
                 : messages.map((msg) => e('div', { key: msg.messageId, className: `cw-msg cw-msg-${msg.role === 'user' ? 'user' : 'assistant'}` },
-                    e('div', { className: 'cw-msg-role' }, msg.role === 'user' ? '你' : '码章鲸'),
+                    e('div', { className: 'cw-msg-role' }, msg.role === 'user' ? '你' : '码章鲸',
+                      msg.role === 'user' && !sending ? e('button', {
+                        type: 'button', className: 'cw-agent-rewind-button', title: '回到这条消息之前：可以只撤对话、只撤正文、全部退回，或从这里分叉',
+                        onClick: () => setRewinding(msg),
+                      }, '回到这里') : null),
                     e('div', { className: 'cw-msg-body' }, msg.text))),
               pending ? e('div', { className: 'cw-msg cw-msg-user is-pending' },
                 e('div', { className: 'cw-msg-role' }, '你'), e('div', { className: 'cw-msg-body' }, pending)) : null,

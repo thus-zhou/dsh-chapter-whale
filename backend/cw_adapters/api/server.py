@@ -48,6 +48,12 @@ class TurnBody(BaseModel):
     queue: Literal["parallel", "after", "steer"] = "parallel"
 
 
+class RewindBody(BaseModel):
+    messageId: str
+    mode: str
+    includeEdited: bool = False
+
+
 class AnswerBody(BaseModel):
     choice: Optional[int] = None
     text: Optional[str] = Field(default=None, max_length=4000)
@@ -370,6 +376,26 @@ def create_app(
         if not _authorized(request):
             raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
         return application.answer_question(question_id, choice=body.choice, text=body.text, delegate=body.delegate)
+
+    @app.get(PREFIX + "/sessions/{session_id}/rewind")
+    def rewind_preview(session_id: str, request: Request):
+        return application.rewind_preview(session_id, str(request.query_params.get("messageId") or ""))
+
+    @app.post(PREFIX + "/sessions/{session_id}/rewind")
+    def rewind(session_id: str, body: RewindBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.rewind(session_id, body.messageId, mode=body.mode, include_edited=body.includeEdited)
+
+    @app.get(PREFIX + "/projects/{project_id}/sessions")
+    def project_sessions(project_id: str):
+        return application.project_sessions(project_id)
+
+    @app.post(PREFIX + "/sessions/{session_id}/activate")
+    def activate_session(session_id: str, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.activate_session(session_id)
 
     @app.get(PREFIX + "/sessions/{session_id}/queue")
     def session_queue(session_id: str):
