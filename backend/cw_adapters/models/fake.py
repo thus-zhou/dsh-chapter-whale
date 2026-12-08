@@ -24,7 +24,7 @@ class FakeModel:
         return [{"providerId": self.provider_id, "modelId": self.model_id, "toolMode": "native"}]
 
     def capabilities(self, binding: Binding) -> Dict[str, Any]:
-        return {"toolMode": "native", "efforts": ["auto", "off", "low", "medium", "high", "max"],
+        return {"toolMode": "native", "efforts": ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
                 "streamUsage": "complete", "usageProtocol": "fake"}
 
     def stream(self, request: ModelRequest, cancel=None) -> Iterable[ModelEvent]:

@@ -58,7 +58,7 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("downgraded", result["mappingReason"])
 
     def test_effort_enum_is_stable(self):
-        self.assertEqual(("auto", "off", "low", "medium", "high", "max"), EFFORTS)
+        self.assertEqual(("auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"), EFFORTS)
 
 
 if __name__ == "__main__":

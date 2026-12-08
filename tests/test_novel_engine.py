@@ -41,6 +41,7 @@ class FakeEngine:
         self.calls = []
         self.op_polls = 0
         self.books = [{"id": "p1", "title": "青石城", "path": "/w/books/青石城", "chapters": 2, "words": 7000}]
+        self.ai = {}
 
     def __call__(self, request, timeout=None):
         method = request.get_method()
@@ -49,6 +50,8 @@ class FakeEngine:
         self.calls.append((method, path, body, dict(request.header_items())))
         if path == "/api/projects" and method == "GET":
             return self._json(self.books)
+        if path == "/api/ai/providers" and method == "GET":
+            return self._json(self.ai)
         if path == "/api/projects/create":
             return self._json({"id": "p2", "title": body["title"]})
         if path == "/api/projects/p1/generate":
@@ -104,7 +107,7 @@ class NovelEngineToolTests(unittest.TestCase):
     def test_writes_send_the_manager_marker_and_wait_for_the_operation(self):
         result = self.call("novel.write_chapters", {"projectId": "p1", "count": 2, "wordCount": 3000,
                                                     "wait": True})
-        method, path, body, headers = self.engine.calls[0]
+        method, path, body, headers = [c for c in self.engine.calls if c[0] == "POST"][0]
         self.assertEqual((method, path), ("POST", "/api/projects/p1/generate"))
         self.assertEqual(headers.get("X-novel-helper"), "1")
         self.assertEqual(body["count"], 2)
@@ -276,6 +279,8 @@ class ThinkingLevelTests(unittest.TestCase):
         self.assertEqual(model_efforts("kimi-k3.1-pro", "https://api.moonshot.cn/v1"), ["auto", "low", "high", "max"])
         self.assertEqual(reasoning.native_options("doubao-seed-2.0-pro", "https://ark.cn-beijing.volces.com/api/v3",
                                                   "off"), {"reasoning_effort": "minimal"})
+        self.assertEqual(reasoning.native_options("minimax-m4", "https://api.minimax.io/v1", "xhigh"),
+                         {"reasoning_effort": "xhigh"})
         self.assertEqual(reasoning.native_options("gpt-5.2", "https://api.openai.com/v1", "max"),
                          {"reasoning_effort": "xhigh"})
         self.assertEqual(reasoning.native_options("deepseek/deepseek-v4-pro", "https://openrouter.ai/api/v1", "off"),
@@ -285,9 +290,15 @@ class ThinkingLevelTests(unittest.TestCase):
         self.assertEqual(closest_effort("medium", ["auto", "off", "low", "high", "max"]), "high")
         self.assertEqual(closest_effort("off", ["auto", "low", "high", "max"]), "low")
         self.assertEqual(closest_effort("max", ["auto", "low", "medium", "high"]), "high")
+        self.assertEqual(closest_effort("minimal", ["auto", "low", "high", "max"]), "low")
+        self.assertEqual(reasoning.native_options("gpt-6.2-sol", "https://api.openai.com/v1", "max"),
+                         {"reasoning_effort": "xhigh"})
+        self.assertEqual(reasoning.native_options("gpt-6.2-sol", "https://api.openai.com/v1", "minimal"),
+                         {"reasoning_effort": "minimal"})
         from cw_adapters.novel_engine import effort_map
         self.assertEqual(effort_map(["auto", "off", "low", "high", "max"]),
-                         {"off": "off", "low": "low", "medium": "high", "high": "high", "max": "max"})
+                         {"off": "off", "minimal": "off", "low": "low", "medium": "high", "high": "high",
+                          "xhigh": "high", "max": "max"})
         self.assertEqual(effort_map(["auto"]), {})
 
     def test_writer_request_carries_the_native_fields(self):
@@ -360,7 +371,7 @@ class SubAgentTests(unittest.TestCase):
         self.assertEqual(put["roles"]["A"], {"reasoning_effort": "high"})
         by_id = {a["id"]: a for a in agents}
         self.assertEqual(by_id["writer"]["mode"], "custom")
-        self.assertEqual(by_id["writer"]["efforts"], ["auto", "off", "low", "medium", "high", "max"])
+        self.assertEqual(by_id["writer"]["efforts"], ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"])
         self.assertEqual(by_id["planner"]["mode"], "inherit")
 
     def test_back_to_inherit_effort_only_and_role_option(self):
@@ -392,7 +403,8 @@ class SubAgentTests(unittest.TestCase):
         app.engine = self.tools(engine)
         settings = app.agent_settings()
         self.assertEqual(len(settings["subAgents"]), 5)
-        self.assertEqual([o["id"] for o in settings["effortOptions"]], ["auto", "off", "low", "medium", "high", "max"])
+        self.assertEqual([o["id"] for o in settings["effortOptions"]],
+                         ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"])
         self.assertIn("effectiveEffort", settings["current"])
         api = TestClient(create_app(app, author_token="tok"), base_url="http://127.0.0.1")
         denied = api.put("/api/v1/settings/sub-agents/writer", json={"effort": "low"})
@@ -452,6 +464,20 @@ class PreferenceTests(unittest.TestCase):
             app.update_preferences({"ghost": 1})
         # a fresh Application on the same workspace reads the saved preferences
         self.assertEqual(app.preferences()["webAccess"], False)
+
+
+class WritingDepthTests(unittest.TestCase):
+    def test_writer_level_sets_scene_outlines_and_review_rounds(self):
+        engine = FakeEngine()
+        engine.ai = {"multi_model": True, "roles": {"B": {"reasoning_effort": "xhigh"}}}
+        tools = register_novel_engine_tools(ToolRegistry(), EngineClient("http://127.0.0.1:1", opener=engine))
+        tools.write_chapters({"projectId": "p1", "count": 1}, _ctx())
+        body = [c for c in engine.calls if c[1] == "/api/projects/p1/generate"][-1][2]
+        self.assertEqual((body["scenes"], body["max_revisions"]), (2, 2))
+        engine.ai = {"default_binding": {"reasoning_effort": "minimal"}}
+        tools.write_chapters({"projectId": "p1", "count": 1, "maxRevisions": 1}, _ctx("op-key-654321"))
+        body = [c for c in engine.calls if c[1] == "/api/projects/p1/generate"][-1][2]
+        self.assertEqual((body["scenes"], body["max_revisions"]), (0, 1))
 
 
 if __name__ == "__main__":

@@ -68,6 +68,7 @@ class GatewayModelPort:
                                          "currentModel": current,
                                          "efforts": model_efforts(current, current_url)}]
         models[0]["effortMap"] = effort_map(models[0]["efforts"])
+        models[0]["nativeEfforts"] = [level for level in models[0]["efforts"] if level != "auto"]
         for provider_id, provider in (providers or {}).items():
             if not isinstance(provider, dict) or provider.get("enabled") is False:
                 continue
@@ -80,10 +81,11 @@ class GatewayModelPort:
                                "displayName": model_id, "providerName": name, "source": "custom",
                                "efforts": model_efforts(model_id, str(provider.get("base_url") or ""))})
                 models[-1]["effortMap"] = effort_map(models[-1]["efforts"])
+                models[-1]["nativeEfforts"] = [level for level in models[-1]["efforts"] if level != "auto"]
         return models
 
     def capabilities(self, binding) -> Dict[str, Any]:
-        return {"toolMode": "native", "efforts": ["auto", "off", "low", "medium", "high", "max"],
+        return {"toolMode": "native", "efforts": ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
                 "usageProtocol": "gateway", "streamUsage": "reported_or_unknown",
                 "toolTransport": "chat_with_tools"}
 

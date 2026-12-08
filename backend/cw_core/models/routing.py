@@ -7,7 +7,7 @@ from typing import Any, Dict, Optional
 
 from ..ports.model import Binding
 
-EFFORTS = ("auto", "off", "low", "medium", "high", "max")
+EFFORTS = ("auto", "off", "minimal", "low", "medium", "high", "xhigh", "max")
 SCENE_DEFAULTS = {
     "outline": "high",
     "reader_analysis": "high",

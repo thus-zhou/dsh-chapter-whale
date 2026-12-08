@@ -1,10 +1,10 @@
 """Per-binding reasoning settings, independent of credentials and model routing."""
-LEVELS=('auto','off','low','medium','high','max')
+LEVELS=('auto','off','minimal','low','medium','high','xhigh','max')
 
 
 def validate(value):
     if not isinstance(value,str) or value not in LEVELS:
-        raise ValueError('思考强度必须为auto、off、low、medium、high或max')
+        raise ValueError('思考强度必须为auto、off、minimal、low、medium、high、xhigh或max')
     return value
 
 
@@ -37,12 +37,12 @@ def apply(client,role,setting):
 # ---------------------------------------------------------------------------
 from urllib.parse import urlsplit as _urlsplit
 
-ORDER=('off','low','medium','high','max')
-LABELS={'auto':'自动','off':'不思考','low':'轻度','medium':'适中','high':'深度','max':'极致'}
+ORDER=('off','minimal','low','medium','high','xhigh','max')
+LABELS={'auto':'自动','off':'不思考','minimal':'极速','low':'轻度','medium':'适中','high':'深度','xhigh':'超深','max':'极致'}
 HINTS={'auto':'交给模型和任务阶段决定','off':'直接回答，最快最省',
-       'low':'稍作思考，速度优先','medium':'速度与质量平衡',
-       'high':'认真推敲，适合大纲与审稿','max':'最长思考，最慢也最贵'}
-_QWEN_BUDGET={'low':2048,'medium':8192,'high':24576}
+       'minimal':'几乎不思考，最快','low':'稍作思考，速度优先','medium':'速度与质量平衡',
+       'high':'认真推敲，适合大纲与审稿','xhigh':'反复推敲，更慢更贵','max':'最长思考，最慢也最贵'}
+_QWEN_BUDGET={'minimal':512,'low':2048,'medium':8192,'high':24576,'xhigh':32768}
 
 
 def _host(base_url):
@@ -95,14 +95,14 @@ def profile(model,base_url=''):
     if name.startswith('kimi-k3') or name.startswith('kimi-k4'):
         return 'kimi',('low','high','max'),_effort_field({})
     if name.startswith('minimax-m'):
-        return 'minimax',('low','medium','high','max'),_effort_field({})
+        return 'minimax',('low','medium','high','xhigh','max'),_effort_field({})
     if name.startswith('doubao-seed') or name.startswith('dola-seed'):
-        return 'doubao',('off','low','medium','high'),_effort_field({'off':'minimal'})
+        return 'doubao',('minimal','low','medium','high'),_effort_field({})
     if name.startswith('qwq') or (name.startswith('qwen') and 'thinking' in name):
-        return 'qwen',('low','medium','high','max'),_qwen
+        return 'qwen',('minimal','low','medium','high','xhigh','max'),_qwen
     if name.startswith('qwen3') or name.startswith('qwen-plus') or name.startswith('qwen-max') \
             or name.startswith('qwen-flash') or name.startswith('qwen-turbo'):
-        return 'qwen',('off','low','medium','high','max'),_qwen
+        return 'qwen',('off','minimal','low','medium','high','xhigh','max'),_qwen
     if name.startswith('gemini-2.5'):
         levels=('low','medium','high') if 'pro' in name else ('off','low','medium','high')
         return 'gemini',levels,_effort_field({'off':'none'})
@@ -111,8 +111,8 @@ def profile(model,base_url=''):
     major=name[4:].split('.')[0].split('-')[0] if name.startswith('gpt-') else ''
     if major.isdigit() and int(major)>=5:
         dotted=not name.startswith('gpt-5') or name.startswith('gpt-5.')
-        levels=('off','low','medium','high','max') if dotted else ('off','low','medium','high')
-        return 'openai',levels,_effort_field({'off':'none' if dotted else 'minimal','max':'xhigh'})
+        levels=('off','minimal','low','medium','high','xhigh') if dotted else ('minimal','low','medium','high')
+        return 'openai',levels,_effort_field({'off':'none'})
     if name[:2] in {'o1','o3','o4'} and (len(name)==2 or not name[2].isdigit()):
         return 'openai',('low','medium','high'),_effort_field({})
     return 'plain',(),_generic
@@ -123,16 +123,23 @@ def levels_for(model,base_url=''):
     return ['auto',*[level for level in ORDER if level in profile(model,base_url)[1]]]
 
 
+PREFERENCE={'off':('off','minimal','low'),'minimal':('minimal','off','low'),'low':('low','minimal','medium'),
+            'medium':('medium','high','low'),'high':('high','xhigh','medium'),
+            'xhigh':('xhigh','high','max'),'max':('max','xhigh','high')}
+
+
+def nearest(setting,levels):
+    """Nearest supported level: the agreed preference order, then by distance."""
+    if setting=='auto' or not levels:return 'auto'
+    for candidate in PREFERENCE.get(setting,(setting,)):
+        if candidate in levels:return candidate
+    rank=ORDER.index(setting)
+    return min(levels,key=lambda level:(abs(ORDER.index(level)-rank),-ORDER.index(level)))
+
+
 def closest(setting,model,base_url=''):
     """Map a saved level onto one this model supports (e.g. medium on DeepSeek -> high)."""
-    setting=validate(setting)
-    levels=profile(model,base_url)[1]
-    if setting=='auto' or setting in levels:return setting
-    if not levels:return 'auto'
-    if setting=='off':return levels[0]
-    rank=ORDER.index(setting)
-    above=[level for level in levels if ORDER.index(level)>=rank]
-    return above[0] if above else levels[-1]
+    return nearest(validate(setting),profile(model,base_url)[1])
 
 
 def native_options(model,base_url,setting):

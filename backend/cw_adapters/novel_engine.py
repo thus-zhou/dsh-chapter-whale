@@ -90,9 +90,9 @@ def model_efforts(model_id: str, base_url: str = "") -> list:
     return levels_for(model_id, base_url)
 
 
-EFFORT_ORDER = ["auto", "off", "low", "medium", "high", "max"]
+EFFORT_ORDER = ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
 # GPT-style scale shown for every thinking model, whatever its native levels.
-EFFORT_SCALE = ["low", "medium", "high", "max"]
+EFFORT_SCALE = ["minimal", "low", "medium", "high", "xhigh", "max"]
 
 
 def effort_map(efforts: list) -> dict:
@@ -103,28 +103,39 @@ def effort_map(efforts: list) -> dict:
             if level != "off" or "off" in efforts}
 
 
+# What each thinking level means for the writing pipeline, on top of the
+# model's own thinking: scene outlines before drafting (0–3 rounds) and
+# review/revise passes after it (0–3).
+WRITING_DEPTH = {
+    "auto": {"scenes": 0, "max_revisions": 1, "summary": "按默认流程：直接写，审稿一轮"},
+    "off": {"scenes": 0, "max_revisions": 0, "summary": "不列细纲、不自检，最快"},
+    "minimal": {"scenes": 0, "max_revisions": 0, "summary": "不列细纲、不自检，最快"},
+    "low": {"scenes": 0, "max_revisions": 1, "summary": "直接写，快速自检一轮"},
+    "medium": {"scenes": 1, "max_revisions": 1, "summary": "先列细纲，再写，自检一轮"},
+    "high": {"scenes": 2, "max_revisions": 1, "summary": "分场景细纲＋设定核对，自检一轮"},
+    "xhigh": {"scenes": 2, "max_revisions": 2, "summary": "分场景细纲，逐段审稿，两轮一致性检查"},
+    "max": {"scenes": 3, "max_revisions": 3, "summary": "最细的场景规划，最多三轮审改"},
+}
+
+
 def effort_options() -> list:
     try:
         from integration.reasoning import HINTS, LABELS
     except ImportError:
         HINTS, LABELS = {}, {}
-    return [{"id": level, "label": LABELS.get(level, level), "hint": HINTS.get(level, "")}
+    return [{"id": level, "label": LABELS.get(level, level), "hint": HINTS.get(level, ""),
+             "writing": WRITING_DEPTH.get(level, {}).get("summary", "")}
             for level in EFFORT_ORDER]
 
 
 def closest_effort(effort: str, efforts: list) -> str:
     """The level actually used when a saved level is not offered by the chosen model."""
     effort = effort if effort in EFFORT_ORDER else "auto"
-    if effort in efforts:
-        return effort
-    graded = [level for level in EFFORT_ORDER[1:] if level in efforts]
-    if effort == "auto" or not graded:
-        return "auto"
-    if effort == "off":
-        return graded[0]
-    rank = EFFORT_ORDER.index(effort)
-    above = [level for level in graded if EFFORT_ORDER.index(level) >= rank]
-    return above[0] if above else graded[-1]
+    try:
+        from integration.reasoning import nearest
+    except ImportError:
+        return effort if effort in efforts else "auto"
+    return nearest(effort, [level for level in efforts if level != "auto"])
 
 
 # Writing-engine roles A–E presented as sub-agents the chief editor dispatches.
@@ -398,6 +409,7 @@ class NovelEngineTools:
                         modelId=model_id if custom else None,
                         modelName=model_id, providerName=str((provider or {}).get("name") or ""),
                         effort=effort, efforts=efforts, effortMap=effort_map(efforts),
+                        nativeEfforts=[level for level in efforts if level != "auto"],
                         effectiveEffort=closest_effort(effort, efforts))
             if spec.get("option"):
                 option = spec["option"]
@@ -414,7 +426,7 @@ class NovelEngineTools:
         if spec is None:
             raise Invalid(f"unknown sub-agent {agent_id}")
         if effort is not None and effort not in EFFORT_ORDER:
-            raise Invalid("思考强度必须为 auto、off、low、medium、high 或 max")
+            raise Invalid("思考强度必须为 auto、off、minimal、low、medium、high、xhigh 或 max")
         if mode not in (None, "inherit", "custom"):
             raise Invalid("mode must be inherit or custom")
         listing = self.client.get("/api/ai/providers") or {}
@@ -536,11 +548,24 @@ class NovelEngineTools:
         op = self.client.post(f"/api/projects/{_pid(args)}/plan", {"count": count})
         return self._dispatch(op, ctx, args, f"规划后续 {count} 章细纲")
 
+    def writer_effort(self) -> str:
+        """The writer sub-agent's thinking level (falls back to the default binding's)."""
+        try:
+            listing = self.client.get("/api/ai/providers") or {}
+        except CwError:
+            return "auto"
+        own = (listing.get("roles") or {}).get("B") or {} if listing.get("multi_model") else {}
+        effort = own.get("reasoning_effort") or (listing.get("default_binding") or {}).get("reasoning_effort")
+        return effort if effort in EFFORT_ORDER else "auto"
+
     def write_chapters(self, args, ctx):
         count = min(30, max(1, int(args.get("count") or 1)))
         words = min(10000, max(500, int(args.get("wordCount") or 3500)))
+        depth = WRITING_DEPTH.get(self.writer_effort(), WRITING_DEPTH["auto"])
+        revisions = args.get("maxRevisions") if args.get("maxRevisions") is not None else depth["max_revisions"]
+        scenes = args.get("scenes") if args.get("scenes") is not None else depth["scenes"]
         body = {"count": count, "word_count": words,
-                "max_revisions": min(3, max(0, int(args.get("maxRevisions") if args.get("maxRevisions") is not None else 1)))}
+                "max_revisions": min(3, max(0, int(revisions))), "scenes": min(3, max(0, int(scenes)))}
         if ctx.op_id:
             key = "".join(ch for ch in ctx.op_id if ch.isalnum() or ch in "-_")[-64:]
             if len(key) >= 8:

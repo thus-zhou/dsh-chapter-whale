@@ -202,7 +202,7 @@ class AIService:
     def _reasoning_options(self, effort=None):
         # User settings take precedence over automatic stage recommendations;
         # an explicit Agent request effort is scoped to this invocation only.
-        if effort is not None and effort not in {'auto', 'off', 'low', 'medium', 'high', 'max'}:
+        if effort is not None and effort not in {'auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}:
             raise ValueError('Unsupported reasoning effort')
         setting = self.reasoning_setting if effort is None else effort
         # Gateways accept OpenAI effort names and map their native levels.

@@ -4119,9 +4119,11 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
         const AGENT_EFFORTS = [
           { value: 'auto', label: '自动' },
           { value: 'off', label: '不思考' },
+          { value: 'minimal', label: '极速' },
           { value: 'low', label: '轻度' },
           { value: 'medium', label: '适中' },
           { value: 'high', label: '深度' },
+          { value: 'xhigh', label: '超深' },
           { value: 'max', label: '极致' },
         ];
 
@@ -4289,6 +4291,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 'aria-pressed': isAuto, onClick: () => onChange('auto'),
               }, '自动')) : null,
             hint && hint.hint ? e('div', { className: 'cw-agent-effort-hint' }, hint.hint,
+              hint.writing ? e('span', { className: 'cw-agent-effort-writing' }, ` · 写作流程：${hint.writing}`) : null,
               actual ? e('span', { className: 'cw-agent-effort-actual' }, `（此模型最接近的是「${agentEffortLabel(options, actual)}」）`) : null) : null);
         }
 

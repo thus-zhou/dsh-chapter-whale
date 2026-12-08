@@ -248,7 +248,7 @@ class Application:
                 subscriptions = []
         return {"models": models,
                 "current": {**current, "effort": effort, "effectiveEffort": closest_effort(effort, offered)},
-                "efforts": list(EFFORTS), "effortOptions": effort_options(), "effortScale": ["low", "medium", "high", "max"],
+                "efforts": list(EFFORTS), "effortOptions": effort_options(), "effortScale": ["minimal", "low", "medium", "high", "xhigh", "max"],
                 "revision": config.get("revision", 0), "providers": providers, "subAgents": sub_agents,
                 "subscriptions": subscriptions, "preferences": self.preferences()}
 
