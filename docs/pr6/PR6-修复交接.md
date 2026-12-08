@@ -2,7 +2,7 @@
 
 ## 2026-12-08 交接 · Draft PR #7
 
-**继续在 `fix/pr6-security-wave1` 工作。当前不可合并或发行。** 起点为 `98f648d`，最终代码回归对应 `8b8dbb0df2c6a02f69232c1b76bb5c2aee1983a4`。文末保留起点记录供追溯。
+**继续在 `fix/pr6-security-wave1` 工作。当前不可合并或发行。** 起点为 `98f648d`，下表完整回归对应 `8b8dbb0df2c6a02f69232c1b76bb5c2aee1983a4`。文末保留起点记录供追溯。
 
 ### 已推送的本地候选修复
 
@@ -19,6 +19,12 @@
 | B12 | F222 的状态表更新按首列标识精确匹配，已用包含关系和其他列出现同名的表格验证。F201 仍须把旧写作器策略决策与费用账目贯通。 |
 
 提交顺序为 `627a106`（B09）、`fba1098`（迁移、宿主、发行与账本边界）、`3fd4772`（ACL、基线索引、Workbench 测试入口）、`42a8e9c`（异步终态、macOS 依赖锁）、`8b8dbb0`（跨平台路径识别、原生安装 CI 与交接）。GitHub CLI 的本地登录失效，本轮使用 Git 取得 PR head，通过同一分支追加提交并核对 `refs/pull/7/head`。
+
+### Windows 并发锁补修
+
+Windows 3.13 CI 的并发 style 计数用例返回 `lock_unavailable`。用真实 Windows 字节范围锁可稳定复现其中一条故障路径：其他句柄已锁住空文件的第一个字节时，旧代码会先写占位字节，在 flush 处报 PermissionError，调用方无法按锁竞争重试。本次改为无截断地打开永久锁文件，直接获取 OS 锁。既有文件内容、线程内重入以及线程/进程间互斥均保留。
+
+补修前两个新用例分别得到 1 次断言失败、1 次 PermissionError；补修后 `integration.test_lock_manager` 与 `integration.test_style_rules` 共 28/28 通过。下表保留前一次整体验证，以便对照 CI 重跑。
 
 ### 实际执行记录
 
