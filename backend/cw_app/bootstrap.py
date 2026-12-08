@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
@@ -49,7 +50,18 @@ from cw_core.jobs.scheduler import JobStore
 
 
 PERSISTENT_GRANT_TTL = timedelta(hours=24)
+ALWAYS_GRANT_TTL = timedelta(days=365)
+ALWAYS_GRANT_USES = 1_000_000
 PERSISTENT_GRANT_USES = 20
+
+
+DENIED_LABELS = {
+    "novel.publish": "发布到番茄", "novel.schedule_daily_publish": "开启自动发布的日更",
+    "novel.fanqie_login": "打开番茄登录窗口", "novel.restore_chapter": "恢复章节旧版本",
+    "novel.write_chapters": "写新章节", "novel.polish_chapter": "精修章节", "novel.plan_chapters": "规划细纲",
+    "novel.schedule_daily": "创建日更计划", "novel.write_outline": "改写大纲", "novel.write_settings": "修改创作约定",
+    "os.shell": "在电脑上运行命令", "os.run_script": "运行脚本", "web.fetch": "打开网页",
+}
 
 
 class Application:
@@ -62,6 +74,8 @@ class Application:
         host: Optional[HostCapabilities] = None,
         fanqie=None,
         host_policy: Optional[HostPolicy] = None,
+        auto_allow=None,
+        system_prompt: Optional[str] = None,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -76,7 +90,9 @@ class Application:
                                         authorizer=lambda **_: True)
         self.host = host or HostCapabilities()
         self.host_policy = host_policy or HostPolicy(allowedRoots=(str(self.root),))
-        self.policy = PolicyEngine(self.grants, self.approvals, self.clock, host_policy=self.host_policy)
+        self.policy = PolicyEngine(self.grants, self.approvals, self.clock, host_policy=self.host_policy,
+                                   auto_allow=auto_allow)
+        self.policy.run_session = lambda run_id: self.store.run(run_id)["sessionId"]
         self.prices = PriceBook(self.db, self.clock)
         self.ledger = UsageLedger(self.db, self.clock, self.prices)
         self.config = ConfigService(self.db, self.clock)
@@ -106,6 +122,7 @@ class Application:
         register_shell_tools(self.tools)
         register_model_tools(self.tools)
         register_book_tools(self.tools)
+        self._register_ask_tool()
         self.services = {
             "model_catalog": self.model,
             "price_book": self.prices,
@@ -123,7 +140,16 @@ class Application:
         self.loop = AgentLoop(model=self.model, tools=self.tools, policy=self.policy, journal=self.journal,
                               store=self.store, clock=self.clock, ledger=self.ledger,
                               router=self._route, services=self.services,
-                              limits=LoopLimits(max_rounds=16, max_calls=32))
+                              limits=LoopLimits(max_rounds=100_000, max_calls=100_000),
+                              system_prompt=system_prompt)
+        # Author preferences (settings page): standing instructions, autonomy
+        # and tool switches, applied live to the policy and every turn.
+        self._preferences_path = self.root / ".chapterwhale" / "preferences.json"
+        base_allow = auto_allow
+        self.policy.auto_allow = self._autopilot_with(base_allow) if base_allow is not None else None
+        self.policy.deny_hook = self._preference_denies
+        self.loop.author_instructions = lambda: self.preferences()["customInstructions"]
+        self.loop.task_limits = self._task_limits
         self._turn_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="chapterwhale-turn")
         # A new Application owns a freshly opened workspace: recover provider
         # attempts left by a previous process before any new reservation.
@@ -189,7 +215,225 @@ class Application:
                                 default_effort=config["defaultEffort"])
         return binding, effort["effective"], scene
 
+    # -- agent model settings ---------------------------------------------
+    def agent_settings(self) -> Dict[str, Any]:
+        """Model and thinking-effort choices for the chat window."""
+        from cw_core.models.routing import EFFORTS
+
+        try:
+            config = self.config.snapshot()
+        except NotFound:
+            config = {"defaultBinding": {"providerId": self.binding.provider_id,
+                                         "modelId": self.binding.model_id},
+                      "defaultEffort": "auto", "revision": 0}
+        try:
+            models = list(self.model.list_models())
+        except Exception:  # noqa: BLE001 - discovery is optional
+            models = []
+        current = dict(config.get("defaultBinding") or {})
+        known = {(m.get("providerId"), m.get("modelId")) for m in models}
+        if models and (current.get("providerId"), current.get("modelId")) not in known:
+            first = next((m for m in models if m.get("default")), models[0])
+            current = {"providerId": first.get("providerId"), "modelId": first.get("modelId")}
+        engine = getattr(self, "engine", None)
+        providers: List[Dict[str, Any]] = []
+        if engine is not None:
+            try:
+                providers = engine.providers_status()
+            except Exception:  # noqa: BLE001 - the picker still works without presets
+                providers = []
+        effort = config.get("defaultEffort") or "auto"
+        chosen = next((m for m in models if (m.get("providerId"), m.get("modelId")) ==
+                       (current.get("providerId"), current.get("modelId"))), None)
+        from cw_adapters.novel_engine import closest_effort, effort_options, workflow_options
+
+        offered = list((chosen or {}).get("efforts") or EFFORTS)
+        sub_agents: List[Dict[str, Any]] = []
+        subscriptions: List[Dict[str, Any]] = []
+        if engine is not None:
+            try:
+                sub_agents = engine.sub_agents()["subAgents"]
+            except Exception:  # noqa: BLE001 - sub-agent routing needs the engine
+                sub_agents = []
+            try:
+                subscriptions = engine.subscriptions()
+            except Exception:  # noqa: BLE001
+                subscriptions = []
+        return {"models": models,
+                "current": {**current, "effort": effort, "effectiveEffort": closest_effort(effort, offered)},
+                "efforts": list(EFFORTS), "effortOptions": effort_options(), "workflowOptions": workflow_options(), "effortScale": ["minimal", "low", "medium", "high", "xhigh", "max"],
+                "revision": config.get("revision", 0), "providers": providers, "subAgents": sub_agents,
+                "subscriptions": subscriptions, "preferences": self.preferences_view()}
+
+    PREFERENCE_DEFAULTS = {"customInstructions": "", "autonomy": "auto", "webAccess": True,
+                           "computerAccess": True, "confirmPublish": True, "askBeforeOverwrite": False,
+                           "workflow": "auto", "taskMaxMinutes": None, "taskMaxModelCalls": None}
+    # Tools that replace author text (old text is kept as a version/backup).
+    OVERWRITE_TOOLS = ("novel.write_outline", "novel.write_settings", "novel.restore_chapter")
+
+    def preferences(self) -> Dict[str, Any]:
+        prefs = dict(self.PREFERENCE_DEFAULTS)
+        try:
+            stored = json.loads(self._preferences_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            stored = {}
+        if isinstance(stored, dict):
+            prefs.update({k: v for k, v in stored.items() if k in prefs and k != "confirmPublish"})
+        return prefs
+
+    def update_preferences(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        raw = dict(patch or {})
+        budget_given = "dailyBudgetCny" in raw
+        budget = raw.pop("dailyBudgetCny", None)
+        # A task limit set to null/0 means "no limit" and must be storable.
+        cleared = {k: None for k in ("taskMaxMinutes", "taskMaxModelCalls") if k in raw and not raw[k]}
+        patch = {k: v for k, v in raw.items() if v is not None and k not in cleared}
+        unknown = set(patch) - set(self.PREFERENCE_DEFAULTS)
+        if unknown:
+            raise Invalid(f"unknown preference {', '.join(sorted(unknown))}")
+        if "confirmPublish" in patch and patch["confirmPublish"] is not True:
+            raise Invalid("发布到平台始终需要作者确认，不能关闭")
+        if "customInstructions" in patch:
+            text = patch["customInstructions"]
+            if not isinstance(text, str) or len(text) > 4000:
+                raise Invalid("自定义指令最多 4000 字")
+        for key, top in (("taskMaxMinutes", 24 * 60), ("taskMaxModelCalls", 10000)):
+            if key in patch and (type(patch[key]) is not int or not 1 <= patch[key] <= top):
+                raise Invalid(f"{key} must be a whole number between 1 and {top}, or empty for no limit")
+        patch.update(cleared)
+        if "workflow" in patch and patch["workflow"] not in ("auto", "direct", "light", "standard", "full"):
+            raise Invalid("workflow must be auto, direct, light, standard or full")
+        if "autonomy" in patch and patch["autonomy"] not in ("auto", "ask"):
+            raise Invalid("autonomy must be auto or ask")
+        for key in ("webAccess", "computerAccess", "askBeforeOverwrite"):
+            if key in patch and not isinstance(patch[key], bool):
+                raise Invalid(f"{key} must be true or false")
+        if budget_given:
+            engine = getattr(self, "engine", None)
+            if engine is None:
+                from cw_core.errors import CapabilityUnavailable
+                raise CapabilityUnavailable("the spend cap needs the writing engine")
+            if budget in ("", 0, "0"):
+                budget = None
+            engine.set_daily_budget(None if budget is None else str(budget))
+        prefs = {**self.preferences(), **patch}
+        self._preferences_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._preferences_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(prefs, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, self._preferences_path)
+        return self.preferences_view()
+
+    def _task_limits(self) -> Dict[str, Any]:
+        prefs = self.preferences()
+        minutes, calls = prefs.get("taskMaxMinutes"), prefs.get("taskMaxModelCalls")
+        return {"maxSeconds": minutes * 60 if minutes else None, "maxModelCalls": calls or None}
+
+    def preferences_view(self) -> Dict[str, Any]:
+        """Preferences plus the engine-held spend cap, as the settings page shows them."""
+        view = self.preferences()
+        engine = getattr(self, "engine", None)
+        try:
+            view["dailyBudgetCny"] = engine.daily_budget() if engine is not None else None
+        except Exception:  # noqa: BLE001 - the page still works without the cap
+            view["dailyBudgetCny"] = None
+        return view
+
+    def _autopilot_with(self, base_allow):
+        def allow(spec) -> bool:
+            prefs = self.preferences()
+            if prefs["autonomy"] != "auto":
+                return False
+            if prefs["askBeforeOverwrite"] and spec.id in self.OVERWRITE_TOOLS:
+                return False
+            return base_allow(spec)
+        return allow
+
+    def _preference_denies(self, tool) -> Optional[str]:
+        prefs = self.preferences()
+        if not prefs["webAccess"] and tool.id.startswith("web."):
+            return "作者在设置里关闭了联网"
+        if not prefs["computerAccess"] and tool.id.startswith(("shell.", "fs.")):
+            return "作者在设置里关闭了电脑操作"
+        return None
+
+    def subscription_action(self, action: str, login_id: str = "") -> Dict[str, Any]:
+        engine = getattr(self, "engine", None)
+        if engine is None:
+            from cw_core.errors import CapabilityUnavailable
+            raise CapabilityUnavailable("subscription sign-in needs the writing engine")
+        if action == "start":
+            return engine.chatgpt_login_start()
+        if action == "poll":
+            view = engine.chatgpt_login_poll(login_id)
+            if view.get("status") == "success":
+                view["settings"] = self.agent_settings()
+            return view
+        if action == "logout":
+            engine.chatgpt_logout()
+            return self.agent_settings()
+        raise Invalid(f"unknown action {action}")
+
+    def chapter_history(self, action: str, project_id: str, chapter: int, **kwargs: Any) -> Dict[str, Any]:
+        engine = getattr(self, "engine", None)
+        if engine is None:
+            from cw_core.errors import CapabilityUnavailable
+            raise CapabilityUnavailable("chapter history needs the writing engine")
+        args = {"projectId": project_id, "chapter": chapter, **kwargs}
+        if action == "list":
+            return engine.chapter_versions(args)
+        if action == "diff":
+            return engine.chapter_diff(args)
+        if action == "restore":
+            return engine.restore_chapter(args)
+        raise Invalid(f"unknown action {action}")
+
+    def update_sub_agent(self, agent_id: str, **changes: Any) -> Dict[str, Any]:
+        engine = getattr(self, "engine", None)
+        if engine is None:
+            from cw_core.errors import CapabilityUnavailable
+            raise CapabilityUnavailable("sub-agents need the writing engine")
+        engine.update_sub_agent(agent_id, **changes)
+        return self.agent_settings()
+
+    def configure_provider(self, preset_id: str, api_key: str) -> Dict[str, Any]:
+        engine = getattr(self, "engine", None)
+        if engine is None:
+            from cw_core.errors import CapabilityUnavailable
+            raise CapabilityUnavailable("provider presets need the writing engine")
+        result = engine.configure_provider(preset_id, api_key)
+        return {**self.agent_settings(), "configured": result}
+
+    def update_agent_settings(self, *, provider_id: Optional[str] = None, model_id: Optional[str] = None,
+                              effort: Optional[str] = None) -> Dict[str, Any]:
+        diff: Dict[str, Any] = {}
+        if provider_id or model_id:
+            if not (provider_id and model_id):
+                raise Invalid("providerId and modelId must be set together")
+            known = {(m.get("providerId"), m.get("modelId")) for m in (self.model.list_models() or [])}
+            if known and (provider_id, model_id) not in known:
+                raise Invalid(f"model {provider_id}/{model_id} is not available")
+            diff["defaultBinding"] = {"providerId": provider_id, "modelId": model_id}
+        if effort is not None:
+            from cw_core.models.routing import EFFORTS
+            if effort not in EFFORTS:
+                raise Invalid(f"unknown effort {effort}")
+            diff["defaultEffort"] = effort
+        if not diff:
+            return self.agent_settings()
+        revision = int(self.config.snapshot().get("revision", 0))
+        proposal = self.config.propose(diff=diff, expected_rev=revision, op_id=new_id("op"))
+        self.config.apply(proposal["proposalId"])
+        return self.agent_settings()
+
     # -- sessions and turns -----------------------------------------------
+    def project_session(self, project_id: str) -> Dict[str, Any]:
+        """The one main conversation of an engine book (created on first use)."""
+        project_id = str(project_id or "").strip()
+        if not project_id or len(project_id) > 64 or not all(ch.isalnum() or ch in "-_" for ch in project_id):
+            raise Invalid("invalid projectId")
+        label = f"project:{project_id}"
+        return self.journal.session_by_label(label) or self.journal.create_session(label=label)
+
     def create_session(self, *, book_id: Optional[str] = None, label: str = "") -> Dict[str, Any]:
         if book_id:
             self.open_book(book_id)
@@ -199,7 +443,9 @@ class Application:
                     run_mode: str = "interactive", attachments: Optional[List[Dict[str, Any]]] = None,
                     subject: str = "author:local", budget: Optional[Dict[str, Any]] = None,
                     expected_session_rev: Optional[int] = None, scene: Optional[str] = None,
-                    execute: bool = True) -> Dict[str, Any]:
+                    execute: bool = True, mode: str = "auto") -> Dict[str, Any]:
+        if mode not in ("auto", "chat", "plan"):
+            raise Invalid("mode must be auto, chat or plan")
         if scene is not None and scene not in SCENE_DEFAULTS:
             raise Invalid(f"unknown scene {scene!r}")
         session = self.journal.session(session_id)
@@ -227,7 +473,7 @@ class Application:
         started = self.loop.start_run(
             session_id=session_id, book_id=session["bookId"], subject=subject, text=text,
             client_message_id=client_message_id, attachments=attachments, run_mode=run_mode,
-            budget=budget, purpose=scene or "turn",
+            budget=budget, purpose="plan" if mode == "plan" else (scene or "turn"),
         )
         if started.get("deduped"):
             return {"deduped": True, **started["response"]}
@@ -261,19 +507,200 @@ class Application:
     def submit_turn_async(self, session_id: str, text: str, *, client_message_id: Optional[str] = None,
                           run_mode: str = "interactive", attachments: Optional[List[Dict[str, Any]]] = None,
                           subject: str = "author:local", budget: Optional[Dict[str, Any]] = None,
-                          expected_session_rev: Optional[int] = None, scene: Optional[str] = None) -> Dict[str, Any]:
-        """Persist and acknowledge a turn without holding the HTTP request open."""
+                          expected_session_rev: Optional[int] = None, scene: Optional[str] = None,
+                          mode: str = "auto", queue: str = "parallel") -> Dict[str, Any]:
+        """Persist and acknowledge a turn without holding the HTTP request open.
+
+        While a task of this conversation is still working, ``queue`` says what
+        the new message does: "steer" folds it into that task at its next safe
+        point, "after" waits for it to finish, "parallel" starts right away."""
+        if queue not in ("parallel", "after", "steer"):
+            raise Invalid("queue must be parallel, after or steer")
+        active = self._active_run(session_id)
+        if queue == "steer" and active is not None and active["state"] in ("queued", "running"):
+            from cw_core.agent.controls import RunControls
+
+            message = self.journal.add_message(session_id, role="user", text=text,
+                                               client_message_id=client_message_id)
+            RunControls(self.store).apply(active["run_id"], action="amend", op_id=client_message_id or new_id("op"),
+                                          amendment={"text": text})
+            self.journal.bump_session_revision(session_id)
+            return {"steered": True, "runId": active["run_id"], "messageId": message["messageId"],
+                    "state": "running"}
+        if queue == "steer":
+            queue = "after"
         response = self.submit_turn(session_id, text, client_message_id=client_message_id,
                                     run_mode=run_mode, attachments=attachments, subject=subject,
                                     budget=budget, expected_session_rev=expected_session_rev,
-                                    scene=scene, execute=False)
+                                    scene=scene, execute=False, mode=mode)
+        if not response.get("deduped") and response.get("runId") and queue == "after" and active is not None:
+            self._queue_table()
+            with self.db.tx():
+                self.db.execute("INSERT OR REPLACE INTO turn_queue (run_id, session_id, message_id, client_message_id,"
+                                " run_mode, created_utc) VALUES (?,?,?,?,?,?)",
+                                (response["runId"], session_id, response["messageId"], client_message_id,
+                                 run_mode, iso_utc(self.clock.now())))
+            return {**response, "queued": True}
         if not response.get("deduped") and response.get("runId"):
             self._turn_executor.submit(self._execute_submitted_turn, session_id, response["runId"],
                                        response["messageId"], client_message_id, run_mode)
         return response
 
+    # -- ask card ---------------------------------------------------------
+    def _question_table(self) -> bool:
+        self.db.execute("CREATE TABLE IF NOT EXISTS questions (question_id TEXT PRIMARY KEY, run_id TEXT NOT NULL,"
+                        " session_id TEXT NOT NULL, text TEXT NOT NULL, options_json TEXT NOT NULL,"
+                        " status TEXT NOT NULL, answer TEXT, created_utc TEXT NOT NULL)")
+        return True
+
+    def _register_ask_tool(self) -> None:
+        from cw_core.agent.registry import Tool
+        from cw_core.policy.engine import ToolSpec
+
+        spec = ToolSpec(
+            id="agent.ask_author", version="1.0.0", risk=0, effect="read",
+            description=("只在故事真正走到岔路、而且选哪条会明显改变后面剧情时，向作者提一个问题并给出 2–3 个选项，"
+                         "然后停下等作者选。普通细节自己决定，不要问。"),
+            input_schema={"type": "object", "required": ["question", "options"], "properties": {
+                "question": {"type": "string", "description": "一句话问题"},
+                "options": {"type": "array", "minItems": 2, "maxItems": 3,
+                            "items": {"type": "string"}, "description": "2–3 个可选方向，每个一句话"},
+                "recommended": {"type": "integer", "description": "你推荐的选项序号，从 0 开始"}}})
+
+        def ask(args, ctx):
+            options = [str(o).strip() for o in (args.get("options") or []) if str(o).strip()][:3]
+            question = str(args.get("question") or "").strip()
+            if not question or len(options) < 2:
+                raise Invalid("需要一个问题和 2–3 个选项")
+            self._question_table()
+            qid = new_id("q")
+            rec = args.get("recommended")
+            payload = {"options": options, "recommended": rec if isinstance(rec, int) and 0 <= rec < len(options) else None}
+            with self.db.tx():
+                self.db.execute("INSERT INTO questions (question_id, run_id, session_id, text, options_json, status,"
+                                " created_utc) VALUES (?,?,?,?,?,?,?)",
+                                (qid, ctx.run_id, ctx.session_id, question, json.dumps(payload, ensure_ascii=False),
+                                 "open", iso_utc(self.clock.now())))
+            # Stop at the next safe point and wait for the author's pick.
+            self.store.transition(ctx.run_id, "paused")
+            return {"asked": True, "questionId": qid, "note": "问题已交给作者，等作者回答后会继续。"}
+
+        self.tools.register(Tool(spec=spec, handler=ask))
+
+    def _pending_question(self, session_id: str, run: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not run or run.get("status") != "paused":
+            return None
+        self._question_table()
+        row = self.db.one("SELECT * FROM questions WHERE run_id=? AND status='open' ORDER BY created_utc DESC LIMIT 1",
+                          (run["runId"],))
+        if row is None:
+            return None
+        payload = json.loads(row["options_json"])
+        return {"questionId": row["question_id"], "runId": row["run_id"], "text": row["text"],
+                "options": payload.get("options") or [], "recommended": payload.get("recommended")}
+
+    def answer_question(self, question_id: str, *, choice: Optional[int] = None, text: Optional[str] = None,
+                        delegate: bool = False) -> Dict[str, Any]:
+        self._question_table()
+        row = self.db.one("SELECT * FROM questions WHERE question_id=?", (question_id,))
+        if row is None:
+            raise NotFound("question not found")
+        if row["status"] != "open":
+            raise Conflict("这个问题已经回答过了")
+        options = json.loads(row["options_json"]).get("options") or []
+        if delegate:
+            answer, shown = "你（主编）自己决定，选你认为对故事最好的方向，并简单说明理由", "让主编决定"
+        elif choice is not None:
+            if not 0 <= int(choice) < len(options):
+                raise Invalid("choice out of range")
+            answer = shown = options[int(choice)]
+        else:
+            answer = shown = str(text or "").strip()
+            if not answer:
+                raise Invalid("请选一个选项或写下你的想法")
+        run = self.store.run(row["run_id"])
+        if run["state"] != "paused":
+            raise Conflict("这个任务已经不在等你回答了")
+        with self.db.tx():
+            self.db.execute("UPDATE questions SET status='answered', answer=? WHERE question_id=?",
+                            (answer, question_id))
+        self.journal.add_message(row["session_id"], role="user", text=f"{row['text']}\n→ {shown}")
+        self.store.transition(row["run_id"], "queued", amendment={"text": answer, "kind": "answer",
+                                                                  "opId": f"answer-{question_id}"})
+        self._turn_executor.submit(self._resume_in_background, row["run_id"])
+        return {"questionId": question_id, "answer": shown, "runId": row["run_id"]}
+
+    # -- per-conversation queue ------------------------------------------
+    def _queue_table(self) -> bool:
+        self.db.execute("CREATE TABLE IF NOT EXISTS turn_queue (run_id TEXT PRIMARY KEY, session_id TEXT NOT NULL,"
+                        " message_id TEXT, client_message_id TEXT, run_mode TEXT, created_utc TEXT NOT NULL)")
+        return True
+
+    def _active_run(self, session_id: str, exclude: Optional[str] = None):
+        self._queue_table()
+        return self.db.one(
+            "SELECT run_id, state FROM runs WHERE session_id=? AND state IN ('queued','running','awaiting_approval')"
+            " AND run_id NOT IN (SELECT run_id FROM turn_queue) AND run_id != ?"
+            " ORDER BY created_utc DESC, rowid DESC LIMIT 1", (session_id, exclude or ""))
+
+    def queued_turns(self, session_id: str) -> List[Dict[str, Any]]:
+        self._queue_table()
+        rows = self.db.query("SELECT q.run_id, q.message_id, q.created_utc, m.text FROM turn_queue q"
+                             " LEFT JOIN messages m ON m.message_id=q.message_id"
+                             " WHERE q.session_id=? ORDER BY q.created_utc, q.rowid", (session_id,))
+        return [{"runId": r["run_id"], "messageId": r["message_id"], "text": r["text"] or "",
+                 "createdUtc": r["created_utc"]} for r in rows]
+
+    def edit_queued_turn(self, run_id: str, text: str) -> Dict[str, Any]:
+        text = str(text or "").strip()
+        if not text:
+            raise Invalid("text is required")
+        self._queue_table()
+        row = self.db.one("SELECT message_id, session_id FROM turn_queue WHERE run_id=?", (run_id,))
+        if row is None:
+            raise Conflict("这条消息已经开始执行，不能再改")
+        with self.db.tx():
+            self.db.execute("UPDATE messages SET text=? WHERE message_id=?", (text, row["message_id"]))
+        return {"runId": run_id, "text": text}
+
+    def delete_queued_turn(self, run_id: str) -> Dict[str, Any]:
+        self._queue_table()
+        row = self.db.one("SELECT session_id FROM turn_queue WHERE run_id=?", (run_id,))
+        if row is None:
+            raise Conflict("这条消息已经开始执行，不能再删；可以停止它")
+        with self.db.tx():
+            self.db.execute("DELETE FROM turn_queue WHERE run_id=?", (run_id,))
+        self.store.transition(run_id, "cancelled")
+        return {"runId": run_id, "cancelled": True}
+
+    def _drain_queue(self, session_id: str) -> None:
+        """Start the next waiting message once the conversation is free."""
+        try:
+            self._queue_table()
+            if self._active_run(session_id) is not None:
+                return
+            row = self.db.one("SELECT * FROM turn_queue WHERE session_id=? ORDER BY created_utc, rowid LIMIT 1",
+                              (session_id,))
+            if row is None:
+                return
+            with self.db.tx():
+                cursor = self.db.execute("DELETE FROM turn_queue WHERE run_id=?", (row["run_id"],))
+            if getattr(cursor, "rowcount", 1) == 0:
+                return
+            self._turn_executor.submit(self._execute_submitted_turn, session_id, row["run_id"],
+                                       row["message_id"], row["client_message_id"], row["run_mode"] or "interactive")
+        except Exception:  # noqa: BLE001 - a queue hiccup must not break the finished turn
+            logging.getLogger(__name__).exception("could not start the next queued message")
+
     def _execute_submitted_turn(self, session_id: str, run_id: str, message_id: str,
                                 client_message_id: Optional[str], run_mode: str) -> None:
+        try:
+            self._run_submitted_turn(session_id, run_id, message_id, client_message_id, run_mode)
+        finally:
+            self._drain_queue(session_id)
+
+    def _run_submitted_turn(self, session_id: str, run_id: str, message_id: str,
+                            client_message_id: Optional[str], run_mode: str) -> None:
         try:
             result = self.resume_run(run_id)
             self._finalize_turn_response(session_id, run_id, message_id, client_message_id, result)
@@ -335,8 +762,8 @@ class Application:
     def decide_approval(self, approval_id: str, *, decision: str, nonce: Optional[str] = None,
                         scope_choice: str = "once", expected_policy_rev: Optional[int] = None,
                         author_channel: bool = False) -> Dict[str, Any]:
-        if scope_choice not in ("once", "book", "tool", "job", "session"):
-            raise Conflict("scopeChoice must be once, book, tool, job or session")
+        if scope_choice not in ("once", "task", "book", "tool", "job", "session", "always"):
+            raise Conflict("scopeChoice must be once, task, book, tool, job, session or always")
         approval = self.approvals.get(approval_id)
         if decision == "allow" and int(approval["risk"]) >= 3 and scope_choice != "once":
             raise Conflict("R3 approvals are single-use only; persistent script/shell grants are forbidden")
@@ -352,18 +779,33 @@ class Application:
             # An approval authorises this call; "session" keeps the grant for the
             # current book workflow but still expires instead of becoming a
             # forever write-anywhere permission.
-            uses = 1 if scope_choice == "once" else PERSISTENT_GRANT_USES
-            expires_at = (approval["expiresAt"] if scope_choice in ("once", "session")
-                          else iso_utc(self.clock.now() + PERSISTENT_GRANT_TTL))
+            uses = 1 if scope_choice == "once" else ALWAYS_GRANT_USES if scope_choice == "always" \
+                else PERSISTENT_GRANT_USES
+            expires_at = (approval["expiresAt"] if scope_choice == "once"
+                          else iso_utc(self.clock.now() + (ALWAYS_GRANT_TTL if scope_choice == "always"
+                                                           else PERSISTENT_GRANT_TTL)))
             grant_constraints = dict(approval.get("constraints") or {})
-            if scope_choice in ("book", "tool", "job"):
+            grant_scope = approval["scope"]
+            if scope_choice == "always":
+                # "总是允许": this tool in every book of the workspace, still bound
+                # to a named target (account, provider) when the tool has one.
+                spec = self.tools.get(approval["toolId"]).spec if self.tools.has(approval["toolId"]) else None
+                keep = {"workspaceId", *(getattr(spec, "scope_fields", None) or ())}
+                grant_scope = {k: v for k, v in (approval["scope"] or {}).items() if k in keep}
+            if scope_choice == "task" and approval.get("runId"):
+                # "本任务都允许": this tool for the rest of this run only.
+                grant_constraints["runId"] = approval["runId"]
+            if scope_choice == "session" and approval.get("runId"):
+                # "本次对话都允许": bound to the conversation, not 15 minutes.
+                grant_constraints["sessionId"] = self.store.run(approval["runId"])["sessionId"]
+            if scope_choice in ("task", "session", "book", "tool", "job", "always"):
                 # "此作品以后允许" authorises the tool+scope, not one exact
                 # argument blob; keeping argsDigest made the button a 15-minute
                 # single-argument grant in disguise.
                 grant_constraints.pop("argsDigest", None)
                 grant_constraints.pop("args", None)
             self.grants.add(subject=approval["subject"], tool_pattern=approval["toolId"],
-                            risk_ceiling=approval["risk"], scope=approval["scope"],
+                            risk_ceiling=approval["risk"], scope=grant_scope,
                             constraints=grant_constraints,
                             policy_rev=approval["policyRev"] + 1, uses_remaining=uses,
                             expires_at=expires_at, family="approval_once" if scope_choice == "once" else "")
@@ -390,7 +832,67 @@ class Application:
             }, session_id=run["sessionId"], book_id=run["bookId"])
             self.journal.append("run.state", {"run": self._run_dto(run_id)},
                                 session_id=run["sessionId"], book_id=run["bookId"])
+            # Leave a line in the conversation: it tells the author the step was
+            # dropped, and the next turn's context then knows it was refused
+            # (the PC test had the agent talk as if nothing had been asked).
+            what = DENIED_LABELS.get(approval["toolId"], approval["toolId"])
+            self.journal.add_message(run["sessionId"], role="assistant",
+                                     text=f"好的，你没有同意「{what}」，这一步没有执行，这一轮也停下了。需要的话换个做法告诉我。")
+        if run_id:
+            self._drain_queue(self.store.run(run_id)["sessionId"])
         return {**result, "runId": run_id}
+
+    def control_run(self, run_id: str, *, action: str, op_id: str, expected_rev: Optional[int] = None,
+                    amendment: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Pause / resume / cancel / amend.  Pause takes effect at the next safe
+        point (before a model step or a tool call); resume continues from the
+        persisted steps on a worker instead of leaving the run queued forever."""
+        from cw_core.agent.controls import RunControls
+
+        if action == "resume" and self.store.run(run_id)["state"] != "paused":
+            raise Conflict("只有暂停中的任务可以继续；等待确认的任务请在确认卡片上操作")
+        result = RunControls(self.store).apply(run_id, action=action, op_id=op_id,
+                                               expected_rev=expected_rev, amendment=amendment)
+        run = self.store.run(run_id)
+        if action == "cancel":
+            self.loop.cancel(run_id)
+            self._drain_queue(run["sessionId"])
+        self.journal.append("run.state", {"run": self._run_dto(run_id)},
+                            session_id=run["sessionId"], book_id=run["bookId"])
+        if action == "resume":
+            self._turn_executor.submit(self._resume_in_background, run_id)
+        return result
+
+    def _resume_in_background(self, run_id: str) -> None:
+        try:
+            self._resume_until_free(run_id)
+        finally:
+            try:
+                self._drain_queue(self.store.run(run_id)["sessionId"])
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _resume_until_free(self, run_id: str) -> None:
+        import time as _time
+
+        try:
+            # The paused worker may still be finishing its current step and
+            # holding the run; wait for it instead of leaving the run queued.
+            for _ in range(600):
+                result = self.resume_run(run_id)
+                if not result.get("blocked") or self.store.run(run_id)["state"] != "queued":
+                    break
+                _time.sleep(0.1)
+        except Exception as exc:  # noqa: BLE001 - must become an observable run state
+            logging.getLogger(__name__).exception("resume failed: %s", run_id)
+            try:
+                run = self.store.run(run_id)
+                if run["state"] not in ("completed", "failed", "cancelled", "needs_reconciliation", "paused"):
+                    self.store.transition(run_id, "failed")
+                self.journal.append("run.error", {"runId": run_id, "message": str(exc)},
+                                    session_id=run["sessionId"], book_id=run["bookId"])
+            except Exception:  # noqa: BLE001
+                logging.getLogger(__name__).exception("could not record resume failure: %s", run_id)
 
     def resume_run(self, run_id: str) -> Dict[str, Any]:
         run = self.store.run(run_id)
@@ -418,8 +920,14 @@ class Application:
 
     def run_queued(self, limit: int = 1) -> List[Dict[str, Any]]:
         """Execute runs stranded after a process restart (queued, no worker)."""
+        self._queue_table()
+        # Messages waiting behind a busy conversation are not stranded; they
+        # start when that conversation frees up.
+        for row in self.db.query("SELECT DISTINCT session_id FROM turn_queue"):
+            self._drain_queue(row["session_id"])
         rows = self.db.query(
-            "SELECT run_id FROM runs WHERE state='queued' ORDER BY created_utc LIMIT ?",
+            "SELECT run_id FROM runs WHERE state='queued' AND run_id NOT IN (SELECT run_id FROM turn_queue)"
+            " ORDER BY created_utc LIMIT ?",
             (int(max(1, limit)),),
         )
         results: List[Dict[str, Any]] = []
@@ -569,8 +1077,12 @@ class Application:
         session = self.journal.session(session_id)
         messages = self.journal.messages(session_id)
         message_id = messages[-1]["messageId"] if messages else ""
+        self._queue_table()
+        # Messages waiting in the queue are listed under "queue", not as the run.
         row = self.db.one(
-            "SELECT run_id FROM runs WHERE session_id=? ORDER BY created_utc DESC, rowid DESC LIMIT 1",
+            "SELECT run_id FROM runs WHERE session_id=? AND run_id NOT IN (SELECT run_id FROM turn_queue)"
+            " ORDER BY state IN ('queued','running','awaiting_approval','paused') DESC,"
+            " created_utc DESC, rowid DESC LIMIT 1",
             (session_id,),
         )
         run = None
@@ -604,8 +1116,56 @@ class Application:
             "messages": messages,
             "run": run,
             "approvals": approvals,
+            "plan": self._pending_plan(session_id, run, messages),
+            "queue": self.queued_turns(session_id),
+            "question": self._pending_question(session_id, run),
             "resources": {},
         }
+
+    def _pending_plan(self, session_id: str, run: Optional[Dict[str, Any]],
+                      messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """The latest plan-mode answer, until the author approves, edits or drops it."""
+        if not run or run.get("phase") != "plan" or run.get("status") != "completed":
+            return None
+        decided = self.db.one("SELECT 1 FROM plan_decisions WHERE run_id=?", (run["runId"],)) \
+            if self._plan_table() else None
+        if decided:
+            return None
+        text = next((m.get("text") for m in reversed(messages) if m.get("role") == "assistant"), "")
+        return {"planId": run["runId"], "text": text or "", "status": "pending"}
+
+    def _plan_table(self) -> bool:
+        self.db.execute("CREATE TABLE IF NOT EXISTS plan_decisions (run_id TEXT PRIMARY KEY, decision TEXT NOT NULL,"
+                        " decided_utc TEXT NOT NULL)")
+        return True
+
+    def decide_plan(self, plan_id: str, *, decision: str, text: Optional[str] = None,
+                    client_message_id: Optional[str] = None) -> Dict[str, Any]:
+        if decision not in ("approve", "edit", "reject"):
+            raise Invalid("decision must be approve, edit or reject")
+        run = self.store.run(plan_id)
+        if str(run.get("purpose") or "") != "plan" or run["state"] != "completed":
+            raise Conflict("this run is not a finished plan")
+        self._plan_table()
+        if self.db.one("SELECT 1 FROM plan_decisions WHERE run_id=?", (plan_id,)):
+            raise Conflict("this plan was already decided")
+        messages = self.journal.messages(run["sessionId"])
+        plan_text = text if decision == "edit" else next(
+            (m.get("text") for m in reversed(messages) if m.get("role") == "assistant"), "")
+        if decision == "edit" and not str(text or "").strip():
+            raise Invalid("edit needs the revised plan text")
+        with self.db.tx():
+            self.db.execute("INSERT INTO plan_decisions (run_id, decision, decided_utc) VALUES (?,?,?)",
+                            (plan_id, decision, iso_utc(self.clock.now())))
+        self.journal.append("plan.decided", {"planId": plan_id, "decision": decision},
+                            session_id=run["sessionId"], book_id=run["bookId"])
+        if decision == "reject":
+            return {"planId": plan_id, "decision": decision}
+        prompt = ("作者已确认下面的计划，请按计划执行，遇到需要确认的步骤照常请作者确认：\n"
+                  if decision == "approve" else "作者修改了计划，请按修改后的计划执行：\n") + str(plan_text or "")
+        accepted = self.submit_turn_async(run["sessionId"], prompt,
+                                          client_message_id=client_message_id or f"plan-{plan_id}-{decision}")
+        return {"planId": plan_id, "decision": decision, "turn": accepted}
 
     def close(self) -> None:
         self._turn_executor.shutdown(wait=True, cancel_futures=False)

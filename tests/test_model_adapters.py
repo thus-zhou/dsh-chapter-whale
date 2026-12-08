@@ -129,6 +129,11 @@ class AdapterTests(unittest.TestCase):
         parts = dsh_split_usage({"inputTokens": 100, "cacheReadTokens": 40, "outputTokens": 20})
         self.assertEqual(100, parts["uncachedInput"])
 
+    def test_deepseek_cache_hits_count_as_cache_reads(self):
+        parts = openai_usage({"prompt_tokens": 100, "completion_tokens": 20,
+                              "prompt_cache_hit_tokens": 60, "prompt_cache_miss_tokens": 40})
+        self.assertEqual((40, 60), (parts["uncachedInput"], parts["cacheRead"]))
+
     def test_openai_usage_without_cache_defaults_to_inclusive_reasoning(self):
         parts = openai_usage({"prompt_tokens": 50, "completion_tokens": 10})
         self.assertEqual(50, parts["uncachedInput"])

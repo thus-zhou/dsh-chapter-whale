@@ -1376,8 +1376,12 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
                     exc_info=True,
                 )
             if gateway is not None:
+                # A factory, not the startup instance: every agent call reads
+                # the author's current model settings.
                 app.state.agent_v1 = agent_v1.mount(
-                    app, workspace=Path(db_path or DB_PATH).resolve().parent.parent, gateway=gateway,
+                    app, workspace=Path(db_path or DB_PATH).resolve().parent.parent,
+                    gateway=lambda: ModelGateway(),
+                    engine_url=f"http://127.0.0.1:{int(port)}" if port else None,
                 )
                 app.state.agent_v1_health = {"status": "ready", "protocol": "model-gateway-v1"}
         except Exception:  # noqa: BLE001 - the candidate switch must never break startup
@@ -3003,6 +3007,13 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
         if not isinstance(document["jobs"].get(identity), dict):
             raise HTTPException(404, "任务不存在")
         return {"resolved": notification_hooks.resolve(identity)}
+
+    @app.get("/api/operations")
+    def operations_listing(project_id: str = "", active: bool = False, limit: int = 30):
+        rows = store.operations(active_only=active)
+        if project_id:
+            rows = [row for row in rows if str(row.get("project_id") or "") == project_id]
+        return {"operations": rows[:max(1, min(int(limit), 100))]}
 
     @app.get("/api/operations/{identity}")
     def operation(identity: str):

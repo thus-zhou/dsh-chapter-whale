@@ -153,3 +153,24 @@ class ConfigTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProviderDetachTests(unittest.TestCase):
+    def test_deleting_the_default_moves_or_clears_it(self):
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+        from integration import providers
+
+        doc = {"providers": {
+            "ds": {"id": "ds", "base_url": "https://api.deepseek.com/v1", "api_key": "sk-123456789",
+                   "protocol": "openai_compatible", "enabled": True, "models": ["deepseek-flash"]},
+            "legacy": {"id": "legacy", "base_url": "https://api.openai.com/v1", "api_key": "",
+                       "protocol": "openai_compatible", "enabled": True, "models": []}},
+            "default_binding": {"provider_id": "ds", "model_id": "deepseek-flash", "fallbacks": []},
+            "roles": {"B": {"reasoning_effort": "high"}}}
+        providers.detach(doc, "ds")
+        self.assertFalse(providers.referenced(doc, "ds"))
+        self.assertEqual(doc["default_binding"]["provider_id"], "")
+        self.assertEqual(doc["roles"]["B"], {"reasoning_effort": "high"})

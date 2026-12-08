@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -30,6 +31,12 @@ class LoopLimits:
     max_rounds: int = 16
     max_calls: int = 32
     no_progress_limit: int = 2
+    # Optional per-task guard rails (None = no limit, the default).  Hitting
+    # one pauses the task (it can be resumed) instead of failing it.  The
+    # author's settings (loop.task_limits) and a run budget
+    # {"maxSeconds", "maxModelCalls"} override these.
+    max_seconds: Optional[float] = None
+    max_model_calls: Optional[int] = None
 
 
 class AgentLoop:
@@ -47,7 +54,9 @@ class AgentLoop:
         router: Optional[Callable[[str], Tuple[Binding, str, str]]] = None,
         default_binding: Binding | None = None,
         services: Optional[Dict[str, Any]] = None,
+        system_prompt: Optional[str] = None,
     ) -> None:
+        self.system_prompt = system_prompt or SYSTEM_PROMPT
         self.model = model
         self.tools = tools
         self.policy = policy
@@ -159,15 +168,56 @@ class AgentLoop:
         history = ContextBuilder(self.journal, books=self.services.get("book_store")).build(run["sessionId"], book_id=run["bookId"])
         if history and history[-1]["role"] == "user" and history[-1]["content"].strip() == user_text.strip():
             history = history[:-1]
+        focus: List[Dict[str, Any]] = []
+        try:
+            label = str(self.journal.session(run["sessionId"]).get("label") or "")
+        except Exception:  # noqa: BLE001 - a missing label only drops the hint
+            label = ""
+        if label.startswith("project:") and label != "project:home":
+            focus.append({"role": "system", "content":
+                          f"[会话上下文] 这是作品 projectId={label[len('project:'):]} 的主对话；"
+                          "作者没有指明其他作品时，所有操作都针对这本书。"})
+        planning = str(run.get("purpose") or "") == "plan"
+        if planning:
+            focus.append({"role": "system", "content": "[计划模式] 作者要先看计划再决定。这一轮只能查看信息，"
+                          "不要执行任何修改。最后用编号列表写出你打算怎么做（每步做什么、会动哪些内容、"
+                          "大概花多久），并说明哪些步骤需要作者确认。"})
+        extra = getattr(self, "author_instructions", None)
+        try:
+            standing = str(extra() or "").strip() if callable(extra) else ""
+        except Exception:  # noqa: BLE001 - preferences must never break a turn
+            standing = ""
+        if standing:
+            focus.append({"role": "system", "content": "[作者的长期要求] 下面是作者在设置里写给你的要求，"
+                          "与安全规则冲突时以安全规则为准：\n" + standing[:4000]})
         messages: List[Dict[str, Any]] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": self.system_prompt},
+            *focus,
             *history,
             {"role": "user", "content": user_text},
         ]
+        # Resuming (after a pause, an approval or a crash): the model context is
+        # rebuilt from the conversation, which does not hold this run's tool
+        # results.  Without this note the model redid finished steps.
+        done_note = self._finished_calls_note(run_id)
+        if done_note:
+            messages.append({"role": "system", "content": done_note})
         calls_used = 0
         no_progress = 0
         last_signature: Optional[str] = None
         rounds = 0
+        started_at = time.monotonic()
+        budget = run.get("budget") or {}
+        author_limits: Dict[str, Any] = {}
+        limits_source = getattr(self, "task_limits", None)
+        try:
+            author_limits = dict(limits_source() or {}) if callable(limits_source) else {}
+        except Exception:  # noqa: BLE001 - settings must never break a turn
+            author_limits = {}
+        max_seconds = budget.get("maxSeconds") or author_limits.get("maxSeconds") or self.limits.max_seconds
+        max_model_calls = budget.get("maxModelCalls") or author_limits.get("maxModelCalls") or self.limits.max_model_calls
+        # Limits count from this execution, so "继续" gives a fresh allowance.
+        steps_before = self._model_steps(run_id)
         try:
             while rounds < self.limits.max_rounds:
                 current = self.store.run(run_id)
@@ -175,10 +225,24 @@ class AgentLoop:
                     return self._finish(run_id, "cancelled", "已取消", messages, fence)
                 if current["state"] == "paused":
                     return {"run": current, "events": [], "paused": True}
+                limit_note = None
+                if max_seconds and time.monotonic() - started_at > float(max_seconds):
+                    limit_note = f"这个任务已经连续跑了 {int(float(max_seconds) // 60)} 分钟，到了你设的上限"
+                elif max_model_calls and self._model_steps(run_id) - steps_before >= int(max_model_calls):
+                    limit_note = f"这个任务已经调用了 {max_model_calls} 次模型，到了你设的上限"
+                if limit_note:
+                    paused = self.store.transition(run_id, "paused")
+                    self.journal.add_message(current["sessionId"], role="assistant",
+                                             text=f"{limit_note}，先暂停在这里，做完的部分都保留着。点“继续”我就接着做。")
+                    self.journal.append("run.paused", {"runId": run_id, "reason": "limit"},
+                                        session_id=current["sessionId"], book_id=current["bookId"])
+                    return {"run": paused, "events": [], "paused": True, "limit": True}
                 if current["amendment"] and not current["amendment"].get("consumed"):
-                    messages.append(
-                        {"role": "user", "content": f"作者改令：{current['amendment']['text']}。旧计划尚未执行的步骤作废。"}
-                    )
+                    if current["amendment"].get("kind") == "answer":
+                        content = f"作者回答了你刚才的提问：{current['amendment']['text']}。按这个回答继续。"
+                    else:
+                        content = f"作者改令：{current['amendment']['text']}。旧计划尚未执行的步骤作废。"
+                    messages.append({"role": "user", "content": content})
                     with self.store.db.tx():
                         self.store.db.execute(
                             "UPDATE runs SET amendment_json=? WHERE run_id=?",
@@ -204,6 +268,9 @@ class AgentLoop:
                     if outcome == "awaiting":
                         state = self.store.run(run_id)
                         return {"run": state, "events": [], "awaiting": True}
+                    if outcome not in ("cancelled", "unknown"):
+                        resumed = self.store.call(call["callId"])
+                        messages.append({"role": "system", "content": self._call_line(resumed, prefix="[刚恢复执行] ")})
                     if outcome == "cancelled":
                         self.store.transition(run_id, "cancelled")
                         return self._finish(run_id, "cancelled", "已取消", messages, fence)
@@ -239,11 +306,13 @@ class AgentLoop:
                     attempt_id = attempt["attemptId"]
                     self.ledger.dispatch(attempt_id)
                 request = ModelRequest(
-                    binding=binding, messages=messages, tools=self.tools.model_tools(), effort=effort,
+                    binding=binding, messages=messages,
+                    tools=self.tools.model_tools(max_risk=0) if planning else self.tools.model_tools(), effort=effort,
                     book_id=run["bookId"], scene=scene, logical_call_id=logical_call_id,
                     attempt_id=attempt_id or "", config_rev=config_rev,
                 )
                 text_parts: List[str] = []
+                reasoning_parts: List[str] = []
                 tool_calls: List[Dict[str, Any]] = []
                 usage = None
                 final_reason = None
@@ -256,6 +325,8 @@ class AgentLoop:
                                 self.journal.append("text.delta", {"runId": run_id, "text": event.text},
                                                     session_id=current["sessionId"], book_id=current["bookId"],
                                                     durable=False)
+                        elif event.type == "reasoning_delta":
+                            reasoning_parts.append(event.text or "")
                         elif event.type == "tool_call_delta" and event.tool_call:
                             tool_calls.append(event.tool_call)
                         elif event.type == "usage":
@@ -334,6 +405,15 @@ class AgentLoop:
                                                 "content": json.dumps({"error": str(exc)}, ensure_ascii=False)})
                         continue
                     tool = self.tools.get(tool_id)
+                    if planning and tool.spec.risk > 0:
+                        assistant_tool_calls.append({
+                            "id": raw_id, "type": "function",
+                            "function": {"name": raw_name,
+                                         "arguments": json.dumps(raw.get("arguments") or {}, ensure_ascii=False)},
+                        })
+                        deferred_errors.append({"role": "tool", "tool_call_id": raw_id, "content": json.dumps(
+                            {"error": "计划模式只能查看，不能执行修改；把这一步写进计划里"}, ensure_ascii=False)})
+                        continue
                     args = raw.get("arguments") or {}
                     if isinstance(args, str):
                         try:
@@ -382,8 +462,13 @@ class AgentLoop:
                 # role:"tool" message.  Omitting it made every real multi-step
                 # conversation fail with HTTP 400; FakeModel hid the defect.
                 if assistant_tool_calls:
-                    messages.append({"role": "assistant", "content": assistant_text,
-                                     "tool_calls": assistant_tool_calls})
+                    turn = {"role": "assistant", "content": assistant_text, "tool_calls": assistant_tool_calls}
+                    # Thinking models reject the next call (HTTP 400) unless the
+                    # reasoning of a tool-call turn comes back with it.
+                    reasoning_text = "".join(reasoning_parts)
+                    if reasoning_text:
+                        turn["reasoning_content"] = reasoning_text
+                    messages.append(turn)
                 messages.extend(deferred_errors)
 
                 for call_id in call_ids:
@@ -414,6 +499,32 @@ class AgentLoop:
             self.store.release_lease(run_id, owner)
             self.current_fence.pop(run_id, None)
             self.cancel_tokens.pop(run_id, None)
+
+    def _model_steps(self, run_id: str) -> int:
+        try:
+            return int(self.store.db.scalar("SELECT COUNT(*) FROM steps WHERE run_id=? AND kind='model'", (run_id,)) or 0)
+        except Exception:  # noqa: BLE001
+            return 0
+
+    @staticmethod
+    def _call_line(call: Dict[str, Any], prefix: str = "") -> str:
+        ok = call["status"] == "succeeded"
+        body = call["result"] if ok else (call["error"] or {})
+        text = json.dumps(body, ensure_ascii=False)
+        if len(text) > 1500:
+            text = text[:1500] + "…"
+        return f"{prefix}{call['toolId']} {'成功' if ok else '失败'}：{text}"
+
+    def _finished_calls_note(self, run_id: str) -> str:
+        try:
+            calls = [c for c in self.store.calls(run_id) if c["status"] in ("succeeded", "failed")]
+        except Exception:  # noqa: BLE001 - a note must never block a run
+            return ""
+        if not calls:
+            return ""
+        lines = [self._call_line(c) for c in calls[-12:]]
+        return ("[本任务已完成的步骤] 这个任务之前已经执行过下面这些操作（暂停、确认或中断后继续），"
+                "不要重复执行，接着往下做：\n" + "\n".join(lines))[:8000]
 
     def _route(self, scene: str) -> Tuple[Binding, str, str]:
         if self.router is not None:

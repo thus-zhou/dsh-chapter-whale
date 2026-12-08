@@ -24,7 +24,7 @@ class FakeModel:
         return [{"providerId": self.provider_id, "modelId": self.model_id, "toolMode": "native"}]
 
     def capabilities(self, binding: Binding) -> Dict[str, Any]:
-        return {"toolMode": "native", "efforts": ["auto", "off", "low", "medium", "high", "max"],
+        return {"toolMode": "native", "efforts": ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
                 "streamUsage": "complete", "usageProtocol": "fake"}
 
     def stream(self, request: ModelRequest, cancel=None) -> Iterable[ModelEvent]:
@@ -39,6 +39,8 @@ class FakeModel:
         text = step.get("text", "")
         for chunk in _chunks(text):
             yield ModelEvent("text_delta", text=chunk)
+        if step.get("reasoning"):
+            yield ModelEvent("reasoning_delta", text=step["reasoning"])
         for call in step.get("toolCalls", []):
             yield ModelEvent("tool_call_delta", tool_call={
                 "id": call.get("id", f"call_{self.index}_{len(call.get('args', {}))}"),

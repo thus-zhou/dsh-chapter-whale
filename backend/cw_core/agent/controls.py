@@ -14,6 +14,10 @@ class RunControls:
               amendment: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         run = self.store.run(run_id)
         if action == "pause":
+            if run["state"] == "paused":
+                return run
+            if run["state"] not in ("queued", "running"):
+                raise Conflict(f"cannot pause a run in state {run['state']}")
             return self.store.transition(run_id, "paused", expected_rev=expected_rev)
         if action == "resume":
             if run["state"] not in ("paused", "awaiting_approval"):

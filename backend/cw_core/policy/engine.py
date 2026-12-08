@@ -75,7 +75,12 @@ def _scope_matches(grant_scope: Dict[str, Any], required: Dict[str, Any]) -> boo
 
 
 class PolicyEngine:
-    def __init__(self, grant_store, approvals, clock, host_policy=None) -> None:
+    def __init__(self, grant_store, approvals, clock, host_policy=None, auto_allow=None) -> None:
+        # Optional autopilot rule: a predicate over the tool contract that lets
+        # routine, reversible tools run without an approval round-trip.  It is
+        # consulted after host deny rules and explicit deny grants, and never
+        # for R3 (irreversible / host-wide) tools.
+        self.auto_allow = auto_allow
         self.grants = grant_store
         self.approvals = approvals
         self.clock = clock
@@ -95,6 +100,11 @@ class PolicyEngine:
             host_reason = self.host_policy.denies(tool.id, tool.risk)
             if host_reason:
                 return Decision("deny", host_reason, matched_rule="host")
+        hook = getattr(self, "deny_hook", None)
+        if hook is not None:
+            author_reason = hook(tool)
+            if author_reason:
+                return Decision("deny", author_reason, matched_rule="author-preference")
 
         grants = self.grants.for_subject(subject)
         # explicit deny wins
@@ -114,6 +124,8 @@ class PolicyEngine:
             constraint_error = self._constraints_ok(grant.get("constraints") or {}, constraints or {}, run_mode)
             if constraint_error:
                 continue
+            if not self._same_task(grant.get("constraints") or {}, run_id):
+                continue
             consumed = self.grants.consume(grant["grantId"])
             if not consumed:
                 continue
@@ -121,6 +133,13 @@ class PolicyEngine:
 
         if tool.risk == 0:
             return Decision("allow", "", matched_rule="r0")
+        if self.auto_allow is not None and tool.risk < 3:
+            try:
+                auto = bool(self.auto_allow(tool))
+            except Exception:  # noqa: BLE001 - a faulty rule must fail closed
+                auto = False
+            if auto:
+                return Decision("allow", "", matched_rule="autopilot")
         if run_mode == "background":
             approval = self.approvals.request(
                 subject=subject, tool=tool, scope=scope, constraints=constraints or {}, run_id=run_id
@@ -156,6 +175,19 @@ class PolicyEngine:
         # grant approved for account A silently applies to account B.
         for key in tool.scope_fields:
             if key not in grant_scope:
+                return False
+        return True
+
+    def _same_task(self, grant_constraints: Dict[str, Any], run_id: Optional[str]) -> bool:
+        """"只在本任务 / 本次对话" grants are bound to a run or a session."""
+        if grant_constraints.get("runId") and grant_constraints["runId"] != run_id:
+            return False
+        wanted = grant_constraints.get("sessionId")
+        if wanted:
+            lookup = getattr(self, "run_session", None)
+            try:
+                return bool(run_id and lookup and lookup(run_id) == wanted)
+            except Exception:  # noqa: BLE001 - unknown means no
                 return False
         return True
 

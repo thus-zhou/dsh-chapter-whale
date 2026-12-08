@@ -47,6 +47,9 @@ class ToolRegistry:
             raise ValueError(f"duplicate tool id {tool.spec.id}")
         self._tools[tool.spec.id] = tool
 
+    def unregister(self, tool_id: str) -> bool:
+        return self._tools.pop(tool_id, None) is not None
+
     def get(self, tool_id: str) -> Tool:
         tool = self._tools.get(tool_id)
         if tool is None:
@@ -67,8 +70,8 @@ class ToolRegistry:
             out.append(item)
         return out
 
-    def model_tools(self) -> List[Dict[str, Any]]:
-        """OpenAI-compatible function catalog."""
+    def model_tools(self, max_risk: Optional[int] = None) -> List[Dict[str, Any]]:
+        """OpenAI-compatible function catalog (optionally only tools up to ``max_risk``)."""
         return [
             {
                 "type": "function",
@@ -79,6 +82,7 @@ class ToolRegistry:
                 },
             }
             for spec in self.specs()
+            if max_risk is None or spec.risk <= max_risk
         ]
 
     def resolve_model_name(self, name: str) -> str:

@@ -44,12 +44,30 @@ class TurnBody(BaseModel):
     expectedSessionRev: Optional[int] = None
     budget: Optional[Dict[str, Any]] = None
     scene: Optional[str] = None
+    mode: Literal["auto", "chat", "plan"] = "auto"
+    queue: Literal["parallel", "after", "steer"] = "parallel"
+
+
+class AnswerBody(BaseModel):
+    choice: Optional[int] = None
+    text: Optional[str] = Field(default=None, max_length=4000)
+    delegate: bool = False
+
+
+class QueueEditBody(BaseModel):
+    text: str = Field(min_length=1, max_length=20000)
+
+
+class PlanDecisionBody(BaseModel):
+    decision: Literal["approve", "edit", "reject"]
+    text: Optional[str] = None
+    clientMessageId: Optional[str] = None
 
 
 class DecisionBody(BaseModel):
     decision: Literal["allow", "deny"]
     nonce: Optional[str] = None
-    scopeChoice: Literal["once", "book", "tool", "job", "session"] = "once"
+    scopeChoice: Literal["once", "task", "book", "tool", "job", "session", "always"] = "once"
     expectedPolicyRev: Optional[int] = None
 
 
@@ -58,6 +76,25 @@ class ControlBody(BaseModel):
     action: str
     expectedRev: Optional[int] = None
     amendment: Optional[Dict[str, Any]] = None
+
+
+class AgentSettingsBody(BaseModel):
+    providerId: Optional[str] = None
+    modelId: Optional[str] = None
+    effort: Optional[str] = None
+
+
+class SubAgentBody(BaseModel):
+    mode: Optional[str] = None          # "inherit" (follow DSH) or "custom"
+    providerId: Optional[str] = None
+    modelId: Optional[str] = None
+    effort: Optional[str] = None
+    option: Optional[str] = None        # polisher: key/all/none; reviewer: strict/e_decides
+
+
+class ProviderKeyBody(BaseModel):
+    presetId: str
+    apiKey: str
 
 
 class PriceBody(BaseModel):
@@ -228,6 +265,86 @@ def create_app(
     def models():
         return {"models": application.model.list_models()}
 
+    @app.get(PREFIX + "/tasks")
+    def tasks(projectId: str = "", active: bool = False):
+        engine = getattr(application, "engine", None)
+        if engine is None:
+            return {"tasks": []}
+        return engine.tasks(project_id=projectId, active=active)
+
+    @app.get(PREFIX + "/settings/agent")
+    def agent_settings():
+        return application.agent_settings()
+
+    @app.put(PREFIX + "/settings/agent")
+    def update_agent_settings(body: AgentSettingsBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.update_agent_settings(provider_id=body.providerId, model_id=body.modelId,
+                                                 effort=body.effort)
+
+    @app.put(PREFIX + "/settings/sub-agents/{agent_id}")
+    def update_sub_agent(agent_id: str, body: SubAgentBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.update_sub_agent(agent_id, mode=body.mode, provider_id=body.providerId,
+                                            model_id=body.modelId, effort=body.effort, option=body.option)
+
+    @app.get(PREFIX + "/projects/{project_id}/chapters/{chapter}/versions")
+    def chapter_versions(project_id: str, chapter: int):
+        return application.chapter_history("list", project_id, chapter)
+
+    @app.get(PREFIX + "/projects/{project_id}/chapters/{chapter}/diff")
+    def chapter_diff(project_id: str, chapter: int, request: Request):
+        params = request.query_params
+        return application.chapter_history("diff", project_id, chapter, **{
+            "from": params.get("from") or "", "to": params.get("to") or "current"})
+
+    @app.post(PREFIX + "/projects/{project_id}/chapters/{chapter}/restore")
+    def chapter_restore(project_id: str, chapter: int, body: Dict[str, Any], request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.chapter_history("restore", project_id, chapter,
+                                           versionId=str(body.get("versionId") or ""))
+
+    @app.get(PREFIX + "/settings/preferences")
+    def preferences():
+        return application.preferences_view()
+
+    @app.put(PREFIX + "/settings/preferences")
+    def update_preferences(body: Dict[str, Any], request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.update_preferences(body)
+
+    @app.post(PREFIX + "/settings/subscriptions/chatgpt/login")
+    def chatgpt_login(request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.subscription_action("start")
+
+    @app.get(PREFIX + "/settings/subscriptions/chatgpt/login/{login_id}")
+    def chatgpt_login_poll(login_id: str, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.subscription_action("poll", login_id)
+
+    @app.delete(PREFIX + "/settings/subscriptions/chatgpt")
+    def chatgpt_logout(request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.subscription_action("logout")
+
+    @app.post(PREFIX + "/settings/providers")
+    def configure_provider(body: ProviderKeyBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.configure_provider(body.presetId, body.apiKey)
+
+    @app.post(PREFIX + "/projects/{project_id}/session")
+    def project_session(project_id: str):
+        return application.project_session(project_id)
+
     @app.post(PREFIX + "/sessions")
     def create_session(body: SessionBody):
         return application.create_session(book_id=body.bookId, label=body.label)
@@ -245,7 +362,37 @@ def create_app(
         return application.submit_turn_async(session_id, body.text, client_message_id=body.clientMessageId,
                                              attachments=body.attachmentRefs,
                                              expected_session_rev=body.expectedSessionRev,
-                                             budget=body.budget, scene=body.scene)
+                                             budget=body.budget, scene=body.scene, mode=body.mode,
+                                             queue=body.queue)
+
+    @app.post(PREFIX + "/questions/{question_id}/answer")
+    def answer_question(question_id: str, body: AnswerBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.answer_question(question_id, choice=body.choice, text=body.text, delegate=body.delegate)
+
+    @app.get(PREFIX + "/sessions/{session_id}/queue")
+    def session_queue(session_id: str):
+        return {"queue": application.queued_turns(session_id)}
+
+    @app.put(PREFIX + "/queue/{run_id}")
+    def edit_queued(run_id: str, body: QueueEditBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.edit_queued_turn(run_id, body.text)
+
+    @app.delete(PREFIX + "/queue/{run_id}")
+    def delete_queued(run_id: str, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.delete_queued_turn(run_id)
+
+    @app.post(PREFIX + "/plans/{plan_id}/decision")
+    def decide_plan(plan_id: str, body: PlanDecisionBody, request: Request):
+        if not _authorized(request):
+            raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
+        return application.decide_plan(plan_id, decision=body.decision, text=body.text,
+                                       client_message_id=body.clientMessageId)
 
     @app.get(PREFIX + "/sessions/{session_id}/events")
     async def events(session_id: str, after: int = Query(0, ge=0),
@@ -285,13 +432,8 @@ def create_app(
     def controls(run_id: str, body: ControlBody, request: Request):
         if not _authorized(request):
             raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "author channel required"})
-        from cw_core.agent.controls import RunControls
-
-        result = RunControls(application.store).apply(run_id, action=body.action, op_id=body.opId,
-                                                    expected_rev=body.expectedRev, amendment=body.amendment)
-        if body.action == "cancel":
-            application.loop.cancel(run_id)
-        return result
+        return application.control_run(run_id, action=body.action, op_id=body.opId,
+                                       expected_rev=body.expectedRev, amendment=body.amendment)
 
     @app.post(PREFIX + "/runs/{run_id}/recover")
     def recover(run_id: str, request: Request):

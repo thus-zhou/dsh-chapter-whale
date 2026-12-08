@@ -157,6 +157,174 @@ class ApiTests(unittest.TestCase):
         self.assertEqual("cancelled", snapshot["run"]["status"])
         self.assertEqual([], snapshot["approvals"])
         self.assertFalse(Path(target).exists())
+        # The refusal stays in the conversation, so the next turn knows it.
+        self.assertIn("没有同意", snapshot["messages"][-1]["text"])
+        self.assertEqual("assistant", snapshot["messages"][-1]["role"])
+
+    def test_pause_then_resume_continues_without_redoing_steps(self):
+        target = self.app._books[self.book_id].root / "pause.txt"
+        target.write_text("暂停测试", encoding="utf-8")
+        app = self.app
+
+        def first(request, requests):
+            run_id = app.db.one("SELECT run_id FROM runs ORDER BY created_utc DESC, rowid DESC LIMIT 1")["run_id"]
+            app.control_run(run_id, action="pause", op_id="op_pause")
+            return {"toolCalls": [{"name": "fs.read", "args": {"path": str(target)}}]}
+
+        self.app.loop.model = FakeModel([first, {"text": "继续完成"}])
+        self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={"clientMessageId": "pause-1", "text": "读文件"})
+        deadline = time.monotonic() + 3
+        snapshot = {}
+        while time.monotonic() < deadline:
+            snapshot = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()
+            if snapshot["run"] and snapshot["run"]["status"] == "paused":
+                break
+            time.sleep(0.02)
+        run_id = snapshot["run"]["runId"]
+        self.assertEqual("paused", snapshot["run"]["status"])
+        # Resume right away: the worker may still hold the run; resume must wait for it.
+        resumed = self.client.post(f"/api/v1/runs/{run_id}/controls", json={"opId": "op_resume", "action": "resume"})
+        self.assertEqual(200, resumed.status_code, resumed.text)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            snapshot = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()
+            if snapshot["run"]["status"] == "completed":
+                break
+            time.sleep(0.02)
+        self.assertEqual("completed", snapshot["run"]["status"])
+        # The read ran once.  Either the original worker carried on (resume raced
+        # it), or a new worker resumed and was told which steps already ran.
+        reads = [c for c in self.app.store.calls(run_id) if c["toolId"] == "fs.read"]
+        self.assertEqual(1, len(reads))
+        last = self.app.loop.model.requests[-1].messages
+        told = any("本任务已完成的步骤" in m["content"] for m in last if m["role"] == "system")
+        self.assertTrue(told or any(m["role"] == "tool" for m in last))
+        # Resume only applies to paused runs.
+        again = self.client.post(f"/api/v1/runs/{run_id}/controls", json={"opId": "op_resume2", "action": "resume"})
+        self.assertEqual(409, again.status_code)
+
+    def test_allow_for_this_task_covers_the_run_only(self):
+        root = self.app._books[self.book_id].root
+        self.app.loop.model = FakeModel([
+            {"toolCalls": [{"name": "fs.write", "args": {"path": str(root / "a.txt"), "text": "a"}}]},
+            {"toolCalls": [{"name": "fs.write", "args": {"path": str(root / "b.txt"), "text": "b"}}]},
+            {"text": "两个都写好了"},
+            {"toolCalls": [{"name": "fs.write", "args": {"path": str(root / "c.txt"), "text": "c"}}]},
+            {"text": "不该直接写"},
+        ])
+        self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={"clientMessageId": "task-1", "text": "写两个文件"})
+        approval = self.wait_for_pending()["approvals"][0]
+        decided = self.client.post(f"/api/v1/approvals/{approval['approvalId']}/decision",
+                                   json={"decision": "allow", "scopeChoice": "task"})
+        self.assertEqual(200, decided.status_code, decided.text)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not (root / "b.txt").exists():
+            time.sleep(0.02)
+        self.assertTrue((root / "b.txt").exists())  # second write in the same task: no new card
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()["run"]["status"] == "completed":
+                break
+            time.sleep(0.02)
+        self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={"clientMessageId": "task-2", "text": "再写一个"})
+        self.assertTrue(self.wait_for_pending()["approvals"])  # a new task asks again
+        self.assertFalse((root / "c.txt").exists())
+
+    def test_queue_after_steer_edit_and_delete(self):
+        root = self.app._books[self.book_id].root
+        seen = []
+
+        def record(text):
+            def step(request, requests):
+                seen.append([m["content"] for m in request.messages if m["role"] == "user"][-1])
+                return {"text": text}
+            return step
+
+        self.app.loop.model = FakeModel([
+            {"toolCalls": [{"name": "fs.write", "args": {"path": str(root / "q.txt"), "text": "q"}}]},
+            record("第一件完成"), record("第二件完成"), record("第三件完成"),
+        ])
+        self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={"clientMessageId": "q-1", "text": "先写文件"})
+        approval = self.wait_for_pending()["approvals"][0]
+        queued = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
+                                  json={"clientMessageId": "q-2", "text": "然后总结", "queue": "after"}).json()
+        self.assertTrue(queued["queued"])
+        third = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
+                                 json={"clientMessageId": "q-3", "text": "再列提纲", "queue": "after"}).json()
+        snapshot = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json()
+        self.assertEqual(["然后总结", "再列提纲"], [q["text"] for q in snapshot["queue"]])
+        edited = self.client.put(f"/api/v1/queue/{queued['runId']}", json={"text": "然后简短总结"})
+        self.assertEqual(200, edited.status_code, edited.text)
+        self.assertEqual(200, self.client.delete(f"/api/v1/queue/{third['runId']}").status_code)
+        self.client.post(f"/api/v1/approvals/{approval['approvalId']}/decision",
+                         json={"decision": "allow", "scopeChoice": "once"})
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and len(seen) < 2:
+            time.sleep(0.02)
+        self.assertEqual("然后简短总结", seen[-1])
+        self.assertEqual("cancelled", self.app.store.run(third["runId"])["state"])
+        self.assertEqual([], self.client.get(f"/api/v1/sessions/{self.session_id}/queue").json()["queue"])
+
+    def test_steer_folds_into_the_running_task(self):
+        app = self.app
+        steer = {}
+
+        def first(request, requests):
+            steer["r"] = self.client.post(f"/api/v1/sessions/{self.session_id}/turns",
+                                          json={"clientMessageId": "s-2", "text": "改成写悬疑", "queue": "steer"}).json()
+            target = app._books[self.book_id].root / "steer.txt"
+            target.write_text("x", encoding="utf-8")
+            return {"toolCalls": [{"name": "fs.read", "args": {"path": str(target)}}]}
+
+        app.loop.model = FakeModel([first, {"text": "好，改成悬疑"}])
+        self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={"clientMessageId": "s-1", "text": "写都市"})
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and len(app.loop.model.requests) < 2:
+            time.sleep(0.02)
+        self.assertTrue(steer["r"]["steered"])
+        last = [m["content"] for m in app.loop.model.requests[1].messages if m["role"] == "user"][-1]
+        self.assertIn("改成写悬疑", last)
+
+    def test_ask_card_pauses_until_the_author_picks(self):
+        seen = []
+
+        def after(request, requests):
+            seen.append([m["content"] for m in request.messages if m["role"] == "user"][-1])
+            return {"text": "按你选的写"}
+
+        self.app.loop.model = FakeModel([
+            {"toolCalls": [{"name": "agent.ask_author", "args": {
+                "question": "主角要不要背叛师门？", "options": ["背叛，走黑化线", "不背叛，暗中调查"], "recommended": 1}}]},
+            after,
+        ])
+        self.client.post(f"/api/v1/sessions/{self.session_id}/turns", json={"clientMessageId": "ask-1", "text": "写下一段"})
+        deadline = time.monotonic() + 3
+        question = None
+        while time.monotonic() < deadline and not question:
+            question = self.client.get(f"/api/v1/sessions/{self.session_id}/snapshot").json().get("question")
+            time.sleep(0.02)
+        self.assertEqual(["背叛，走黑化线", "不背叛，暗中调查"], question["options"])
+        self.assertEqual(1, question["recommended"])
+        answered = self.client.post(f"/api/v1/questions/{question['questionId']}/answer", json={"choice": 1})
+        self.assertEqual(200, answered.status_code, answered.text)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not seen:
+            time.sleep(0.02)
+        self.assertIn("不背叛，暗中调查", seen[-1])
+        again = self.client.post(f"/api/v1/questions/{question['questionId']}/answer", json={"delegate": True})
+        self.assertEqual(409, again.status_code)
+
+    def test_task_limits_default_to_none_and_can_be_set_and_cleared(self):
+        prefs = self.client.get("/api/v1/settings/preferences").json()
+        self.assertIsNone(prefs["taskMaxMinutes"])
+        self.assertEqual({"maxSeconds": None, "maxModelCalls": None}, self.app._task_limits())
+        saved = self.client.put("/api/v1/settings/preferences", json={"taskMaxMinutes": 20, "taskMaxModelCalls": 50})
+        self.assertEqual(200, saved.status_code, saved.text)
+        self.assertEqual({"maxSeconds": 1200, "maxModelCalls": 50}, self.app._task_limits())
+        cleared = self.client.put("/api/v1/settings/preferences", json={"taskMaxMinutes": None})
+        self.assertIsNone(cleared.json()["taskMaxMinutes"])
+        self.assertEqual(50, cleared.json()["taskMaxModelCalls"])
+        self.assertEqual(422, self.client.put("/api/v1/settings/preferences", json={"taskMaxModelCalls": 2.5}).status_code)
 
     def test_snapshot_keeps_older_pending_approval(self):
         target = str(self.app._books[self.book_id].root / "pending.txt")

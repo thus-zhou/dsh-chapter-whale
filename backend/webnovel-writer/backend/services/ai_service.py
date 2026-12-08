@@ -105,11 +105,21 @@ class AIHTTPError(RuntimeError):
                             'invalid_api_key','account_deactivated','rate_limit_exceeded'})
     HARD_CODES = SAFE_CODES - {'rate_limit_exceeded'}
 
-    def __init__(self,status,error_code=None):
+    def __init__(self,status,error_code=None,detail=None):
         self.http_status=status
         self.error_code=error_code if error_code in self.SAFE_CODES else None
         self.retryable=False if self.error_code in self.HARD_CODES else status==429 or status>=500
-        super().__init__(f'AI API returned HTTP {status}')
+        self.detail=self.safe_detail(detail)
+        super().__init__(f'AI API returned HTTP {status}'+(f': {self.detail}' if self.detail else ''))
+
+    @staticmethod
+    def safe_detail(text):
+        """The provider's own error message, short and with anything key-like masked."""
+        if not isinstance(text,str) or not text.strip():
+            return ''
+        text=re.sub(r'(sk|rk|pk|ak|key|token|bearer)[-_ ]?[A-Za-z0-9._-]{8,}','***',text.strip(),flags=re.I)
+        text=re.sub(r'[A-Za-z0-9_-]{32,}','***',text)
+        return ' '.join(text.split())[:200]
 
 
 class AIOutputError(ValueError):
@@ -202,11 +212,18 @@ class AIService:
     def _reasoning_options(self, effort=None):
         # User settings take precedence over automatic stage recommendations;
         # an explicit Agent request effort is scoped to this invocation only.
-        if effort is not None and effort not in {'auto', 'off', 'low', 'medium', 'high', 'max'}:
+        if effort is not None and effort not in {'auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}:
             raise ValueError('Unsupported reasoning effort')
         setting = self.reasoning_setting if effort is None else effort
         # Gateways accept OpenAI effort names and map their native levels.
         if setting!='auto':
+            try:
+                from integration import reasoning as _profiles
+            except ImportError:  # standalone writer without the integration package
+                _profiles = None
+            if _profiles is not None and _profiles.profile(self.model, self.base_url)[1]:
+                # Provider-native fields for the nearest level this model honours.
+                return _profiles.native_options(self.model, self.base_url, setting)
             native=self.model.casefold().split('/')[-1]
             local=urlsplit(self.base_url).hostname in {'127.0.0.1','localhost','::1'}
             if not local and (native.startswith('deepseek-') or native.startswith('glm-')):
@@ -402,17 +419,19 @@ class AIService:
                                     f"Provider rejected tools (HTTP {response.status})"
                                 )
                             code = None
+                            detail = None
                             try:
                                 error_data = json.loads(error_text)
                                 error = error_data.get("error") if isinstance(error_data, dict) else None
                                 if isinstance(error, dict):
+                                    detail = error.get("message")
                                     for candidate in (error.get("code"), error.get("type")):
                                         if isinstance(candidate, str) and candidate in AIHTTPError.SAFE_CODES:
                                             code = candidate
                                             break
                             except (ValueError, TypeError):
                                 pass
-                            raise AIHTTPError(response.status, code)
+                            raise AIHTTPError(response.status, code, detail)
 
                         data = await response.json()
                         meter.observe(data)
@@ -441,9 +460,12 @@ class AIService:
                                 "name": fn.get("name", ""),
                                 "arguments": args,
                             })
+                        # Thinking models (DeepSeek, Kimi, Qwen...) require the
+                        # reasoning to be sent back with the tool-call turn.
                         return {
                             "content": message.get("content") or "",
                             "tool_calls": tool_calls,
+                            "reasoning_content": message.get("reasoning_content") or "",
                             "usage": data.get("usage"),
                         }
             except ToolsUnsupportedError:

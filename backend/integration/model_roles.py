@@ -109,6 +109,14 @@ def service(role, config=None, fallback=None):
     backend=Path(os.getenv("NOVEL_HELPER_WEBNOVEL_ROOT",str(Path(__file__).resolve().parents[1]/"webnovel-writer")))/"backend"
     if str(backend) not in sys.path:sys.path.insert(0,str(backend))
     from services.ai_service import AIService
+
+    def AIService(base_url=None, api_key=None, model=None, _plain=AIService):  # noqa: N802
+        # A ChatGPT-plan provider carries a marker instead of a key.
+        from .chatgpt_login import PLAN_KEY
+        if api_key==PLAN_KEY:
+            from .chatgpt_service import make_service
+            return make_service(config_path().parent, model)
+        return _plain(base_url=base_url, api_key=api_key, model=model)
     client=AIService(**connection(role,config,fallback))
     client.max_retries = 1
     from . import reasoning
