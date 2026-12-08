@@ -192,8 +192,13 @@ class ApiTests(unittest.TestCase):
                 break
             time.sleep(0.02)
         self.assertEqual("completed", snapshot["run"]["status"])
-        notes = [m["content"] for m in self.app.loop.model.requests[-1].messages if m["role"] == "system"]
-        self.assertTrue(any("本任务已完成的步骤" in n and "fs.read" in n for n in notes))
+        # The read ran once.  Either the original worker carried on (resume raced
+        # it), or a new worker resumed and was told which steps already ran.
+        reads = [c for c in self.app.store.calls(run_id) if c["toolId"] == "fs.read"]
+        self.assertEqual(1, len(reads))
+        last = self.app.loop.model.requests[-1].messages
+        told = any("本任务已完成的步骤" in m["content"] for m in last if m["role"] == "system")
+        self.assertTrue(told or any(m["role"] == "tool" for m in last))
         # Resume only applies to paused runs.
         again = self.client.post(f"/api/v1/runs/{run_id}/controls", json={"opId": "op_resume2", "action": "resume"})
         self.assertEqual(409, again.status_code)
