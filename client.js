@@ -2419,11 +2419,15 @@ if (typeof globalThis !== 'undefined') globalThis.WorkbenchCore = WorkbenchCore;
           "-width: 0; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-setting-label { font-size: 13.5px; font-weight: 600; color: var(--ink); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-setting-hint { font-size: 12px; line-height: 1.55; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-toggle {\n  position: relative; flex: none; width: 40px; height: 24px; padding: 0;\n  border: 0; border-radius: 999px; background: var(--line-strong); cursor: pointer;\n  transition: background 240ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-toggle-knob {\n  position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%;\n  background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);\n  transition: transform 280ms var(--cw-soft), width 200ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-toggle:active:not(:disabled) .cw-agent-toggle-knob { width: 22px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-toggle.is-on { background: var(--state-ok); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-toggle.is-on .cw-agent-toggle-knob { transform: translateX(16px); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-toggle.is-on:active:not(:disabled) .cw-agent-toggle-knob { transform: translateX(12px); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-toggle:disabled { opacity: 0.55; cursor: not-allowed; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-toggle:focus-visible { outline: 2px solid var(--state-active); outline-offset: 2px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-budget-input { display: flex; align-items: center; gap: 6px; flex: none; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-budget-input .nh-input { width: 110px; text-align: right; font-variant-numeric: tabular-nums; border-radius: 10px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-instructions-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; }\n\n/* provider form + subscriptions */\n.nh-root[data-ui=\"atelier\"] .cw-agent-provider-form { display: flex; flex-direction: column; gap: 14px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-provider-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-provider {\n  display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-height: 58px;\n  padding: 11px 13px; border-radius: 14px; border: 1px solid var(--line);\n  background: var(--nh-surface); color: var(--ink); text-align: left; cursor: pointer;\n  transition: border-color 180ms var(--ease), background 180ms var(--ease), transform 200ms var(--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-provider:hover { border-color: var(--line-strong); transform: translateY(-1px); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-provider.is-active {\n  border-color: transparent;\n  background: linear-gradient(var(--nh-surface), var(--nh-surface)) padding-box, var(--cw-iris) border-box;\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-provider-name { font-size: 13.5px; font-weight: 600; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-provider-state { font-size: 11.5px; color: var(--state-ok); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-provider-key { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-provider-key .nh-input { flex: 1 1 260px; border-radius: 10px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscriptions { display: flex; flex-direction: column; gap: 8px; margin-top: 18px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscriptions-title { font-size: 12px; font-weight: 600; letter-spacing: 0.04em; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription {\n  display: flex; flex-direction: column; gap: 8px; padding: 14px; border-radius: 14px;\n  border: 1px solid var(--line); background: var(--nh-surface);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription.is-signed-in { border-color: rgba(16, 185, 129, 0.4); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription-head { display: ",
           "flex; align-items: center; justify-content: space-between; gap: 8px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription-name { font-size: 13.5px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription-state { font-size: 11.5px; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription.is-signed-in .cw-agent-subscription-state { color: var(--state-ok); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription-note { margin: 0; font-size: 12px; line-height: 1.55; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription-link { font-size: 12px; }\n\n/* sub-agent cards */\n.nh-root[data-ui=\"atelier\"] .cw-agent-subagent-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subagent-card {\n  display: flex; flex-direction: column; gap: 10px; padding: 14px 16px;\n  border-radius: 16px; border: 1px solid var(--line); background: var(--nh-surface);\n  transition: border-color 180ms var(--ease), box-shadow 220ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-subagent-card:hover { border-color: var(--line-strong); box-shadow: var(--shadow-sm); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subagent-head { display: flex; flex-direction: column; gap: 3px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subagent-name { display: flex; align-items: center; gap: 8px; font-size: 14px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subagent-name::before { content: \"\"; width: 8px; height: 8px; border-radius: 50%; background: var(--cw-iris); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subagent-desc { font-size: 12px; color: var(--muted); line-height: 1.5; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subagent-field { display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: center; gap: 10px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subagent-label { font-size: 12px; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subagent-field .cw-agent-model-trigger { max-width: 100%; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subagent-field .cw-agent-effort-range { width: 110px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subagent-field .cw-agent-effort-ticks { width: 94px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subagent-option { border-radius: 10px; }\n\n/* version history + diff */\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff { width: min(820px, 100%); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-versions { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-version { display: flex; align-items: center; gap: 8px; padding: 4px; border-radius: 12px; transition: background 160ms var(--ease); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-version:hover,\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-version.is-active { background: var(--tint); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-version.is-active { box-shadow: inset 0 0 0 1px var(--state-active); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-pick {\n  flex: 1 1 auto; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0;\n  padding: 6px 10px; border: 0; border-radius: 10px; background: transparent; color: var(--ink);\n  font: 500 13px/1.4 var(--font-body); text-align: left; cursor: pointer;\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-pick:disabled { cursor: default; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-version.is-current .cw-agent-diff-pick::after { content: \"当前\"; font-size: 11px; color: var(--state-ok); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-restore { border-radius: 999px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-body { display: flex; flex-direction: column; gap: 8px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-hunk {\n  border-radius: 12px; border: 1px solid var(--line); overflow: hidden;\n  font: 13px/1.75 var(--font-serif); animation: cw-fade 220ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-ins,\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-del,\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-ctx { ",
           "padding: 3px 14px 3px 28px; position: relative; white-space: pre-wrap; overflow-wrap: anywhere; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-ctx { color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-ins { background: var(--state-ok-soft); color: var(--ink); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-del { background: var(--state-danger-soft); color: var(--ink2); text-decoration: line-through; text-decoration-color: rgba(239, 68, 68, 0.5); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-ins::before,\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-del::before { position: absolute; left: 11px; font-family: var(--nh-mono); font-weight: 700; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-ins::before { content: \"+\"; color: var(--state-ok); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-diff-del::before { content: \"−\"; color: var(--state-danger); }\n\n/* ---------- collapsible layout: chat | 正文 drawer | 助手栏 ---------- */\n.nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-side] {\n  grid-template-columns: minmax(0, 1fr) 300px;\n  transition: grid-template-columns 520ms var(--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-side=\"min\"] { grid-template-columns: minmax(0, 1fr) 56px; }\n.nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] { grid-template-columns: minmax(360px, 1fr) minmax(400px, 1.1fr) 300px; }\n.nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"][data-side=\"min\"] { grid-template-columns: minmax(360px, 1fr) minmax(400px, 1.15fr) 56px; }\n.nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-side=\"min\"][data-doc=\"closed\"] .cw-agent-chat { width: 100%; max-width: 980px; justify-self: center; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-side { min-height: 0; gap: 12px; }\n.nh-root[data-ui=\"atelier\"] .cw-layout-bar {\n  display: flex; align-items: center; gap: 6px; padding: 4px;\n  border-radius: 16px; border: 1px solid var(--cw-glass-line); background: var(--cw-glass);\n  -webkit-backdrop-filter: blur(18px) saturate(1.4); backdrop-filter: blur(18px) saturate(1.4);\n  box-shadow: var(--cw-glass-hi), var(--shadow-sm);\n}\n.nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-side=\"min\"] .cw-layout-bar { flex-direction: column; padding: 6px 4px; }\n.nh-root[data-ui=\"atelier\"] .cw-layout-doc,\n.nh-root[data-ui=\"atelier\"] .cw-layout-fold {\n  position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 7px;\n  height: 36px; border: 0; border-radius: 12px; background: transparent; color: var(--ink2);\n  font: 600 13px/1 var(--font-body); cursor: pointer;\n  transition: background 180ms var(--ease), color 180ms var(--ease), box-shadow 220ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-layout-doc { flex: 1 1 auto; padding: 0 12px; justify-content: flex-start; }\n.nh-root[data-ui=\"atelier\"] .cw-layout-fold { flex: none; width: 36px; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-layout-doc:hover,\n.nh-root[data-ui=\"atelier\"] .cw-layout-fold:hover { background: var(--nh-hover); color: var(--ink); }\n.nh-root[data-ui=\"atelier\"] .cw-layout-doc.is-on { background: var(--button-bg); color: var(--button-ink); box-shadow: 0 8px 20px -10px rgba(0, 0, 0, 0.5); }\n.nh-root[data-ui=\"atelier\"] .cw-layout-fold svg { transition: transform 520ms var(--cw-soft); }\n.nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-side=\"min\"] .cw-layout-fold svg { transform: rotate(180deg); }\n.nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-side=\"min\"] .cw-layout-doc { flex: none; width: 40px; padding: 0; justify-content: center; }\n.nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-side=\"min\"] .cw-layout-label { display: none; }\n.nh-root[data-ui=\"atelier\"] .cw-layout-dot {\n  width: 7px; height: 7px; border-radius: 50%; background: var(--state-warn);\n  box-shadow: 0 0 0 3px var(--state-warn-soft); animation: cw-pulse 1.8s ease-in-out infinite;\n}\n.nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-side=\"min\"] .cw-layout-dot { position: absolute; top: 6px; right: 6px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-side .cw-agent-tasks { max-height: none; flex: 1 1 auto; animation: cw-fade 260ms var(--ease); }\n\n/* 正文 drawer */\n.nh-root[data",
-          "-ui=\"atelier\"] .cw-doc-drawer {\n  min-width: 0; border-radius: 20px; border-color: var(--cw-glass-line);\n  box-shadow: var(--cw-glass-hi), 0 20px 50px -24px rgba(0, 0, 0, 0.45);\n  animation: cw-drawer 520ms var(--cw-soft) both;\n}\n@keyframes cw-drawer { from { opacity: 0; transform: translateX(28px); filter: blur(4px); } to { opacity: 1; transform: none; filter: none; } }\n.nh-root[data-ui=\"atelier\"] .cw-doc-drawer .cw-pane-head { flex-wrap: wrap; row-gap: 8px; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-drawer .cw-manuscript { padding: 26px 34px 30px; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-drawer .cw-manuscript p { font-family: var(--font-serif); font-size: 16px; line-height: 2; text-indent: 2em; margin: 0 0 0.9em; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-close {\n  width: 30px; height: 30px; border: 0; border-radius: 50%; background: var(--tint); color: var(--muted);\n  font-size: 17px; line-height: 1; cursor: pointer;\n  transition: background 160ms var(--ease), color 160ms var(--ease), transform 220ms var(--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-doc-close:hover { background: var(--nh-hover); color: var(--ink); transform: rotate(90deg); }\n@media (max-width: 1180px) {\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] { grid-template-columns: minmax(320px, 1fr) minmax(360px, 1.1fr) 56px; }\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] .cw-agent-side .cw-agent-tasks { display: none; }\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] .cw-layout-bar { flex-direction: column; padding: 6px 4px; }\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] .cw-layout-doc { flex: none; width: 40px; padding: 0; justify-content: center; }\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] .cw-layout-label { display: none; }\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] .cw-layout-fold { display: none; }\n}\n@media (max-width: 900px) {\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-side],\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] { grid-template-columns: 1fr; }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-side { order: -1; }\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace .cw-layout-bar { flex-direction: row !important; }\n  .nh-root[data-ui=\"atelier\"] .cw-doc-drawer { position: fixed; inset: 12px; z-index: 900; }\n}\n\n/* ---------- run controls, grants, workflow, approval scopes (PR #8 f062955) ---------- */\n.nh-root[data-ui=\"atelier\"] .cw-agent-run-controls { display: inline-flex; align-items: center; gap: 6px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-pause,\n.nh-root[data-ui=\"atelier\"] .cw-agent-resume {\n  height: 30px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line);\n  background: var(--tint); color: var(--ink2); font: 600 12px/1 var(--font-body); cursor: pointer;\n  transition: background 180ms var(--ease), color 180ms var(--ease), border-color 180ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-pause:hover { background: var(--nh-hover); color: var(--ink); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-resume { background: var(--button-bg); color: var(--button-ink); border-color: transparent; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-paused {\n  display: flex; align-items: center; gap: 8px; align-self: stretch;\n  padding: 9px 14px; border-radius: 14px; font-size: 13px;\n  border: 1px solid rgba(245, 158, 11, 0.35); background: var(--state-warn-soft); color: var(--ink2);\n  animation: cw-rise 280ms var(--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-paused::before { content: \"\"; width: 8px; height: 8px; border-radius: 2px; flex: none; background: var(--state-warn); box-shadow: 3px 0 0 -1px var(--state-warn); }\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-grants { display: flex; flex-direction: column; gap: 8px; margin-top: 18px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-grants h4 { margin: 0; font-size: 12px; font-weight: 600; letter-spacing: 0.04em; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-grant-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }\n.nh-root[data-ui=",
-          "\"atelier\"] .cw-agent-grant {\n  display: flex; align-items: center; justify-content: space-between; gap: 14px;\n  padding: 10px 12px 10px 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--nh-surface);\n  animation: cw-fade 220ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-grant-revoke {\n  flex: none; height: 28px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line);\n  background: transparent; color: var(--state-danger); font: 600 12px/1 var(--font-body); cursor: pointer;\n  transition: background 160ms var(--ease), border-color 160ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-grant-revoke:hover { background: var(--state-danger-soft); border-color: rgba(239, 68, 68, 0.4); }\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-workflow { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-workflow-options {\n  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; padding: 3px;\n  border-radius: 14px; border: 1px solid var(--line); background: var(--tint);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-workflow-option {\n  height: 34px; border: 0; border-radius: 11px; background: transparent; color: var(--muted);\n  font: 600 12.5px/1 var(--font-body); cursor: pointer;\n  transition: background 220ms var(--cw-soft), color 180ms var(--ease), box-shadow 220ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-workflow-option:hover { color: var(--ink); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-workflow-option.is-active { background: var(--nh-surface); color: var(--ink); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18), var(--cw-glass-hi); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-workflow-hint { font-size: 12px; line-height: 1.55; color: var(--muted); }\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-approval-scopes { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 2px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-approval-scope {\n  height: 28px; padding: 0 12px; border-radius: 999px; border: 1px dashed var(--line-strong);\n  background: transparent; color: var(--ink2); font: 500 12px/1 var(--font-body); cursor: pointer;\n  transition: background 160ms var(--ease), border-color 160ms var(--ease), color 160ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-approval-scope:hover { border-style: solid; border-color: var(--state-active); background: var(--state-active-soft); color: var(--ink); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-approval-scope.cw-agent-approval-always:hover { border-color: var(--state-warn); background: var(--state-warn-soft); }\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-chat { container-type: inline-size; container-name: cwchat; }\n@container cwchat (max-width: 560px) {\n  .nh-root[data-ui=\"atelier\"] .cw-agent-composer-hint { display: none; }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-chat .cw-chat-composer-foot > :last-child { margin-left: auto; }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-stream { padding: 18px 16px 14px; }\n}\n\n/* ---------- ask card + message queue ---------- */\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask {\n  align-self: stretch; display: flex; flex-direction: column; gap: 12px;\n  padding: 16px 18px; border-radius: var(--cw-r-card);\n  border: 1px solid transparent;\n  background: linear-gradient(var(--nh-surface), var(--nh-surface)) padding-box, var(--cw-iris) border-box;\n  box-shadow: 0 10px 34px -16px rgba(139, 92, 246, 0.45);\n  animation: cw-rise 340ms var(--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-question { font-size: 14.5px; line-height: 1.6; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-options { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-option {\n  position: relative; display: flex; align-items: flex-start; gap: 8px; min-height: 44px;\n  padding: 11px 14px; border-radius: 14px; border: 1px solid var(--line);\n  background: var(--tint); color: var(--ink); text-align: left;\n  font: 500 13.5px/1.55 var(--font-body); cursor: pointer;\n  transition: border-color 180ms var(--ease), background 180ms var(--ease), trans",
-          "form 200ms var(--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-option:hover:not(:disabled) { border-color: var(--state-active); background: var(--state-active-soft); transform: translateY(-1px); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-option.is-recommended { border-color: rgba(167, 139, 250, 0.55); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-badge {\n  flex: none; margin-left: auto; padding: 2px 8px; border-radius: 999px;\n  font-size: 11px; font-weight: 700; color: #fff; background: var(--cw-iris);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-more { gap: 8px; flex-wrap: wrap; align-items: center; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-delegate {\n  height: 32px; padding: 0 14px; border-radius: 999px; border: 1px dashed var(--line-strong);\n  background: transparent; color: var(--ink2); font: 600 12.5px/1 var(--font-body); cursor: pointer;\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-delegate:hover:not(:disabled) { border-style: solid; color: var(--ink); background: var(--nh-hover); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-custom { flex: 1 1 200px; height: 32px; border-radius: 999px; padding: 0 14px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-more .nh-btn { border-radius: 999px; }\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue {\n  margin: 0 14px -6px; padding: 10px 12px 14px; border-radius: 18px 18px 0 0;\n  border: 1px solid var(--line); border-bottom: 0; background: var(--tint);\n  animation: cw-rise 280ms var(--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-head { font-size: 11.5px; font-weight: 600; color: var(--muted); padding: 0 2px 6px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; scrollbar-width: thin; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-item {\n  display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 12px;\n  border-radius: 12px; background: var(--nh-surface); border: 1px solid var(--line);\n  animation: cw-fade 220ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-text { flex: 1 1 auto; min-width: 0; font-size: 13px; color: var(--ink2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-editor {\n  flex: 1 1 auto; min-width: 0; resize: vertical; padding: 6px 10px; border-radius: 10px;\n  border: 1px solid var(--state-active); background: var(--nh-surface2); color: var(--ink); font: 13px/1.5 var(--font-body);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-editor:focus { outline: none; box-shadow: 0 0 0 3px var(--state-active-soft); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-item-actions { flex: none; gap: 2px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-item-actions .nh-btn { border-radius: 999px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-delete:hover:not(:disabled) { color: var(--state-danger); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-actions { gap: 6px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-steer,\n.nh-root[data-ui=\"atelier\"] .cw-agent-enqueue { border-radius: 999px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-steer:not(:disabled) {\n  border-color: transparent;\n  background: linear-gradient(var(--nh-surface), var(--nh-surface)) padding-box, var(--cw-iris) border-box;\n}\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-limit-row .cw-agent-budget-input .nh-input { width: 84px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-limit-row .cw-agent-budget-input > span { font-size: 12.5px; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-budget-input .nh-input::placeholder { color: var(--muted); }\n\n/* ---------- rewind + conversation branches ---------- */\n.nh-root[data-ui=\"atelier\"] .cw-agent-stream .cw-msg-user .cw-msg-role { display: inline-flex; align-items: center; gap: 8px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-button {\n  height: 22px; padding: 0 9px; border: 0; border-radius: 999px;\n  background: var(--tint); color: var(--muted); font: 600 11px/1 var(--font-body); cursor: pointer;\n  opacity: 0; transform: translateX(4px);\n  transition: opacity 200ms var(--ease),",
-          " transform 260ms var(--cw-soft), background 160ms var(--ease), color 160ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-msg-user:hover .cw-agent-rewind-button,\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-button:focus-visible { opacity: 1; transform: none; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-button:hover { background: var(--nh-hover); color: var(--ink); }\n@media (hover: none) { .nh-root[data-ui=\"atelier\"] .cw-agent-rewind-button { opacity: 1; transform: none; } }\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind { width: min(640px, 100%); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-quote {\n  margin: 0; padding: 10px 14px; border-radius: 12px;\n  border-left: 3px solid transparent;\n  background: linear-gradient(var(--tint), var(--tint)) padding-box, var(--cw-iris) border-box;\n  color: var(--ink2); font-size: 13.5px; line-height: 1.65; white-space: pre-wrap;\n  max-height: 120px; overflow: auto;\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-body { display: flex; flex-direction: column; gap: 10px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-section {\n  display: flex; flex-direction: column; gap: 6px; padding: 12px 14px;\n  border-radius: 14px; border: 1px solid var(--line); background: var(--nh-surface);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-section h4 { margin: 0; font-size: 12px; font-weight: 700; letter-spacing: 0.04em; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-section p { margin: 0; font-size: 13px; line-height: 1.6; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapters { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 200px; overflow-y: auto; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter {\n  display: flex; align-items: center; gap: 10px; padding: 7px 10px 7px 12px;\n  border-radius: 10px; background: var(--tint); font-size: 13px;\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter::before { content: \"\"; width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter strong { flex: none; font-weight: 600; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter span { color: var(--muted); min-width: 0; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter.is-restore::before { background: var(--state-active); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter.is-trash::before { background: var(--state-danger); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter.is-trash span { color: var(--state-danger); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter.is-conflict { background: var(--state-warn-soft); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter.is-conflict::before { background: var(--state-warn); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter.is-blocked { opacity: 0.6; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter.is-blocked strong { text-decoration: line-through; text-decoration-color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-edited { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink2); cursor: pointer; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-edited input { width: 16px; height: 16px; accent-color: var(--state-warn); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-kept { background: var(--tint); border-style: dashed; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-kept ul { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.7; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-actions .nh-btn { border-radius: 999px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-actions .cw-agent-rewind-all { margin-right: auto; }\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-branches {\n  display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 4px 0 12px;\n  border-radius: 999px; border: 1px solid var(--line); background: var(--tint);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-branches-label { fo",
-          "nt-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-branches select {\n  height: 24px; max-width: 160px; border: 0; border-radius: 999px; padding: 0 8px;\n  background: var(--nh-surface); color: var(--ink); font: 600 12px/1 var(--font-body);\n}\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription-name { display: inline-flex; align-items: center; gap: 10px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription[data-subscription] .cw-agent-subscription-name::before {\n  width: 28px; height: 28px; border-radius: 9px; flex: none; display: grid; place-items: center;\n  color: #fff; font: 700 11px/1 var(--font-display); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription[data-subscription=\"chatgpt\"] .cw-agent-subscription-name::before { content: \"GPT\"; background: #10a37f; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription[data-subscription=\"openrouter\"] .cw-agent-subscription-name::before { content: \"R\"; background: #475569; font-size: 13px; }\n\n/* ---------- responsive + reduced motion ---------- */\n@media (max-width: 900px) {\n  .nh-root[data-ui=\"atelier\"] .cw-agent-settings-page { grid-template-columns: 1fr; height: calc(100vh - 32px); }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-settings-nav { flex-direction: row; overflow-x: auto; padding: 12px; border-right: 0; border-bottom: 1px solid var(--cw-glass-line); }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-settings-nav h3 { display: none; }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-settings-tab { flex: none; }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-settings-tab.is-active::before { display: none; }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-stream .cw-msg { max-width: 94%; }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-tasks { max-height: none; }\n}\n@media (prefers-reduced-motion: reduce) {\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace, .nh-root[data-ui=\"atelier\"] .cw-doc-drawer, .nh-root[data-ui=\"atelier\"] .cw-layout-bar *, .nh-root[data-ui=\"atelier\"] .cw-agent-chat *, .nh-root[data-ui=\"atelier\"] .cw-agent-tasks *, .nh-root[data-ui=\"atelier\"] .cw-agent-dialog-backdrop, .nh-root[data-ui=\"atelier\"] .cw-agent-dialog-backdrop * { animation: none !important; transition: none !important; }\n}\n.nh-root[data-ui=\"atelier\"][data-reduced=\"true\"] .cw-agent-thinking { color: var(--muted); background: none; }\n"
+          "-ui=\"atelier\"] .cw-doc-drawer {\n  min-width: 0; border-radius: 20px; border-color: var(--cw-glass-line);\n  box-shadow: var(--cw-glass-hi), 0 20px 50px -24px rgba(0, 0, 0, 0.45);\n  animation: cw-drawer 520ms var(--cw-soft) backwards;\n}\n@keyframes cw-drawer { from { opacity: 0; transform: translateX(28px); filter: blur(4px); } to { opacity: 1; transform: none; filter: none; } }\n.nh-root[data-ui=\"atelier\"] .cw-doc-drawer .cw-pane-head { flex-wrap: wrap; row-gap: 8px; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-drawer .cw-manuscript { padding: 26px 34px 30px; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-drawer .cw-manuscript p { font-family: var(--font-serif); font-size: 16px; line-height: 2; text-indent: 2em; margin: 0 0 0.9em; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-close {\n  width: 30px; height: 30px; border: 0; border-radius: 50%; background: var(--tint); color: var(--muted);\n  font-size: 17px; line-height: 1; cursor: pointer;\n  transition: background 160ms var(--ease), color 160ms var(--ease), transform 220ms var(--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-doc-close:hover { background: var(--nh-hover); color: var(--ink); transform: rotate(90deg); }\n@media (max-width: 1180px) {\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] { grid-template-columns: minmax(320px, 1fr) minmax(360px, 1.1fr) 56px; }\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] .cw-agent-side .cw-agent-tasks { display: none; }\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] .cw-layout-bar { flex-direction: column; padding: 6px 4px; }\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] .cw-layout-doc { flex: none; width: 40px; padding: 0; justify-content: center; }\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] .cw-layout-label { display: none; }\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] .cw-layout-fold { display: none; }\n}\n@media (max-width: 900px) {\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-side],\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] { grid-template-columns: 1fr; }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-side { order: -1; }\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace .cw-layout-bar { flex-direction: row !important; }\n  .nh-root[data-ui=\"atelier\"] .cw-doc-drawer { order: -1; height: min(78vh, 760px); }\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-side] { flex: none; height: auto; grid-template-rows: none; grid-auto-rows: auto; align-content: start; }\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-side] .cw-agent-chat { min-height: min(72vh, 640px); }\n}\n\n/* ---------- run controls, grants, workflow, approval scopes (PR #8 f062955) ---------- */\n.nh-root[data-ui=\"atelier\"] .cw-agent-run-controls { display: inline-flex; align-items: center; gap: 6px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-pause,\n.nh-root[data-ui=\"atelier\"] .cw-agent-resume {\n  height: 30px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line);\n  background: var(--tint); color: var(--ink2); font: 600 12px/1 var(--font-body); cursor: pointer;\n  transition: background 180ms var(--ease), color 180ms var(--ease), border-color 180ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-pause:hover { background: var(--nh-hover); color: var(--ink); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-resume { background: var(--button-bg); color: var(--button-ink); border-color: transparent; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-paused {\n  display: flex; align-items: center; gap: 8px; align-self: stretch;\n  padding: 9px 14px; border-radius: 14px; font-size: 13px;\n  border: 1px solid rgba(245, 158, 11, 0.35); background: var(--state-warn-soft); color: var(--ink2);\n  animation: cw-rise 280ms var(--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-paused::before { content: \"\"; width: 8px; height: 8px; border-radius: 2px; flex: none; background: var(--state-warn); box-shadow: 3px 0 0 -1px var(--state-warn); }\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-grants { display: flex; flex-direction: column; gap: 8px; margin-top: 18px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-gr",
+          "ants h4 { margin: 0; font-size: 12px; font-weight: 600; letter-spacing: 0.04em; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-grant-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-grant {\n  display: flex; align-items: center; justify-content: space-between; gap: 14px;\n  padding: 10px 12px 10px 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--nh-surface);\n  animation: cw-fade 220ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-grant-revoke {\n  flex: none; height: 28px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line);\n  background: transparent; color: var(--state-danger); font: 600 12px/1 var(--font-body); cursor: pointer;\n  transition: background 160ms var(--ease), border-color 160ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-grant-revoke:hover { background: var(--state-danger-soft); border-color: rgba(239, 68, 68, 0.4); }\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-workflow { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-workflow-options {\n  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; padding: 3px;\n  border-radius: 14px; border: 1px solid var(--line); background: var(--tint);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-workflow-option {\n  height: 34px; border: 0; border-radius: 11px; background: transparent; color: var(--muted);\n  font: 600 12.5px/1 var(--font-body); cursor: pointer;\n  transition: background 220ms var(--cw-soft), color 180ms var(--ease), box-shadow 220ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-workflow-option:hover { color: var(--ink); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-workflow-option.is-active { background: var(--nh-surface); color: var(--ink); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18), var(--cw-glass-hi); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-workflow-hint { font-size: 12px; line-height: 1.55; color: var(--muted); }\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-approval-scopes { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 2px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-approval-scope {\n  height: 28px; padding: 0 12px; border-radius: 999px; border: 1px dashed var(--line-strong);\n  background: transparent; color: var(--ink2); font: 500 12px/1 var(--font-body); cursor: pointer;\n  transition: background 160ms var(--ease), border-color 160ms var(--ease), color 160ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-approval-scope:hover { border-style: solid; border-color: var(--state-active); background: var(--state-active-soft); color: var(--ink); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-approval-scope.cw-agent-approval-always:hover { border-color: var(--state-warn); background: var(--state-warn-soft); }\n\n\n\n/* ---------- ask card + message queue ---------- */\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask {\n  align-self: stretch; display: flex; flex-direction: column; gap: 12px;\n  padding: 16px 18px; border-radius: var(--cw-r-card);\n  border: 1px solid transparent;\n  background: linear-gradient(var(--nh-surface), var(--nh-surface)) padding-box, var(--cw-iris) border-box;\n  box-shadow: 0 10px 34px -16px rgba(139, 92, 246, 0.45);\n  animation: cw-rise 340ms var(--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-question { font-size: 14.5px; line-height: 1.6; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-options { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-option {\n  position: relative; display: flex; align-items: flex-start; gap: 8px; min-height: 44px;\n  padding: 11px 14px; border-radius: 14px; border: 1px solid var(--line);\n  background: var(--tint); color: var(--ink); text-align: left;\n  font: 500 13.5px/1.55 var(--font-body); cursor: pointer;\n  transition: border-color 180ms var(--ease), background 180ms var(--ease), transform 200ms var(--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-option:hover:not(:disabled) { border-color: var(--state-acti",
+          "ve); background: var(--state-active-soft); transform: translateY(-1px); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-option.is-recommended { border-color: rgba(167, 139, 250, 0.55); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-badge {\n  flex: none; margin-left: auto; padding: 2px 8px; border-radius: 999px;\n  font-size: 11px; font-weight: 700; color: #fff; background: var(--cw-iris);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-more { gap: 8px; flex-wrap: wrap; align-items: center; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-delegate {\n  height: 32px; padding: 0 14px; border-radius: 999px; border: 1px dashed var(--line-strong);\n  background: transparent; color: var(--ink2); font: 600 12.5px/1 var(--font-body); cursor: pointer;\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-delegate:hover:not(:disabled) { border-style: solid; color: var(--ink); background: var(--nh-hover); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-custom { flex: 1 1 200px; height: 32px; border-radius: 999px; padding: 0 14px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-ask-more .nh-btn { border-radius: 999px; }\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue {\n  margin: 0 14px -6px; padding: 10px 12px 14px; border-radius: 18px 18px 0 0;\n  border: 1px solid var(--line); border-bottom: 0; background: var(--tint);\n  animation: cw-rise 280ms var(--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-head { font-size: 11.5px; font-weight: 600; color: var(--muted); padding: 0 2px 6px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; scrollbar-width: thin; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-item {\n  display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 12px;\n  border-radius: 12px; background: var(--nh-surface); border: 1px solid var(--line);\n  animation: cw-fade 220ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-text { flex: 1 1 auto; min-width: 0; font-size: 13px; color: var(--ink2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-editor {\n  flex: 1 1 auto; min-width: 0; resize: vertical; padding: 6px 10px; border-radius: 10px;\n  border: 1px solid var(--state-active); background: var(--nh-surface2); color: var(--ink); font: 13px/1.5 var(--font-body);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-editor:focus { outline: none; box-shadow: 0 0 0 3px var(--state-active-soft); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-item-actions { flex: none; gap: 2px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-item-actions .nh-btn { border-radius: 999px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-delete:hover:not(:disabled) { color: var(--state-danger); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-queue-actions { gap: 6px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-steer,\n.nh-root[data-ui=\"atelier\"] .cw-agent-enqueue { border-radius: 999px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-steer:not(:disabled) {\n  border-color: transparent;\n  background: linear-gradient(var(--nh-surface), var(--nh-surface)) padding-box, var(--cw-iris) border-box;\n}\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-limit-row .cw-agent-budget-input .nh-input { width: 84px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-limit-row .cw-agent-budget-input > span { font-size: 12.5px; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-budget-input .nh-input::placeholder { color: var(--muted); }\n\n/* ---------- rewind + conversation branches ---------- */\n.nh-root[data-ui=\"atelier\"] .cw-agent-stream .cw-msg-user .cw-msg-role { display: inline-flex; align-items: center; gap: 8px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-button {\n  height: 22px; padding: 0 9px; border: 0; border-radius: 999px;\n  background: var(--tint); color: var(--muted); font: 600 11px/1 var(--font-body); cursor: pointer;\n  opacity: 0; transform: translateX(4px);\n  transition: opacity 200ms var(--ease), transform 260ms var(--cw-soft), background 160ms var(--ease), color 160ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-msg-user:",
+          "hover .cw-agent-rewind-button,\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-button:focus-visible { opacity: 1; transform: none; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-button:hover { background: var(--nh-hover); color: var(--ink); }\n@media (hover: none) { .nh-root[data-ui=\"atelier\"] .cw-agent-rewind-button { opacity: 1; transform: none; } }\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind { width: min(640px, 100%); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-quote {\n  margin: 0; padding: 10px 14px; border-radius: 12px;\n  border-left: 3px solid transparent;\n  background: linear-gradient(var(--tint), var(--tint)) padding-box, var(--cw-iris) border-box;\n  color: var(--ink2); font-size: 13.5px; line-height: 1.65; white-space: pre-wrap;\n  max-height: 120px; overflow: auto;\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-body { display: flex; flex-direction: column; gap: 10px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-section {\n  display: flex; flex-direction: column; gap: 6px; padding: 12px 14px;\n  border-radius: 14px; border: 1px solid var(--line); background: var(--nh-surface);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-section h4 { margin: 0; font-size: 12px; font-weight: 700; letter-spacing: 0.04em; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-section p { margin: 0; font-size: 13px; line-height: 1.6; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapters { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 200px; overflow-y: auto; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter {\n  display: flex; align-items: center; gap: 10px; padding: 7px 10px 7px 12px;\n  border-radius: 10px; background: var(--tint); font-size: 13px;\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter::before { content: \"\"; width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter strong { flex: none; font-weight: 600; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter span { color: var(--muted); min-width: 0; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter.is-restore::before { background: var(--state-active); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter.is-trash::before { background: var(--state-danger); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter.is-trash span { color: var(--state-danger); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter.is-conflict { background: var(--state-warn-soft); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter.is-conflict::before { background: var(--state-warn); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter.is-blocked { opacity: 0.6; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-chapter.is-blocked strong { text-decoration: line-through; text-decoration-color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-edited { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink2); cursor: pointer; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-edited input { width: 16px; height: 16px; accent-color: var(--state-warn); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-kept { background: var(--tint); border-style: dashed; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-kept ul { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.7; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-actions .nh-btn { border-radius: 999px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-rewind-actions .cw-agent-rewind-all { margin-right: auto; }\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-branches {\n  display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 4px 0 12px;\n  border-radius: 999px; border: 1px solid var(--line); background: var(--tint);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-branches-label { font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-branches select ",
+          "{\n  height: 24px; max-width: 160px; border: 0; border-radius: 999px; padding: 0 8px;\n  background: var(--nh-surface); color: var(--ink); font: 600 12px/1 var(--font-body);\n}\n\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription-name { display: inline-flex; align-items: center; gap: 10px; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription[data-subscription] .cw-agent-subscription-name::before {\n  width: 28px; height: 28px; border-radius: 9px; flex: none; display: grid; place-items: center;\n  color: #fff; font: 700 11px/1 var(--font-display); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription[data-subscription=\"chatgpt\"] .cw-agent-subscription-name::before { content: \"GPT\"; background: #10a37f; }\n.nh-root[data-ui=\"atelier\"] .cw-agent-subscription[data-subscription=\"openrouter\"] .cw-agent-subscription-name::before { content: \"R\"; background: #475569; font-size: 13px; }\n\n/* ---------- glass without trapping fixed dialogs ----------\n   backdrop-filter and container-type on a pane make it the containing block\n   for position:fixed descendants, which clipped the settings dialog inside\n   the chat pane. The blur now lives on a pseudo-element. */\n.nh-root[data-ui=\"atelier\"] .cw-agent-chat,\n.nh-root[data-ui=\"atelier\"] .cw-agent-tasks {\n  position: relative; isolation: isolate;\n  background: transparent;\n  -webkit-backdrop-filter: none; backdrop-filter: none;\n  container-type: normal;\n}\n.nh-root[data-ui=\"atelier\"] .cw-agent-chat::before,\n.nh-root[data-ui=\"atelier\"] .cw-agent-tasks::before {\n  content: \"\"; position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none;\n  background: var(--cw-glass);\n  -webkit-backdrop-filter: blur(22px) saturate(1.5); backdrop-filter: blur(22px) saturate(1.5);\n}\n/* a pane that hosts an open dialog must sit above its sibling panes */\n.nh-root[data-ui=\"atelier\"] .cw-agent-chat:has(.cw-agent-dialog-backdrop),\n.nh-root[data-ui=\"atelier\"] .cw-agent-tasks:has(.cw-agent-dialog-backdrop),\n.nh-root[data-ui=\"atelier\"] .cw-doc-drawer:has(.cw-agent-dialog-backdrop) { z-index: 1000; }\n.nh-root[data-ui=\"atelier\"] .cw-chat-composer { container-type: inline-size; container-name: cwcomposer; }\n@container cwcomposer (max-width: 520px) {\n  .nh-root[data-ui=\"atelier\"] .cw-agent-composer-hint { display: none; }\n  .nh-root[data-ui=\"atelier\"] .cw-chat-composer-foot > :last-child { margin-left: auto; }\n}\n.nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] .cw-agent-stream { padding: 18px 16px 14px; }\n.nh-root[data-ui=\"atelier\"] .cw-pane-head .cw-agent-effort.is-fixed .cw-agent-effort-note {\n  max-width: 14em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\n.nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] .cw-agent-chat > .cw-pane-head { flex-wrap: wrap; row-gap: 6px; }\n.nh-root[data-ui=\"atelier\"] .cw-ai-workspace[data-doc=\"open\"] .cw-agent-chat .cw-agent-effort.is-fixed { display: none; }\n\n/* ---------- 正文 drawer: read, edit, select ---------- */\n.nh-root[data-ui=\"atelier\"] .cw-doc-drawer { position: relative; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-drawer .cw-doc-head { flex-wrap: nowrap; padding-right: 12px; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-head .cw-pane-title { min-width: 0; flex: 1 1 auto; gap: 8px; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-head .cw-chapter-select { min-width: 0; max-width: 100%; flex: 0 1 auto; text-overflow: ellipsis; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-head .nh-badge { flex: none; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-actions { display: flex; align-items: center; gap: 8px; flex: none; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-mode {\n  position: relative; display: inline-flex; padding: 3px; gap: 2px; border-radius: 999px;\n  background: var(--tint); border: 1px solid var(--line);\n}\n.nh-root[data-ui=\"atelier\"] .cw-doc-mode button {\n  height: 26px; padding: 0 12px; border: 0; border-radius: 999px; background: transparent;\n  color: var(--muted); font: 600 12px/1 var(--font-body); cursor: pointer;\n  transition: background 200ms var(--cw-soft), color 160ms var(--ease), box-shadow 200ms var(",
+          "--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-doc-mode button:hover:not(:disabled) { color: var(--ink); }\n.nh-root[data-ui=\"atelier\"] .cw-doc-mode button.is-on { background: var(--nh-surface); color: var(--ink); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), var(--cw-glass-hi); }\n.nh-root[data-ui=\"atelier\"] .cw-doc-mode button:disabled { opacity: 0.45; cursor: not-allowed; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-mode button:focus-visible,\n.nh-root[data-ui=\"atelier\"] .cw-doc-btn:focus-visible,\n.nh-root[data-ui=\"atelier\"] .cw-sel-bar button:focus-visible { outline: 2px solid var(--state-active); outline-offset: 2px; }\n\n.nh-root[data-ui=\"atelier\"] .cw-doc-notice {\n  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;\n  margin: 10px 16px 0; padding: 9px 12px; border-radius: 12px; font-size: 12.5px; line-height: 1.5;\n  border: 1px solid var(--line); background: var(--tint); color: var(--ink2);\n  animation: cw-rise 260ms var(--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-doc-read > .cw-doc-notice { margin: 0 0 16px; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-notice[data-tone=\"warn\"] { border-color: rgba(245, 158, 11, 0.35); background: var(--state-warn-soft); }\n.nh-root[data-ui=\"atelier\"] .cw-doc-notice[data-tone=\"err\"] { border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.08); }\n.nh-root[data-ui=\"atelier\"] .cw-doc-notice[data-tone=\"info\"] { border-color: rgba(167, 139, 250, 0.3); background: rgba(167, 139, 250, 0.08); }\n.nh-root[data-ui=\"atelier\"] .cw-doc-notice > span { flex: 1 1 200px; min-width: 0; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-notice-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-btn {\n  height: 28px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line);\n  background: var(--nh-surface); color: var(--ink); font: 600 12px/1 var(--font-body); cursor: pointer; white-space: nowrap;\n  transition: background 160ms var(--ease), border-color 160ms var(--ease), transform 160ms var(--cw-soft), opacity 160ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-doc-btn:hover:not(:disabled) { background: var(--nh-hover); }\n.nh-root[data-ui=\"atelier\"] .cw-doc-btn:active:not(:disabled) { transform: scale(0.97); }\n.nh-root[data-ui=\"atelier\"] .cw-doc-btn.is-primary { background: var(--button-bg); color: var(--button-ink); border-color: transparent; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-btn.is-primary:hover:not(:disabled) { background: var(--button-bg); filter: brightness(1.08); }\n.nh-root[data-ui=\"atelier\"] .cw-doc-btn.is-ghost { background: transparent; border-color: transparent; color: var(--muted); }\n.nh-root[data-ui=\"atelier\"] .cw-doc-btn.is-ghost:hover:not(:disabled) { color: var(--ink); }\n.nh-root[data-ui=\"atelier\"] .cw-doc-btn:disabled { opacity: 0.45; cursor: not-allowed; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-x {\n  width: 24px; height: 24px; flex: none; border: 0; border-radius: 50%; background: transparent; color: var(--muted);\n  font-size: 15px; line-height: 1; cursor: pointer;\n}\n.nh-root[data-ui=\"atelier\"] .cw-doc-x:hover { background: var(--nh-hover); color: var(--ink); }\n\n/* edit mode */\n.nh-root[data-ui=\"atelier\"] .cw-doc-editor { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; background: var(--paper-bg); }\n.nh-root[data-ui=\"atelier\"] .cw-doc-editor h4 { margin: 0; padding: 22px 34px 6px; font-family: var(--font-serif); font-size: 21px; font-weight: 600; color: var(--ink); }\n.nh-root[data-ui=\"atelier\"] .cw-doc-textarea {\n  flex: 1 1 auto; min-height: 200px; width: 100%; resize: none; border: 0; outline: 0;\n  padding: 12px 34px 24px; background: transparent; color: var(--ink);\n  font-family: var(--font-serif); font-size: 16px; line-height: 2; caret-color: var(--state-active);\n  scrollbar-width: thin;\n}\n.nh-root[data-ui=\"atelier\"] .cw-doc-editor:focus-within { box-shadow: inset 0 0 0 1.5px rgba(167, 139, 250, 0.35); }\n.nh-root[data-ui=\"atelier\"] .cw-doc-editbar {\n  display: flex; align-items: center; justify-content: space-between; gap: 10px;\n  padding: 8px 12px 8px 34px; ",
+          "border-top: 1px dashed var(--line);\n}\n.nh-root[data-ui=\"atelier\"] .cw-doc-editmeta { font-size: 12px; color: var(--muted); }\n\n/* read mode + selection */\n.nh-root[data-ui=\"atelier\"] .cw-doc-read { position: relative; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-read p::selection, .nh-root[data-ui=\"atelier\"] .cw-doc-read mark::selection { background: rgba(167, 139, 250, 0.32); }\n.nh-root[data-ui=\"atelier\"] mark.cw-anno {\n  color: inherit; background: linear-gradient(transparent 58%, rgba(250, 204, 21, 0.38) 58%);\n  border-radius: 2px; cursor: pointer; transition: background 200ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] mark.cw-anno:hover, .nh-root[data-ui=\"atelier\"] mark.cw-anno.is-focus { background: rgba(250, 204, 21, 0.3); }\n.nh-root[data-ui=\"atelier\"] mark.cw-anno.is-proposed { background: linear-gradient(transparent 58%, rgba(167, 139, 250, 0.42) 58%); }\n.nh-root[data-ui=\"atelier\"] mark.cw-anno.is-proposed:hover { background: rgba(167, 139, 250, 0.26); }\n.nh-root[data-ui=\"atelier\"] mark.cw-anno.is-running {\n  background: linear-gradient(90deg, rgba(96, 165, 250, 0.22), rgba(167, 139, 250, 0.38), rgba(240, 171, 252, 0.22)) 0 0 / 200% 100%;\n  animation: cw-shimmer 1.6s linear infinite;\n}\n.nh-root[data-ui=\"atelier\"] .cw-sel-bar {\n  position: absolute; z-index: 30; transform: translateX(-50%);\n  display: inline-flex; gap: 2px; padding: 4px; border-radius: 999px;\n  border: 1px solid var(--cw-glass-line); background: var(--cw-glass-strong);\n  box-shadow: var(--cw-glass-hi), var(--cw-pop-shadow);\n  animation: cw-sel-in 200ms var(--cw-soft) both;\n}\n@keyframes cw-sel-in { from { opacity: 0; transform: translate(-50%, -4px) scale(0.96); } to { opacity: 1; transform: translateX(-50%); } }\n.nh-root[data-ui=\"atelier\"] .cw-sel-bar button {\n  display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px;\n  border: 0; border-radius: 999px; background: transparent; color: var(--ink);\n  font: 600 12.5px/1 var(--font-body); cursor: pointer; transition: background 140ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-sel-bar button:hover { background: var(--nh-hover); }\n.nh-root[data-ui=\"atelier\"] .cw-sel-bar button.is-ai { color: #fff; background: linear-gradient(120deg, #6d8cff, #a78bfa 55%, #e58fd8); }\n.nh-root[data-ui=\"atelier\"] .cw-sel-bar button.is-ai:hover { filter: brightness(1.08); }\n.nh-root[data-ui=\"atelier\"] .cw-sel-pop {\n  position: absolute; z-index: 31; transform: translateX(-50%);\n  width: min(340px, calc(100% - 24px)); display: flex; flex-direction: column; gap: 10px;\n  padding: 12px; border-radius: 16px;\n  border: 1px solid var(--cw-glass-line); background: var(--nh-surface);\n  box-shadow: var(--cw-glass-hi), var(--cw-pop-shadow);\n  animation: cw-sel-in 220ms var(--cw-soft) both;\n  text-indent: 0;\n}\n.nh-root[data-ui=\"atelier\"] .cw-sel-bar.is-above, .nh-root[data-ui=\"atelier\"] .cw-sel-pop.is-above { transform: translate(-50%, -100%); animation-name: cw-sel-up; }\n@keyframes cw-sel-up { from { opacity: 0; transform: translate(-50%, calc(-100% + 4px)) scale(0.96); } to { opacity: 1; transform: translate(-50%, -100%); } }\n.nh-root[data-ui=\"atelier\"] .cw-sel-pop.is-ai { border-color: rgba(167, 139, 250, 0.45); }\n.nh-root[data-ui=\"atelier\"] .cw-sel-pop blockquote,\n.nh-root[data-ui=\"atelier\"] .cw-anno-card blockquote {\n  margin: 0; padding: 2px 0 2px 10px; border-left: 2px solid rgba(250, 204, 21, 0.7);\n  font-family: var(--font-serif); font-size: 13px; line-height: 1.7; color: var(--ink2);\n}\n.nh-root[data-ui=\"atelier\"] .cw-sel-pop.is-ai blockquote { border-left-color: var(--cw-iris, #a78bfa); }\n.nh-root[data-ui=\"atelier\"] .cw-sel-chips { display: flex; flex-wrap: wrap; gap: 6px; }\n.nh-root[data-ui=\"atelier\"] .cw-sel-chips button {\n  height: 26px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--line);\n  background: var(--tint); color: var(--ink2); font: 500 12px/1 var(--font-body); cursor: pointer;\n  transition: background 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-sel-chips button:hover:not(:disabled) { border-color: rgba(167, 13",
+          "9, 250, 0.6); background: rgba(167, 139, 250, 0.12); color: var(--ink); }\n.nh-root[data-ui=\"atelier\"] .cw-sel-pop textarea,\n.nh-root[data-ui=\"atelier\"] .cw-anno-more input {\n  width: 100%; box-sizing: border-box; resize: none; padding: 8px 10px; border-radius: 10px;\n  border: 1px solid var(--line); background: var(--nh-surface); color: var(--ink);\n  font: 13px/1.6 var(--font-body); outline: 0;\n  transition: border-color 160ms var(--ease), box-shadow 160ms var(--ease);\n}\n.nh-root[data-ui=\"atelier\"] .cw-sel-pop textarea:focus,\n.nh-root[data-ui=\"atelier\"] .cw-anno-more input:focus { border-color: rgba(167, 139, 250, 0.7); box-shadow: 0 0 0 3px rgba(167, 139, 250, 0.18); }\n.nh-root[data-ui=\"atelier\"] .cw-sel-pop-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--muted); }\n\n/* annotation + proposal cards, inline after their paragraph */\n.nh-root[data-ui=\"atelier\"] .cw-anno-card {\n  max-width: 64ch; margin: -4px 0 18px; padding: 10px 12px; border-radius: 14px; text-indent: 0;\n  border: 1px solid rgba(250, 204, 21, 0.38); background: rgba(250, 204, 21, 0.07);\n  display: flex; flex-direction: column; gap: 8px;\n  animation: cw-rise 260ms var(--cw-soft);\n}\n.nh-root[data-ui=\"atelier\"] .cw-anno-card.has-proposal,\n.nh-root[data-ui=\"atelier\"] .cw-anno-card.is-busy { border-color: rgba(167, 139, 250, 0.42); background: rgba(167, 139, 250, 0.07); }\n.nh-root[data-ui=\"atelier\"] .cw-anno-head { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 1.55; }\n.nh-root[data-ui=\"atelier\"] .cw-anno-kind {\n  flex: none; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;\n  background: rgba(250, 204, 21, 0.22); color: var(--ink);\n}\n.nh-root[data-ui=\"atelier\"] .cw-anno-card.has-proposal .cw-anno-kind,\n.nh-root[data-ui=\"atelier\"] .cw-anno-card.is-busy .cw-anno-kind { background: linear-gradient(120deg, #6d8cff, #a78bfa 55%, #e58fd8); color: #fff; }\n.nh-root[data-ui=\"atelier\"] .cw-anno-text { flex: 1 1 auto; min-width: 0; color: var(--ink2); }\n.nh-root[data-ui=\"atelier\"] .cw-anno-diff { display: flex; flex-direction: column; gap: 4px; font-family: var(--font-serif); font-size: 14.5px; line-height: 1.85; }\n.nh-root[data-ui=\"atelier\"] .cw-anno-diff del { color: var(--muted); text-decoration: line-through; text-decoration-color: rgba(239, 68, 68, 0.55); }\n.nh-root[data-ui=\"atelier\"] .cw-anno-diff ins { text-decoration: none; color: var(--ink); background: rgba(34, 197, 94, 0.1); border-radius: 4px; padding: 0 3px; }\n.nh-root[data-ui=\"atelier\"] .cw-anno-actions { display: flex; flex-wrap: wrap; gap: 6px; }\n.nh-root[data-ui=\"atelier\"] .cw-anno-wait { display: flex; gap: 5px; padding: 4px 0; }\n.nh-root[data-ui=\"atelier\"] .cw-anno-wait i { width: 6px; height: 6px; border-radius: 50%; background: var(--cw-iris, #a78bfa); animation: cw-pulse 1.1s var(--ease) infinite; }\n.nh-root[data-ui=\"atelier\"] .cw-anno-wait i:nth-child(2) { animation-delay: 0.15s; }\n.nh-root[data-ui=\"atelier\"] .cw-anno-wait i:nth-child(3) { animation-delay: 0.3s; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-drawer .cw-manuscript-footer { flex-wrap: wrap; row-gap: 6px; }\n.nh-root[data-ui=\"atelier\"] .cw-doc-drawer .cw-manuscript-footer > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n@media (hover: none) {\n  .nh-root[data-ui=\"atelier\"] .cw-sel-bar button { height: 36px; }\n}\n@media (prefers-reduced-motion: reduce) {\n  .nh-root[data-ui=\"atelier\"] .cw-sel-bar, .nh-root[data-ui=\"atelier\"] .cw-sel-pop, .nh-root[data-ui=\"atelier\"] .cw-anno-card, .nh-root[data-ui=\"atelier\"] .cw-doc-notice, .nh-root[data-ui=\"atelier\"] mark.cw-anno, .nh-root[data-ui=\"atelier\"] .cw-anno-wait i { animation: none !important; transition: none !important; }\n}\n\n/* ---------- responsive + reduced motion ---------- */\n@media (max-width: 900px) {\n  .nh-root[data-ui=\"atelier\"] .cw-agent-settings-page { grid-template-columns: 1fr; height: calc(100vh - 32px); }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-settings-nav { flex-direction: row; overflow-x: auto; padding: 12px; border-right:",
+          " 0; border-bottom: 1px solid var(--cw-glass-line); }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-settings-nav h3 { display: none; }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-settings-tab { flex: none; }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-settings-tab.is-active::before { display: none; }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-stream .cw-msg { max-width: 94%; }\n  .nh-root[data-ui=\"atelier\"] .cw-agent-tasks { max-height: none; }\n}\n@media (prefers-reduced-motion: reduce) {\n  .nh-root[data-ui=\"atelier\"] .cw-ai-workspace, .nh-root[data-ui=\"atelier\"] .cw-doc-drawer, .nh-root[data-ui=\"atelier\"] .cw-layout-bar *, .nh-root[data-ui=\"atelier\"] .cw-agent-chat *, .nh-root[data-ui=\"atelier\"] .cw-agent-tasks *, .nh-root[data-ui=\"atelier\"] .cw-agent-dialog-backdrop, .nh-root[data-ui=\"atelier\"] .cw-agent-dialog-backdrop * { animation: none !important; transition: none !important; }\n}\n.nh-root[data-ui=\"atelier\"][data-reduced=\"true\"] .cw-agent-thinking { color: var(--muted); background: none; }\n"
         ].join('');
         // END GENERATED ATELIER CSS
 
@@ -4277,7 +4281,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const allowed = efforts || ['auto'];
           const scale = map && Object.keys(map).length ? Object.keys(map).filter((id) => id !== 'off') : null;
           const steps = scale || allowed.filter((id) => id !== 'auto' && id !== 'off');
-          if (!steps.length) return e('div', { className: 'cw-agent-effort is-fixed' }, e('span', { className: 'cw-agent-effort-note' }, '此模型没有可调的思考强度，仅调整写作流程'));
+          if (!steps.length) return e('div', { className: 'cw-agent-effort is-fixed' }, e('span', { className: 'cw-agent-effort-note', title: '这个模型没有可调的思考强度' }, '思考强度固定'));
           const canOff = allowed.includes('off');
           const thinking = value !== 'off';
           const isAuto = value === 'auto' || !steps.concat(['off']).includes(value);
@@ -5261,6 +5265,460 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               })));
         }
         // END AGENT CHAT
+        /* ---------------------------------------------------- manuscript drawer
+           The 正文 side drawer: read, edit in place, and select a passage to
+           leave a note or ask the AI to rewrite it in a direction. Offsets are
+           Unicode code points on LF-normalised working text (draft when a fresh
+           one exists, else the saved version), matching the annotation API. */
+        function cwCpArr(text) { return Array.from(String(text || '')); }
+        function cwCpLen(text) { let n = 0; for (const _ of String(text || '')) n += 1; return n; }
+
+        function cwParagraphs(text) {
+          const out = [];
+          let offset = 0;
+          let first = true;
+          String(text || '').split('\n').forEach((line) => {
+            const len = cwCpLen(line);
+            const lead = cwCpLen((line.match(/^[\s　]*/) || [''])[0]);
+            const core = line.replace(/^[\s　]+|[\s　]+$/g, '');
+            if (core) {
+              const trail = len - lead - cwCpLen(core);
+              out.push({ start: offset + lead, end: offset + len - trail, text: core, heading: first && /^#{1,6}\s+/.test(core) });
+              first = false;
+            }
+            offset += len + 1;
+          });
+          return out;
+        }
+
+        const CW_DIRECTIONS = ['更紧凑', '加强冲突', '更口语', '补细节', '换个说法'];
+        const CW_ANNO_ERRORS = {
+          model_gateway_unavailable: '还没有可用的模型。备注已保存，去「设置 → 模型」接入后再让 AI 改。',
+          anchor_slice_mismatch: '这段文字刚被更新过，请重新选一次。',
+          op_in_progress: '上一次改写还在进行，请稍等。',
+          draft_conflict: '正文刚被其他窗口改过，已重新载入，请再试一次。',
+          concurrent_modification: '正文刚被更新，已重新载入，请再试一次。',
+          no_pending_hunks: '这条建议已经处理过了。',
+        };
+        function cwAnnoError(error) {
+          const code = error && error.code;
+          return CW_ANNO_ERRORS[code] || (error && error.message) || String(error || '操作失败');
+        }
+
+        function cwLatestPending(anno) {
+          const pending = (anno.hunks || []).filter((h) => h.status === 'pending');
+          const ids = Array.isArray(anno.candidate_ids) ? anno.candidate_ids : [];
+          const latest = ids.length ? ids[ids.length - 1] : null;
+          const scoped = latest ? pending.filter((h) => h.preview_id === latest) : [];
+          return scoped.length ? scoped : pending;
+        }
+
+        function ManuscriptDrawer(props) {
+          const { project, rows, chapter, current, body, onPickChapter, onClose, guardRef, stage, activeOp, work, wordTarget } = props;
+          const toast = useToast();
+          const base = `/projects/${project.id}/chapters/${chapter}`;
+          const data = body.data && Number(body.data.id) === Number(chapter) ? body.data : null;
+          const draft = data && data.draft && data.draft.exists ? data.draft : null;
+          const staleDraft = Boolean(draft && draft.stale);
+          const working = data ? wbNormalizeLf(draft && !staleDraft && draft.content != null ? draft.content : data.content) : '';
+          const paras = React.useMemo(() => cwParagraphs(working), [working]);
+          const cps = React.useMemo(() => cwCpArr(working), [working]);
+          const headPara = paras[0] && paras[0].heading ? paras[0] : null;
+          const bodyStart = headPara ? Math.min(cps.length, headPara.end + 1) : 0;
+          const editable = cps.slice(bodyStart).join('').replace(/^\n+/, '');
+          const prefixFull = working.slice(0, working.length - editable.length);
+
+          const [mode, setMode] = React.useState('read');
+          const [text, setText] = React.useState('');
+          const [saving, setSaving] = React.useState(false);
+          const [notice, setNotice] = React.useState(null);
+          const [guard, setGuard] = React.useState(null);
+          const [historyOpen, setHistoryOpen] = React.useState(false);
+          const [sel, setSel] = React.useState(null);
+          const [composer, setComposer] = React.useState(null);
+          const [busy, setBusy] = React.useState('');
+          const [focusAnno, setFocusAnno] = React.useState('');
+          const scrollRef = React.useRef(null);
+          const editorRef = React.useRef(null);
+          const dirty = mode === 'edit' && text !== editable;
+
+          const annos = usePoll(() => data ? api(`${base}/annotations?against=draft`).catch(() => ({ annotations: [] })) : Promise.resolve({ annotations: [] }),
+            [project.id, chapter, data && data.version_id, draft && draft.draft_revision], 0);
+          const annoRows = ((annos.data && annos.data.annotations) || []).filter((a) => a && !['accepted', 'rejected'].includes(a.status));
+
+          React.useEffect(() => { setMode('read'); setSel(null); setComposer(null); setNotice(null); setGuard(null); setFocusAnno(''); }, [chapter]);
+          React.useEffect(() => {
+            if (!guardRef) return undefined;
+            guardRef.current = (action, run) => {
+              if (composer) { setComposer(null); return false; }
+              if (!dirty) return true;
+              setGuard({ action, run });
+              return false;
+            };
+            return () => { guardRef.current = null; };
+          });
+
+          const reloadAll = () => { body.reload(true); annos.reload(true); if (props.onChanged) props.onChanged(); };
+
+          const startEdit = () => {
+            if (staleDraft) return;
+            setText(editable); setMode('edit'); setSel(null); setComposer(null); setNotice(null);
+            setTimeout(() => editorRef.current && editorRef.current.focus(), 30);
+          };
+          const leaveEdit = () => { if (dirty) { setGuard({ action: 'read', run: () => setMode('read') }); return; } setMode('read'); };
+
+          const saveVersion = async (content, options) => {
+            const latest = (options && options.fresh) || data;
+            const latestDraft = latest && latest.draft && latest.draft.exists ? latest.draft : null;
+            const payload = wbVersionPayload({
+              title: (latestDraft && latestDraft.title != null ? latestDraft.title : latest.title) || '',
+              content,
+              expectedVersionId: latest.version_id,
+              expectedSha: latest.sha256 || latest.content_sha256,
+              draftIdentity: latestDraft ? { draft_id: latestDraft.draft_id, draft_epoch: latestDraft.draft_epoch, draft_revision: latestDraft.draft_revision } : {},
+              opId: wbOpId('save'),
+            });
+            return api(base, { method: 'PUT', body: payload });
+          };
+
+          const save = async (force) => {
+            if (!data || saving) return;
+            const content = prefixFull + text;
+            if (!text.trim()) { setNotice({ tone: 'err', text: '正文不能为空。' }); return; }
+            setSaving(true);
+            try {
+              const fresh = force ? await api(base) : null;
+              const result = await saveVersion(content, fresh ? { fresh } : null);
+              setNotice(null); setGuard(null); setMode('read');
+              toast.push(result && result.unchanged ? '正文没有变化' : `第 ${chapter} 章已保存为新版本`, 'ok');
+              reloadAll();
+            } catch (error) {
+              if (error && (error.code === 'concurrent_modification' || error.code === 'draft_conflict')) {
+                setNotice({ tone: 'warn', conflict: true, text: '这章刚被 AI 或其他窗口更新过。你可以用你的版本覆盖（旧版本会留在版本记录里），或放弃你的修改。' });
+              } else {
+                setNotice({ tone: 'err', text: `保存失败：${cwAnnoError(error)}` });
+              }
+            } finally { setSaving(false); }
+          };
+
+          const discard = () => { setText(editable); setMode('read'); setNotice(null); setGuard(null); body.reload(true); };
+
+          /* ---------- selection ---------- */
+          const pointOffset = (node, offset) => {
+            const el = (node && node.nodeType === 3 ? node.parentElement : node);
+            const p = el && el.closest ? el.closest('[data-cw-off]') : null;
+            if (!p || !scrollRef.current || !scrollRef.current.contains(p)) return null;
+            const range = document.createRange();
+            range.selectNodeContents(p);
+            try { range.setEnd(node, offset); } catch { return null; }
+            return Number(p.getAttribute('data-cw-off')) + cwCpLen(range.toString());
+          };
+          const readSelection = () => {
+            if (mode !== 'read' || staleDraft || !data) return;
+            const s = window.getSelection();
+            if (!s || s.isCollapsed || !s.rangeCount) { if (!composer) setSel(null); return; }
+            const range = s.getRangeAt(0);
+            let start = pointOffset(range.startContainer, range.startOffset);
+            let end = pointOffset(range.endContainer, range.endOffset);
+            if (start === null || end === null) { setSel(null); return; }
+            if (end < start) [start, end] = [end, start];
+            while (start < end && /\s|　/.test(cps[start])) start += 1;
+            while (end > start && /\s|　/.test(cps[end - 1])) end -= 1;
+            if (end - start < 2) { setSel(null); return; }
+            if (headPara && start < headPara.end) { setSel(null); return; }
+            const box = scrollRef.current.getBoundingClientRect();
+            const rect = range.getBoundingClientRect();
+            const half = Math.min(170, box.width / 2 - 12);
+            const room = box.bottom - rect.bottom;
+            const above = room < 240 && rect.top - box.top > 250;
+            setSel({
+              start, end, quote: cps.slice(start, end).join(''), above,
+              top: above ? rect.top - box.top + scrollRef.current.scrollTop - 10 : rect.bottom - box.top + scrollRef.current.scrollTop + 10,
+              left: Math.max(half + 12, Math.min(box.width - half - 12, rect.left + rect.width / 2 - box.left)),
+            });
+            setComposer(null);
+          };
+
+          const openComposer = (kind) => { if (!sel) return; setComposer({ kind, text: '', sel }); };
+          const closeComposer = () => { setComposer(null); setSel(null); try { window.getSelection().removeAllRanges(); } catch {} };
+
+          const runAnno = async (annoId) => {
+            setBusy(annoId);
+            try {
+              const result = await api(`${base}/annotations/run`, { method: 'POST', body: { op_id: wbOpId('anno'), annotation_ids: [annoId], against: 'draft' } });
+              if (result && result.status === 'failed') {
+                const err = (result.errors || [])[0];
+                toast.push(err ? `AI 没能给出修改：${CW_ANNO_ERRORS[err.error] || err.error}` : 'AI 没能给出修改，请换个说法再试', 'err');
+              }
+              setFocusAnno(annoId);
+            } catch (error) {
+              toast.push(cwAnnoError(error), error && error.code === 'model_gateway_unavailable' ? 'info' : 'err');
+            } finally { setBusy(''); annos.reload(true); }
+          };
+
+          const submitComposer = async (direction) => {
+            const c = composer;
+            const instruction = String(direction || c.text || '').trim();
+            if (!instruction) return;
+            setBusy('create');
+            try {
+              const created = await api(`${base}/annotations`, { method: 'POST', body: {
+                scope: 'selection', instruction, against: 'draft',
+                anchor: { char_start: c.sel.start, char_end: c.sel.end, quote: c.sel.quote },
+                edit_policy: 'strict_selection',
+              } });
+              closeComposer();
+              await annos.reload(true);
+              if (c.kind === 'ai' && created && created.id) await runAnno(created.id);
+              else { toast.push('备注已保存', 'ok'); setFocusAnno(created && created.id || ''); }
+            } catch (error) {
+              toast.push(cwAnnoError(error), 'err');
+              if (error && error.code === 'anchor_slice_mismatch') { closeComposer(); body.reload(true); }
+            } finally { setBusy((v) => (v === 'create' ? '' : v)); }
+          };
+
+          const acceptHunks = async (anno, hunks) => {
+            setBusy(anno.id);
+            try {
+              const fresh = await api(base);
+              const d = fresh && fresh.draft && fresh.draft.exists ? fresh.draft : null;
+              await api(`${base}/revision/apply-hunks`, { method: 'POST', body: {
+                hunk_ids: hunks.map((h) => h.id), target: 'draft', op_id: wbOpId('apply'),
+                expected_draft_id: d ? d.draft_id : '', expected_draft_epoch: d ? Number(d.draft_epoch) || 0 : 0,
+                expected_draft_revision: d ? Number(d.draft_revision) || 0 : 0,
+              } });
+              const after = await api(base);
+              const nd = after && after.draft && after.draft.exists ? after.draft : null;
+              if (nd && !nd.stale) await saveVersion(wbNormalizeLf(nd.content), { fresh: after });
+              toast.push('已采纳，正文已更新', 'ok');
+              setFocusAnno('');
+            } catch (error) {
+              toast.push(cwAnnoError(error), 'err');
+            } finally { setBusy(''); reloadAll(); }
+          };
+          const rejectHunks = async (anno, hunks) => {
+            setBusy(anno.id);
+            try {
+              if (hunks.length) await api(`${base}/revision/reject-hunks`, { method: 'POST', body: { hunk_ids: hunks.map((h) => h.id), op_id: wbOpId('reject') } });
+              await api(`${base}/annotations/${encodeURIComponent(anno.id)}`, { method: 'DELETE' });
+            } catch (error) { toast.push(cwAnnoError(error), 'err'); }
+            finally { setBusy(''); setFocusAnno(''); annos.reload(true); }
+          };
+          const followup = async (anno, hunks, instruction) => {
+            const value = String(instruction || '').trim();
+            if (!value) return;
+            setBusy(anno.id);
+            try {
+              if (hunks.length) await api(`${base}/revision/reject-hunks`, { method: 'POST', body: { hunk_ids: hunks.map((h) => h.id), op_id: wbOpId('reject') } }).catch(() => null);
+              await api(`${base}/annotations/${encodeURIComponent(anno.id)}/followup`, { method: 'POST', body: { instruction: value, run: true, op_id: wbOpId('anno'), against: 'draft' } });
+            } catch (error) { toast.push(cwAnnoError(error), 'err'); }
+            finally { setBusy(''); annos.reload(true); }
+          };
+
+          React.useEffect(() => {
+            if (!composer && !sel) return undefined;
+            const onKey = (event) => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeComposer(); } };
+            window.addEventListener('keydown', onKey, true);
+            return () => window.removeEventListener('keydown', onKey, true);
+          }, [composer, sel]);
+
+          /* ---------- render helpers ---------- */
+          const located = annoRows.filter((a) => a.range && a.range.start != null && a.range.end != null);
+          const orphans = annoRows.filter((a) => a.scope === 'selection' && !(a.range && a.range.start != null));
+          const renderPara = (p, index) => {
+            const marks = located.filter((a) => a.range.start < p.end && a.range.end > p.start);
+            const segs = [];
+            if (!marks.length) segs.push(p.text);
+            else {
+              const pc = cwCpArr(p.text);
+              const cuts = new Set([0, pc.length]);
+              marks.forEach((a) => { cuts.add(Math.max(0, a.range.start - p.start)); cuts.add(Math.min(pc.length, a.range.end - p.start)); });
+              const sorted = [...cuts].sort((x, y) => x - y);
+              for (let i = 0; i < sorted.length - 1; i += 1) {
+                const from = sorted[i], to = sorted[i + 1];
+                const piece = pc.slice(from, to).join('');
+                const over = marks.filter((a) => a.range.start - p.start < to && a.range.end - p.start > from);
+                if (!over.length) segs.push(piece);
+                else {
+                  const top = over[over.length - 1];
+                  const pending = cwLatestPending(top).length > 0;
+                  segs.push(e('mark', {
+                    key: `${i}-${top.id}`, className: `cw-anno${pending ? ' is-proposed' : ''}${busy === top.id ? ' is-running' : ''}${focusAnno === top.id ? ' is-focus' : ''}`,
+                    title: top.instruction, onClick: () => setFocusAnno(focusAnno === top.id ? '' : top.id),
+                  }, piece));
+                }
+              }
+            }
+            const cards = located.filter((a) => a.range.end > p.start && a.range.end <= p.end + 1 && (focusAnno === a.id || busy === a.id || cwLatestPending(a).length));
+            return e(React.Fragment, { key: `${p.start}-${index}` },
+              e('p', { 'data-cw-off': p.start }, segs),
+              cards.map((a) => e(CwAnnoCard, {
+                key: a.id, anno: a, busy: busy === a.id, hunks: cwLatestPending(a),
+                onAccept: acceptHunks, onReject: rejectHunks, onFollowup: followup, onRun: runAnno,
+                onClose: () => setFocusAnno(''),
+              })));
+          };
+
+          const stageNames = ['规划', '初稿', '润色', '审查', '交付'];
+          const streamPct = stage.complete ? 100 : stage.active ? 42 : 0;
+          const proposals = located.filter((a) => cwLatestPending(a).length).length;
+
+          return e('section', { className: 'cw-pane cw-manuscript-pane cw-doc-drawer', 'aria-label': '正文', 'data-mode': mode },
+            e('div', { className: 'cw-pane-head cw-doc-head' },
+              e('div', { className: 'cw-pane-title' },
+                rows.length
+                  ? e('select', {
+                      className: 'nh-select cw-chapter-select', 'aria-label': '选择章节', value: String(chapter),
+                      onChange: (event) => {
+                        const next = Number(event.target.value) || 0;
+                        if (dirty) { setGuard({ action: 'switch', run: () => onPickChapter(next) }); return; }
+                        onPickChapter(next);
+                      },
+                    }, rows.map((row) => e('option', { key: row.id, value: String(row.id) }, row.title || `第 ${row.id} 章`)))
+                  : e('h2', null, '正文'),
+                current ? e('span', { className: 'nh-badge', 'data-tone': current.reviewed ? 'ok' : 'warn' }, current.reviewed ? '已审查' : '待审查') : null),
+              e('div', { className: 'cw-doc-actions' },
+                current ? e('div', { className: 'cw-doc-mode', role: 'tablist', 'aria-label': '查看方式' },
+                  e('button', { type: 'button', role: 'tab', 'aria-selected': mode === 'read', className: mode === 'read' ? 'is-on' : '', onClick: leaveEdit }, '阅读'),
+                  e('button', { type: 'button', role: 'tab', 'aria-selected': mode === 'edit', className: mode === 'edit' ? 'is-on' : '', disabled: staleDraft || !data, onClick: () => mode !== 'edit' && startEdit() }, '编辑')) : null,
+                e('button', { type: 'button', className: 'cw-doc-close', 'aria-label': '收起正文', title: '收起正文（Ctrl+J）', onClick: onClose }, '×'))),
+            historyOpen && current ? e(AgentChapterHistory, {
+              project, chapter, onClose: () => setHistoryOpen(false),
+              onRestored: () => { setHistoryOpen(false); reloadAll(); },
+            }) : null,
+            stage.active
+              ? e('div', { className: 'cw-gemini-box', role: 'status' },
+                  e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 } },
+                    e('span', null, `${stage.index >= 0 ? `正在执行：${stageNames[stage.index]}` : work.stageLabel || '推进中'}`),
+                    e('span', { className: 'nh-mono nh-dim' }, `${streamPct}%`)),
+                  e('div', { className: 'cw-gemini-track', style: { '--p': `${streamPct}%` } }, e('div', { className: 'cw-gemini-fill' })))
+              : activeOp ? e('div', { className: 'cw-gemini-box', role: 'status' }, e(TaskProgressBar, { op: activeOp })) : null,
+            staleDraft ? e('div', { className: 'cw-doc-notice', 'data-tone': 'warn' },
+              e('span', null, '精修页里有一份基于旧版本的草稿，这里先显示正式版本。'),
+              e('button', { type: 'button', className: 'nh-link', onClick: () => props.onOpenChapter(chapter) }, '去精修页比对')) : null,
+            draft && !staleDraft && mode === 'read' ? e('div', { className: 'cw-doc-notice', 'data-tone': 'info' },
+              e('span', null, '这里显示的是还没存成版本的草稿。'),
+              e('button', { type: 'button', className: 'nh-link', onClick: startEdit }, '检查后保存')) : null,
+            guard ? e('div', { className: 'cw-doc-notice cw-doc-guard', 'data-tone': 'warn', role: 'alert' },
+              e('span', null, '还有没保存的修改。'),
+              e('div', { className: 'cw-doc-notice-actions' },
+                e('button', { type: 'button', className: 'cw-doc-btn is-primary', disabled: saving, onClick: async () => { const run = guard.run; await save(false); if (run) run(); } }, '保存'),
+                e('button', { type: 'button', className: 'cw-doc-btn', onClick: () => { const run = guard.run; discard(); if (run) run(); } }, '不保存'),
+                e('button', { type: 'button', className: 'cw-doc-btn is-ghost', onClick: () => setGuard(null) }, '继续编辑'))) : null,
+            notice ? e('div', { className: 'cw-doc-notice', 'data-tone': notice.tone, role: notice.tone === 'err' ? 'alert' : 'status' },
+              e('span', null, notice.text),
+              notice.conflict ? e('div', { className: 'cw-doc-notice-actions' },
+                e('button', { type: 'button', className: 'cw-doc-btn is-primary', disabled: saving, onClick: () => save(true) }, '用我的版本覆盖'),
+                e('button', { type: 'button', className: 'cw-doc-btn', onClick: discard }, '放弃我的修改'))
+                : e('button', { type: 'button', className: 'cw-doc-x', 'aria-label': '关闭提示', onClick: () => setNotice(null) }, '×')) : null,
+            mode === 'edit'
+              ? e('div', { className: 'cw-doc-editor' },
+                  headPara ? e('h4', null, headPara.text.replace(/^#{1,6}\s+/, '')) : current ? e('h4', null, current.title || `第 ${chapter} 章`) : null,
+                  e('textarea', {
+                    ref: editorRef, className: 'cw-doc-textarea', value: text, spellCheck: false, 'aria-label': '编辑正文',
+                    onChange: (event) => setText(event.target.value),
+                    onKeyDown: (event) => {
+                      if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === 's') { event.preventDefault(); save(false); }
+                      if (event.key === 'Escape' && !dirty) { event.preventDefault(); event.stopPropagation(); setMode('read'); }
+                    },
+                  }),
+                  e('div', { className: 'cw-doc-editbar' },
+                    e('span', { className: 'cw-doc-editmeta' }, `${num(cwCpLen(text.replace(/\s/g, '')))} 字${dirty ? ' · 有未保存的修改' : ' · 未修改'}`),
+                    e('div', { className: 'cw-doc-notice-actions' },
+                      e('button', { type: 'button', className: 'cw-doc-btn is-ghost', onClick: leaveEdit }, dirty ? '取消' : '完成'),
+                      e('button', { type: 'button', className: 'cw-doc-btn is-primary', disabled: !dirty || saving, onClick: () => save(false), title: '保存为新版本（Ctrl+S）' }, saving ? '保存中…' : '保存'))))
+              : e('div', {
+                  className: 'cw-manuscript cw-doc-read', ref: scrollRef,
+                  onMouseUp: (event) => { if (event.target && event.target.closest && event.target.closest('.cw-sel-bar, .cw-sel-pop, .cw-anno-card, .cw-doc-notice')) return; setTimeout(readSelection, 0); },
+                  onKeyUp: (event) => { if (event.shiftKey) readSelection(); },
+                  onScroll: () => { if (sel && !composer) setSel(null); },
+                },
+                  current
+                    ? e(React.Fragment, null,
+                        e('h4', null, headPara ? headPara.text.replace(/^#{1,6}\s+/, '') : current.title || `第 ${chapter} 章`),
+                        orphans.length ? e('div', { className: 'cw-doc-notice', 'data-tone': 'info' },
+                          e('span', null, `${orphans.length} 条批注对应的文字已经改动，找不到原位置了。`),
+                          e('button', { type: 'button', className: 'nh-link', onClick: () => orphans.forEach((a) => rejectHunks(a, cwLatestPending(a))) }, '清除这些批注')) : null,
+                        body.error ? e('p', null, '正文读取失败，请刷新重试。') : !data ? e(Skeleton, { height: 120 }) : paras.filter((p) => !p.heading).map(renderPara),
+                        sel && !composer ? e('div', { className: `cw-sel-bar${sel.above ? ' is-above' : ''}`, role: 'toolbar', 'aria-label': '选中文字', style: { top: sel.top, left: sel.left }, onMouseDown: (event) => event.preventDefault() },
+                          e('button', { type: 'button', onClick: () => openComposer('note') }, e(Icon, { name: 'pen', size: 13 }), '备注'),
+                          e('button', { type: 'button', className: 'is-ai', onClick: () => openComposer('ai') }, e(Icon, { name: 'spark', size: 13 }), '让 AI 改')) : null,
+                        composer ? e(CwSelComposer, { composer, setComposer, busy: busy === 'create', onSubmit: submitComposer, onCancel: closeComposer }) : null)
+                    : e('div', { className: 'cw-reader-empty' },
+                        e('p', null, '当前还没有已保存的章节'),
+                        e('span', null, '在左侧告诉 AI 你想写什么，它会自己安排。'))),
+            e('div', { className: 'cw-manuscript-footer' },
+              e('span', null, mode === 'edit' ? 'Ctrl+S 保存 · 每次保存都会留一个可恢复的版本'
+                : proposals ? `${proposals} 处修改建议待你决定` : current ? `${num((data && data.words) || current.words || 0)} 字 · 选中文字可以备注或让 AI 改` : `${rows.length} 章 · 目标 ${num(wordTarget)} 字/章`),
+              e('div', { className: 'nh-row', style: { gap: 12 } },
+                current ? e('button', { type: 'button', className: 'nh-link', onClick: () => setHistoryOpen(true) }, '版本记录') : null,
+                current ? e('button', { type: 'button', className: 'nh-link', onClick: () => props.onOpenChapter(chapter) }, '精修页') : null,
+                e('button', { type: 'button', className: 'nh-link', onClick: () => props.navigate('chapters') }, '章节目录'))));
+        }
+
+        function CwSelComposer(props) {
+          const { composer, setComposer, busy, onSubmit, onCancel } = props;
+          const ref = React.useRef(null);
+          const boxRef = React.useRef(null);
+          React.useEffect(() => {
+            const t = setTimeout(() => {
+              try { if (boxRef.current) boxRef.current.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch {}
+              if (ref.current) ref.current.focus({ preventScroll: true });
+            }, 40);
+            return () => clearTimeout(t);
+          }, []);
+          const ai = composer.kind === 'ai';
+          return e('div', { ref: boxRef, className: `cw-sel-pop${ai ? ' is-ai' : ''}${composer.sel.above ? ' is-above' : ''}`, role: 'dialog', 'aria-label': ai ? '让 AI 改这段' : '给这段加备注', style: { top: composer.sel.top, left: composer.sel.left } },
+            e('blockquote', null, composer.sel.quote.length > 80 ? `${composer.sel.quote.slice(0, 80)}…` : composer.sel.quote),
+            ai ? e('div', { className: 'cw-sel-chips' }, CW_DIRECTIONS.map((d) => e('button', { key: d, type: 'button', disabled: busy, onClick: () => onSubmit(d) }, d))) : null,
+            e('textarea', {
+              ref, rows: 2, value: composer.text, disabled: busy, maxLength: 4000,
+              placeholder: ai ? '或者写下你想怎么改，例如：让主角的语气更冷一点' : '写下备注，之后可以让 AI 按它改',
+              onChange: (event) => setComposer({ ...composer, text: event.target.value }),
+              onKeyDown: (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); onSubmit(); } },
+            }),
+            e('div', { className: 'cw-sel-pop-foot' },
+              e('span', null, busy ? (ai ? 'AI 正在改写…' : '保存中…') : 'Enter 确认 · Esc 取消'),
+              e('div', { className: 'cw-doc-notice-actions' },
+                e('button', { type: 'button', className: 'cw-doc-btn is-ghost', onClick: onCancel, disabled: busy }, '取消'),
+                e('button', { type: 'button', className: 'cw-doc-btn is-primary', disabled: busy || !composer.text.trim(), onClick: () => onSubmit() }, ai ? '开始改写' : '保存备注'))));
+        }
+
+        function CwAnnoCard(props) {
+          const { anno, hunks, busy, onAccept, onReject, onFollowup, onRun, onClose } = props;
+          const [more, setMore] = React.useState('');
+          const [asking, setAsking] = React.useState(false);
+          const quote = anno.anchor && anno.anchor.quote ? anno.anchor.quote : '';
+          return e('div', { className: `cw-anno-card${hunks.length ? ' has-proposal' : ''}${busy ? ' is-busy' : ''}`, role: 'group', 'aria-label': '批注' },
+            e('div', { className: 'cw-anno-head' },
+              e('span', { className: 'cw-anno-kind' }, hunks.length ? 'AI 修改建议' : busy ? 'AI 正在改写' : '备注'),
+              e('span', { className: 'cw-anno-text' }, anno.instruction),
+              !busy ? e('button', { type: 'button', className: 'cw-doc-x', 'aria-label': '收起', onClick: onClose }, '×') : null),
+            busy ? e('div', { className: 'cw-anno-wait' }, e('i'), e('i'), e('i')) : null,
+            !busy && hunks.length ? hunks.map((h) => e('div', { key: h.id, className: 'cw-anno-diff' },
+              h.before_text ? e('del', null, h.before_text) : null,
+              e('ins', null, h.custom_text != null ? h.custom_text : h.after_text))) : null,
+            !busy && !hunks.length && quote ? e('blockquote', null, quote.length > 60 ? `${quote.slice(0, 60)}…` : quote) : null,
+            asking ? e('div', { className: 'cw-anno-more' },
+              e('input', {
+                autoFocus: true, value: more, placeholder: '再说说想怎么改', maxLength: 4000,
+                onChange: (event) => setMore(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); setAsking(false); onFollowup(anno, hunks, `${anno.instruction}；${more}`); setMore(''); }
+                  if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setAsking(false); }
+                },
+              })) : null,
+            !busy ? e('div', { className: 'cw-anno-actions' },
+              hunks.length
+                ? e(React.Fragment, null,
+                    e('button', { type: 'button', className: 'cw-doc-btn is-primary', onClick: () => onAccept(anno, hunks) }, '采纳'),
+                    e('button', { type: 'button', className: 'cw-doc-btn', onClick: () => setAsking((v) => !v) }, '再改改'),
+                    e('button', { type: 'button', className: 'cw-doc-btn is-ghost', onClick: () => onReject(anno, hunks) }, '不要'))
+                : e(React.Fragment, null,
+                    e('button', { type: 'button', className: 'cw-doc-btn is-primary', onClick: () => onRun(anno.id) }, '让 AI 按这条改'),
+                    e('button', { type: 'button', className: 'cw-doc-btn is-ghost', onClick: () => onReject(anno, []) }, '删除备注'))) : null);
+        }
+
         function DashboardPage(props) {
           const { overview } = props;
           const toast = useToast();
@@ -5275,27 +5733,41 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const rev = project && project.chapters_revision ? project.chapters_revision : 0;
 
           const [selectedCh, setSelectedCh] = React.useState(0);
-          const [historyOpen, setHistoryOpen] = React.useState(false);
           const [sideOpen, setSideOpen] = React.useState(() => { try { return localStorage.getItem('cw.layout.side') !== 'min'; } catch { return true; } });
           const [docOpen, setDocOpen] = React.useState(false);
           const toggleSide = React.useCallback(() => setSideOpen((open) => {
             try { localStorage.setItem('cw.layout.side', open ? 'min' : 'open'); } catch {}
             return !open;
           }), []);
-          const toggleDoc = React.useCallback(() => setDocOpen((open) => !open), []);
+          const drawerGuard = React.useRef(null);
+          const closeDoc = React.useCallback(() => {
+            const guard = drawerGuard.current;
+            if (guard && !guard('close', () => setDocOpen(false))) return;
+            setDocOpen(false);
+          }, []);
+          const toggleDoc = React.useCallback(() => setDocOpen((open) => {
+            if (!open) return true;
+            const guard = drawerGuard.current;
+            if (guard && !guard('close', () => setDocOpen(false))) return true;
+            return false;
+          }), []);
           React.useEffect(() => {
             const onKey = (event) => {
+              if (event.defaultPrevented) return;
+              if (event.key === 'Escape') {
+                if (document.querySelector('.cw-agent-dialog-backdrop, .nh-modal-backdrop, [role="dialog"][aria-modal="true"]')) return;
+                if (document.activeElement && document.activeElement.closest && document.activeElement.closest('.cw-agent-composer, .cw-chat-composer')) return;
+                closeDoc();
+                return;
+              }
               if (!(event.ctrlKey || event.metaKey) || event.shiftKey) return;
               const key = String(event.key || '').toLowerCase();
               if (key === 'j' && !event.altKey) { event.preventDefault(); toggleDoc(); }
               else if (key === 'b' && event.altKey) { event.preventDefault(); toggleSide(); }
-              else if (key === 'escape') setDocOpen(false);
             };
-            const onEsc = (event) => { if (event.key === 'Escape' && !document.querySelector('.cw-agent-dialog-backdrop, [role="dialog"]')) setDocOpen(false); };
             window.addEventListener('keydown', onKey);
-            window.addEventListener('keydown', onEsc);
-            return () => { window.removeEventListener('keydown', onKey); window.removeEventListener('keydown', onEsc); };
-          }, [toggleDoc, toggleSide]);
+            return () => window.removeEventListener('keydown', onKey);
+          }, [toggleDoc, toggleSide, closeDoc]);
 
           const chapters = usePoll(() => project ? api(`/projects/${project.id}/chapters`) : Promise.resolve({ chapters: [] }), [project && project.id, rev, isRunning], isRunning ? LIVE_POLL_MS : POLL_MS);
           const rows = [...((chapters.data && chapters.data.chapters) || [])].sort((a, b) => Number(b.id) - Number(a.id));
@@ -5307,12 +5779,6 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const savedBody = body.data && Number(body.data.id) === Number(chapter) ? body.data : null;
           const words = savedBody ? Number(savedBody.words) : current ? Number(current.words) : null;
           const wordTarget = Number(job && (job.effective_quota || {}).word_count || job && job.word_count || props.studio.wordCount) || 3500;
-          const paragraphText = savedBody && savedBody.content || '';
-          const rawParagraphs = paragraphText.split(/\n+/).map(text => text.trim()).filter(Boolean);
-          const paragraphs = (rawParagraphs[0] && /^#{1,6}\s+/.test(rawParagraphs[0]) ? rawParagraphs.slice(1) : rawParagraphs).slice(0, 18);
-
-          const stageNames = ['规划', '初稿', '润色', '审查', '交付'];
-          const streamPct = stage.complete ? 100 : stage.active ? 42 : 0;
 
           return e('div', { className: 'nh-page cw-dashboard', 'data-running': stage.active, 'data-tone': work.tone },
             !project ? e('div', { className: 'cw-ai-workspace cw-agent-home' },
@@ -5334,50 +5800,11 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 globalOps.map(op => e(TaskProgressBar, { key: op.id, op })))) : null,
             project ? e('div', { className: 'cw-ai-workspace', 'data-side': sideOpen ? 'open' : 'min', 'data-doc': docOpen ? 'open' : 'closed' },
               e(AgentChat, { project, onChanged: () => { props.refreshOverview?.(); chapters.reload?.(true); } }),
-              docOpen ? e('section', { className: 'cw-pane cw-manuscript-pane cw-doc-drawer', 'aria-label': '正文' },
-                e('div', { className: 'cw-pane-head' },
-                  e('div', { className: 'cw-pane-title' },
-                    rows.length
-                      ? e('select', {
-                          className: 'nh-select cw-chapter-select',
-                          'aria-label': '选择章节',
-                          value: String(chapter),
-                          onChange: (event) => setSelectedCh(Number(event.target.value) || 0),
-                        }, rows.map(row => e('option', { key: row.id, value: String(row.id) }, row.title || `第 ${row.id} 章`)))
-                      : e('h2', null, '正文画布'),
-                    current ? e('span', { className: 'nh-badge', 'data-tone': current.reviewed ? 'ok' : 'warn' }, current.reviewed ? '已审查' : '待审查') : null,
-                    current ? e('span', { className: 'cw-word-meta' }, `${num(words || 0)} 字`) : null),
-                  e('div', { className: 'nh-row', style: { gap: 8 } },
-                    e(Button, { size: 'sm', className: 'cw-agent-history-button', disabled: !current, onClick: () => setHistoryOpen(true) }, '版本'),
-                    e(Button, { size: 'sm', onClick: () => props.navigate('chapters') }, '章节目录'),
-                    e(Button, { size: 'sm', kind: 'primary', disabled: !current, onClick: () => props.onOpenChapter(chapter) }, '精修与阅读'),
-                    e('button', { type: 'button', className: 'cw-doc-close', 'aria-label': '收起正文', title: '收起正文（Ctrl+J）', onClick: () => setDocOpen(false) }, '×'))),
-                historyOpen && current ? e(AgentChapterHistory, {
-                  project, chapter, onClose: () => setHistoryOpen(false),
-                  onRestored: () => { chapters.reload?.(true); props.refreshOverview?.(); },
-                }) : null,
-                stage.active
-                  ? e('div', { className: 'cw-gemini-box', role: 'status' },
-                      e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 } },
-                        e('span', null, `${stage.index >= 0 ? `正在执行：${stageNames[stage.index]}` : work.stageLabel || '推进中'}`),
-                        e('span', { className: 'nh-mono nh-dim' }, `${streamPct}%`)),
-                      e('div', { className: 'cw-gemini-track', style: { '--p': `${streamPct}%` } },
-                        e('div', { className: 'cw-gemini-fill' })))
-                  : activeOp ? e('div', { className: 'cw-gemini-box', role: 'status' }, e(TaskProgressBar, { op: activeOp })) : null,
-                e('div', { className: 'cw-manuscript' },
-                  current
-                    ? e(React.Fragment, null,
-                        e('h4', null, current.title || `第 ${chapter} 章`),
-                        body.error ? e('p', null, '正文读取失败，请刷新重试。') : !savedBody ? e(Skeleton, { height: 120 }) : paragraphs.map((text, index) => e('p', { key: index }, text)))
-                    : e('div', { className: 'cw-reader-empty' },
-                        e('p', null, '当前还没有已保存的章节'),
-                        e('span', null, '在左侧告诉 AI 你想写什么，它会自己安排。'))),
-                e('div', { className: 'cw-manuscript-footer' },
-                  e('span', null, `${rows.length} 章已保存 · 目标 ${num(wordTarget)} 字/章`),
-                  e('div', { className: 'nh-row', style: { gap: 12 } },
-                    e('button', { type: 'button', className: 'nh-link', onClick: () => props.navigate('outline') }, '大纲与约定'),
-                    e('button', { type: 'button', className: 'nh-link', onClick: () => props.navigate('memory') }, '设定记忆'),
-                    e('button', { type: 'button', className: 'nh-link', onClick: () => props.navigate('jobs') }, '自动日更')))) : null,
+              docOpen ? e(ManuscriptDrawer, {
+                project, rows, chapter, current, body, stage, activeOp, work, wordTarget, guardRef: drawerGuard,
+                onPickChapter: setSelectedCh, onClose: closeDoc, navigate: props.navigate, onOpenChapter: props.onOpenChapter,
+                onChanged: () => { chapters.reload?.(true); props.refreshOverview?.(); },
+              }) : null,
               e('aside', { className: 'cw-agent-side', 'aria-label': '助手栏' },
                 e('div', { className: 'cw-layout-bar', role: 'toolbar', 'aria-label': '布局' },
                   e('button', {
