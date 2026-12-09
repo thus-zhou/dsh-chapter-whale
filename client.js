@@ -4403,7 +4403,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           if (!subscriptions || !subscriptions.length) return null;
           const waiting = login && login.status === 'pending';
           return e('div', { className: 'cw-agent-subscriptions' },
-            e('div', { className: 'cw-agent-subscriptions-title' }, '订阅登录'),
+            e('div', { className: 'cw-agent-subscriptions-title' }, '订阅登录（实验性）'),
             e('ul', { className: 'cw-agent-subscription-list' }, subscriptions.map((sub) => e('li', {
               key: sub.id, className: `cw-agent-subscription${sub.signedIn ? ' is-signed-in' : ''}`, 'data-subscription': sub.id,
             },
