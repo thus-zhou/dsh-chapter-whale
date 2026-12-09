@@ -1836,13 +1836,21 @@
 }
 .nh-root[data-ui="atelier"] .cw-doc-close:hover { background: var(--nh-hover); color: var(--ink); transform: rotate(90deg); }
 @media (max-width: 1180px) {
-  .nh-root[data-ui="atelier"] .cw-ai-workspace[data-doc="open"] { grid-template-columns: minmax(320px, 1fr) minmax(360px, 1.1fr) 56px; }
+  .nh-root[data-ui="atelier"] .cw-ai-workspace[data-doc="open"] { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) 56px; }
   .nh-root[data-ui="atelier"] .cw-ai-workspace[data-doc="open"] .cw-agent-side .cw-agent-tasks { display: none; }
   .nh-root[data-ui="atelier"] .cw-ai-workspace[data-doc="open"] .cw-layout-bar { flex-direction: column; padding: 6px 4px; }
   .nh-root[data-ui="atelier"] .cw-ai-workspace[data-doc="open"] .cw-layout-doc { flex: none; width: 40px; padding: 0; justify-content: center; }
   .nh-root[data-ui="atelier"] .cw-ai-workspace[data-doc="open"] .cw-layout-label { display: none; }
   .nh-root[data-ui="atelier"] .cw-ai-workspace[data-doc="open"] .cw-layout-fold { display: none; }
 }
+/* the host (DSH) has its own sidebar, so the viewport overstates our width:
+   the workspace measures itself and sets data-fit */
+.nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) 56px; }
+.nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-agent-side .cw-agent-tasks { display: none; }
+.nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-layout-bar { flex-direction: column; padding: 6px 4px; }
+.nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-layout-doc { flex: none; width: 40px; padding: 0; justify-content: center; }
+.nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-layout-label { display: none; }
+.nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-layout-fold { display: none; }
 @media (max-width: 900px) {
   .nh-root[data-ui="atelier"] .cw-ai-workspace[data-side],
   .nh-root[data-ui="atelier"] .cw-ai-workspace[data-doc="open"] { grid-template-columns: 1fr; }
@@ -2083,7 +2091,8 @@
 .nh-root[data-ui="atelier"] .cw-ai-workspace[data-doc="open"] .cw-agent-chat .cw-agent-effort.is-fixed { display: none; }
 
 /* ---------- 正文 drawer: read, edit, select ---------- */
-.nh-root[data-ui="atelier"] .cw-doc-drawer { position: relative; }
+.nh-root[data-ui="atelier"] .cw-doc-drawer { position: relative; box-sizing: border-box; }
+.nh-root[data-ui="atelier"] .cw-doc-drawer > * { box-sizing: border-box; min-width: 0; max-width: 100%; }
 .nh-root[data-ui="atelier"] .cw-doc-drawer .cw-doc-head { flex-wrap: nowrap; padding-right: 12px; }
 .nh-root[data-ui="atelier"] .cw-doc-head .cw-pane-title { min-width: 0; flex: 1 1 auto; gap: 8px; }
 .nh-root[data-ui="atelier"] .cw-doc-head .cw-chapter-select { min-width: 0; max-width: 100%; flex: 0 1 auto; text-overflow: ellipsis; }
