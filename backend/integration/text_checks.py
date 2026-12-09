@@ -43,8 +43,39 @@ def guidance(project, doc=None, chapter=None):
     return ''
 
 
+# Reader-facing prose must not talk about its own chapters. In the 0.8.6
+# step-0 check these patterns hit 17 real leaks in 13 final chapters of the
+# reference book and nothing else. "读者/作者" were dropped: they matched
+# in-story words such as 首读者 and 操作者.
+_NUM = r'[0-9０-９一二三四五六七八九十百零两〇]+'
+META = re.compile(
+    r'[（(【\[]\s*(?:本章完|第' + _NUM + r'章\s*完|未完待续|全章完)\s*[）)】\]]'
+    r'|第' + _NUM + r'章(?!节|程)'
+    r'|(?:上一章|下一章|前一章|上章|下章|本章)(?!程|节)'
+)
+
+TITLE_LINE = re.compile(r'\s*第' + _NUM + r'章(?:[\s:：·.、]|$)')
+DOCUMENT_TAIL = set('则册法书》典程例本卷规令约纲录志')
+
+
+def meta_issues(text):
+    """Chapter-structure talk inside the body. Heading lines are skipped."""
+    found=[]
+    offset=0
+    for line in str(text or '').splitlines(keepends=True):
+        if not line.lstrip().startswith('#') and not TITLE_LINE.match(line):
+            for match in META.finditer(line):
+                # 守则第三章 / 《某书》第二章 name a document inside the story.
+                if match.group(0).startswith('第') and match.start() and line[match.start()-1] in DOCUMENT_TAIL:
+                    continue
+                found.append({'text':match.group(0),'start':offset+match.start(),'end':offset+match.end()})
+        offset+=len(line)
+    return found
+
+
 def issues(project, text):
     problems=[f'引用“{i["literal"]}”实际{i["actual"]}字，不是{i["stated"]}字' for i in literal_issues(text)]
+    problems+=[f'正文出现章节元叙述“{i["text"]}”，删掉或改成故事内的说法（如“那天夜里”“上回在值班室”）' for i in meta_issues(text)]
     # Indirect references ("another photo's four words") are semantic, not a
     # provable literal-count error. Never hard-block them by keyword alone.
     return problems
@@ -53,4 +84,4 @@ def issues(project, text):
 def require(project, text):
     found=issues(project,text)
     if found:
-        raise ValueError('确定性文字计数校验未通过：'+'；'.join(found[:5]))
+        raise ValueError('确定性文字校验未通过：'+'；'.join(found[:5]))

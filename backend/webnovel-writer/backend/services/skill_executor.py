@@ -205,7 +205,27 @@ class SkillExecutor:
         from integration import memory_library
         if self._shared_memory_snapshot is None:
             self._shared_memory_snapshot = memory_library.read(self.project_root)
-        return memory_library.context(self.project_root,role,chapter,query,doc=self._shared_memory_snapshot)["text"]
+        return memory_library.context(self.project_root,role,chapter,query,doc=self._shared_memory_snapshot,
+                                      focus=role in {"B","C","D"})["text"]
+
+    def _style_density_hints(self, content: str) -> str:
+        """Program-counted AI-flavour signals for the reviewer. Advisory only."""
+        combined = PROJECT_ROOT.parent
+        if not (combined / "integration" / "style_rules.py").is_file():
+            return ""
+        try:
+            if str(combined) not in sys.path:
+                sys.path.insert(0, str(combined))
+            from integration import style_rules
+            rows = style_rules.paragraphs_of(str(content or ""))
+            found = style_rules.density_findings(rows, style_rules.ignore_terms(self.project_root))
+        except Exception:  # noqa: BLE001 - hints are optional
+            return ""
+        if not found:
+            return ""
+        lines = [f"- {row['suggestion']}（例：{row['quote'][:60]}）" for row in found[:5]]
+        return ("【程序统计的 AI 腔信号（只供“文风/对话”维度参考，单独不构成需修改）】\n"
+                + "\n".join(lines))
 
     def _debug_enabled(self) -> bool:
         flag = os.getenv("WEBNOVEL_DEBUG", "").strip().lower()
@@ -901,9 +921,30 @@ class SkillExecutor:
         "3. 开篇第一段禁止以痛觉、眩晕、窒息、耳鸣等感官不适开场；必须直接进入人物的处境、动作或冲突。\n"
         "4. 禁止连续两段以上无人物动作的空镜氛围铺陈；环境描写必须携带信息（威胁、资源、局势、身份）。\n"
         "5. 禁止翻译腔与文艺腔句式（如\"是的，他知道\"\"某种东西碎裂了\"\"仿佛整个世界……\"），用具体动作和实物落地。\n"
-        "6. 段落长度要有自然变化：以2-4句的段落为主体，短段落用于关键转折，不做机械的一句一段。\n"
-        "7. 下方【风格范文】展示了本子风格的标准笔触——学习它的节奏、用词和镜头感，但禁止照抄其中的具体人物、地名与句子。"
+        "6. 段落长度要有自然变化：以2-4句的段落为主体，短段落用于关键转折，不做机械的一句一段；不要让每段都收在悬念句或金句上。\n"
+        "7. 比喻少而准：一段最多一个，不连用，不拿机器、兵器、仪表堆氛围（错：空气像凝固的油脂，心跳像一台过载的发动机）。\n"
+        "8. 旁白不替读者总结意义：禁止“这句话像一把刀挑开了死局”“那是……”“谁写，谁死。”这类点评和格言，意义交给人物反应与后果。\n"
+        "9. 强度副词和套路身体反应全章合计不超过5处（死死、狠狠、疯狂、冰冷、精准、彻底、惨白、瞳孔骤缩、指节发白、后背发凉），换成这个人此刻才会有的具体反应。\n"
+        "10. 不用工程术语替人物思考：少用程序、逻辑、闭环、机制、物理、锚定、参数；人物用自己的行话和土比方说话。精确到秒、度、毫米的读数只在推动情节时出现。\n"
+        "11. 对话要有人味：各人口吻不同，允许口头语和语气词（吧、呢、啊、嘛）、打断、答非所问和玩笑，不要每句都像汇报（错：“收到。三号位不动。”连写十句）。\n"
+        "12. 给主角内心和生活：写他的判断、犹豫、吐槽和私心；紧张段落之间留一点日常、幽默或疲惫的喘息。\n"
+        "13. 同一句式全章不超过2次：“不是A，是B”的翻转、“没有X，没有Y”的否定排比、“那不是……”的揭底句。\n"
+        "14. 不写会议纪要：签字、复述、表决、登记这类程序只写关键的一次动作，其余一句带过，篇幅留给冲突和人物。"
     )
+    # 0.8.6 方案 A：在同一次 B 调用里先拆细纲再写（第 0 步：偏离细纲占退稿意见 26.5%，
+    # 多为漏写到场、压印、拓印这类程序动作，另有 17 条擅自新增规矩或设定）。
+    OUTLINE_BEAT_INSTRUCTION = (
+        "【细纲落实（动笔前在心里完成，不要输出清单）】\n"
+        "1. 先把本章细纲拆成要发生的动作、程序、冲突和代价，逐条写进正文，顺序可调但一条不漏。\n"
+        "2. 细纲和前文都没有的规矩、条款、设定、新人物身份，不要自行新增；确需补充时用已有设定解释。\n"
+        "3. 细纲与前文已发生的事实冲突时，以前文为准，并在正文里自然交代差异。\n"
+        "4. 动笔前核对上一章结尾：物件在谁手里、在什么位置、人物能做什么不能做什么，开头必须接得上。"
+    )
+    OUTLINE_REVIEW_INSTRUCTION = (
+        "【细纲逐条核对】把本章细纲拆成动作、程序、冲突、代价，逐条核对正文是否写到；漏写的指出是哪一条。"
+        "正文新增了细纲和前文都没有的规矩或设定，也要列出。核对上一章结尾的物件位置、持有人和人物能力限制是否接上。"
+    )
+    STYLE_DEMO_NOTE = "下方【风格范文】展示了本子风格的标准笔触——学习它的节奏、用词和镜头感，但禁止照抄其中的具体人物、地名与句子。"
 
     # 场景匹配关键词：用于按需选择注入哪段范文
     _DEMO_COMBAT_KEYWORDS = [
@@ -1404,8 +1445,10 @@ class SkillExecutor:
 
     def _build_polish_prompt(self, chapter_id: int, content: str, suggestions: str, mode: str = "rewrite") -> str:
         world_state_block = self._world_state_prompt_block()
+        # 0.8.6：润色同样受反AI腔约束——第 0 步对照发现润色会把单句格言段推高约四成。
         return (self.creative_guidance + self._shared_memory("C",chapter_id,content[:4000]) + "\n"
                 + (world_state_block + "\n" if world_state_block else "")
+                + self.ANTI_AI_STYLE_INSTRUCTION + "\n\n"
                 + self._build_polish_prompt_body(chapter_id, content, suggestions, mode))
 
     def _candidate_prompt_text(self, text: str, max_chars: int) -> str:
@@ -1515,13 +1558,13 @@ class SkillExecutor:
         # Fallback：原始硬编码
         return f"""你是番茄小说/起点读书 Top100 数据团队的商业网文润色编辑。你的任务是**深度润色**第{chapter_id}章，目标是最大化读者留存率和完读率。
 
-【核心指令：必须重写！】
-即使【修改意见】为空，你也**必须**对原文进行全方位的提升！绝不允许原封不动地返回！
+【核心指令：深度润色】
+即使【修改意见】为空，也要逐段检查并提升；已经自然、像人写的句子原样保留，不为改而改。
 请从以下维度进行优化：
-1. **阅读速度**：削除一切减速句（冗余心理、重复描写、无效过渡），确保每段都在推进信息或情绪，读者不会停下来重读。
+1. **阅读速度**：删掉重复描写、无效过渡和空泛氛围；但保留推动人物的内心活动、生活细节和必要的喘息段，紧张与松弛要交替。
 2. **爽点密度**：每 800 字至少安排一个满足感落点（获得、反转、压制、揭秘、升级），不允许出现连续 800 字以上的"空转区"。
-3. **钩子布局**：段末埋微悬念（一句未完的话、一个反常细节、一个即将揭晓的信息），章末设强断点（重大转折、新威胁出现、关键抉择前夕）。
-4. **节奏节拍**：动作/对话/内心三拍交替，避免单一叙述模式连续超过 3 段；对话要短促有力，动作要具体可视化。
+3. **钩子布局**：场景结束处和章末设断点（重大转折、新威胁出现、关键抉择前夕）；不要让每一段都收在悬念句、金句或单句短段上。
+4. **节奏节拍**：动作/对话/内心三拍交替，避免单一叙述模式连续超过 3 段；对话要像真人说话（口头语、打断、答非所问、各人口吻不同），不要每句都像汇报；动作要具体可视化。
 
 【题材锁定（最高优先级）】
 当前题材：{genre}
@@ -1556,7 +1599,7 @@ class SkillExecutor:
 
 **输出要求（严格遵守）**：
 1. **仅输出润色后的正文**，不要包含"好的"、"这是润色后的内容"等任何废话。
-2. **必须产生实质性的变化**，不要只是改标点或换个别词。
+2. **提升要落在实处**：去掉AI腔、修正问题、让人物更鲜活；不要只改标点或换近义词，也不要把自然的句子改成华丽或冷硬的句子。
 3. **严禁删减关键剧情**，但可以大幅度优化描写方式。
 4. 格式必须符合【排版要求】。
 5. **记录标签禁入正文**：严禁输出【伤亡：...】、【消耗：...】、【状态：...】等记账型标签。"""
@@ -5003,6 +5046,10 @@ class SkillExecutor:
 """
 
         system_prompt += "\n" + self.creative_guidance + "\n" + self._shared_memory("D",chapter_id,chapter_outline+"\n"+str(content or "")[:4000])
+        system_prompt += "\n" + self.OUTLINE_REVIEW_INSTRUCTION
+        style_hints = self._style_density_hints(content)
+        if style_hints:
+            system_prompt += "\n" + style_hints
         editorial_context=getattr(self,'editorial_review_context',None)
         if isinstance(editorial_context,str) and editorial_context:
             system_prompt+='\n'+editorial_context
@@ -6088,7 +6135,7 @@ class SkillExecutor:
             max_chars=write_budget.get("style_demos", 1800),
         )
         if style_demo:
-            prompt_layers.append(self.ANTI_AI_STYLE_INSTRUCTION + "\n\n" + style_demo)
+            prompt_layers.append(self.ANTI_AI_STYLE_INSTRUCTION + "\n" + self.STYLE_DEMO_NOTE + "\n\n" + style_demo)
         else:
             prompt_layers.append(self.ANTI_AI_STYLE_INSTRUCTION)
 
@@ -6101,6 +6148,7 @@ class SkillExecutor:
             prompt_layers.append(scene_techniques)
 
         prompt_layers.append(hard_constraints_prompt)
+        prompt_layers.append(self.OUTLINE_BEAT_INSTRUCTION)
         system_prompt = "\n\n".join(part for part in prompt_layers if part) + "\n" + self.creative_guidance + "\n" + self._shared_memory("B",chapter,chapter_outline)
         # C3-01：世界状态在真实生成 prompt 中生效，而不是只存在于仪表盘。
         world_state_block = self._world_state_prompt_block()

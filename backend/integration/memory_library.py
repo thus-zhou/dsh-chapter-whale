@@ -388,7 +388,23 @@ def context_budget_default():
         return 12000
 
 
-def context(project, role="B", chapter=1, query="", doc=None, budget=None, names=None, trace=None):
+FOCUS_HEADING = "【优先遵守：最近两章已确立的事实，及仍在生效的规矩、流程、物件状态；除非本章写明改变，否则照旧】"
+OTHER_HEADING = "【其他相关记忆】"
+
+
+def _focus_ids(selected, chapter, query, budget):
+    """Ids the chapter must see first (see cw_domain.memory.focus). Never raises."""
+    try:
+        from cw_domain.memory import focus
+        items = [{"id": item["id"], "chapter": item["source"].get("chapter", 0) if item["source"]["kind"] == "chapter" else 0,
+                  "title": item["title"], "content": item["content"]}
+                 for _, item in selected if not item["pinned"] and item["category"] in {"fact", "foreshadow"}]
+        return focus.select(items, chapter, outline=query, budget=focus.focus_budget(budget))["ids"]
+    except Exception:  # noqa: BLE001 - focus only reorders; plain ranking still works
+        return []
+
+
+def context(project, role="B", chapter=1, query="", doc=None, budget=None, names=None, trace=None, focus=False):
     budget = context_budget_default() if budget is None else budget
     if type(budget) is not int or budget < 0:
         raise ValueError("上下文预算必须是非负整数")
@@ -454,7 +470,19 @@ def context(project, role="B", chapter=1, query="", doc=None, budget=None, names
         raise ContextBudgetExceeded("必要规则或相关人物资料超过上下文预算，请缩小场景人物范围或提高预算")
     # Pinned facts precede optional facts; never silently drop required canon.
     selected.sort(key=lambda pair: (not pair[1]["pinned"], -pair[0], pair[1]["id"]))
+    focus_ids = _focus_ids(selected, chapter, query, budget) if focus else []
+    if focus_ids:
+        # Writer/polisher/reviewer: the last two chapters and standing
+        # procedures go right after pinned canon, before overlap-ranked facts.
+        rank = {identity: index for index, identity in enumerate(focus_ids)}
+        selected.sort(key=lambda pair: (not pair[1]["pinned"], pair[1]["id"] not in rank,
+                                        rank.get(pair[1]["id"], 0), -pair[0], pair[1]["id"]))
+    focus_rank = set(focus_ids); heading = None
     for _, item in selected:
+        if focus_rank and not item["pinned"]:
+            wanted = FOCUS_HEADING if item["id"] in focus_rank else OTHER_HEADING
+            if wanted != heading and used + len(wanted) + 1 <= budget - len(notice) - 1:
+                lines.append(wanted); used += len(wanted) + 1; heading = wanted
         source = item["source"]
         label = "作者确认" if source["kind"] == "manual" else f"第{source['chapter']}章提取·需结合原文判断"
         clue = {"planned": "尚属计划", "planted": "作者标记已埋设", "resolved": "作者标记已回收"}.get(item["clue_state"], "")

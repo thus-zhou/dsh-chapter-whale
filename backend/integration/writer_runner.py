@@ -1046,7 +1046,7 @@ async def _generate_and_review_inner(
         if not found:
             return text
         corrected=await executor.execute_polish(chapter_id,text,
-            '只修正以下程序可复核的计数错误，不改变故事事件；输出完整正文：'+'；'.join(found),mode='rewrite')
+            '只修正以下程序可复核的文字错误（计数、章节元叙述），不改变故事事件；输出完整正文：'+'；'.join(found),mode='rewrite')
         fixed=await ensure_length(require_polish(corrected,'文字计数纠错失败，中间稿保留'))
         require(project_root,fixed)
         preserve('polished',fixed)
