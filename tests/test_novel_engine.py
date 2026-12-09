@@ -543,6 +543,37 @@ class PreferenceTests(unittest.TestCase):
         self.assertEqual(app.preferences()["webAccess"], False)
 
 
+    def test_command_tools_are_off_by_default_and_follow_both_switches(self):
+        from cw_core.policy.engine import ToolSpec
+
+        root = _workspace(self)
+        app = Application(root, model=FakeModel([{"text": "ok"}]), auto_allow=autopilot_allows)
+        self.addCleanup(app.close)
+        app.policy.host_policy = None  # the test host caps risk at 2; a real DSH host allows R3 asks
+        scope = {"workspaceId": "w"}
+        shell = ToolSpec(id="os.shell", version="1", risk=3, effect="process")
+        script = ToolSpec(id="os.run_script", version="1", risk=3, effect="process")
+        write = ToolSpec(id="fs.write", version="1", risk=1, effect="write_local")
+        prefs = app.agent_settings()["preferences"]
+        self.assertIs(prefs["commandAccess"], False)
+        self.assertIs(prefs["budgetAsked"], False)
+        for tool in (shell, script):
+            decision = app.policy.decide(subject="author:local", tool=tool, scope=scope)
+            self.assertEqual(decision.outcome, "deny")
+            self.assertIn("允许运行电脑命令和脚本", decision.reason)
+        self.assertEqual(app.policy.decide(subject="author:local", tool=write, scope=scope).outcome, "allow")
+        app.update_preferences({"commandAccess": True})
+        # Turned on, a command still needs the author's one-off approval.
+        self.assertEqual(app.policy.decide(subject="author:local", tool=shell, scope=scope).outcome, "ask")
+        # The files switch also stops commands, which the old "shell." prefix check missed.
+        app.update_preferences({"computerAccess": False})
+        self.assertEqual(app.policy.decide(subject="author:local", tool=shell, scope=scope).outcome, "deny")
+        self.assertEqual(app.policy.decide(subject="author:local", tool=write, scope=scope).outcome, "deny")
+        with self.assertRaises(Invalid):
+            app.update_preferences({"commandAccess": "yes"})
+        app.update_preferences({"budgetAsked": True})
+        self.assertIs(app.preferences()["budgetAsked"], True)
+
 class WritingDepthTests(unittest.TestCase):
     def test_workflow_not_effort_sets_scene_outlines_and_review_rounds(self):
         engine = FakeEngine()

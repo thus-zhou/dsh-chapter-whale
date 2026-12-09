@@ -4604,12 +4604,18 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 hint: '查资料、看同题材热门套路时会用到。', onChange: (on) => savePrefs({ webAccess: on }),
               }),
               e(AgentToggle, {
-                label: '允许操作电脑文件和命令', checked: prefs.computerAccess !== false, disabled: saving === 'prefs',
-                hint: '只限作品所在的工作目录。', onChange: (on) => savePrefs({ computerAccess: on }),
+                label: '允许读写作品目录里的文件', checked: prefs.computerAccess !== false, disabled: saving === 'prefs',
+                hint: '导入导出、整理资料时会用到，只限作品所在的工作目录。', onChange: (on) => savePrefs({ computerAccess: on }),
+              }),
+              e(AgentToggle, {
+                label: '允许运行电脑命令和脚本', checked: prefs.commandAccess === true && prefs.computerAccess !== false,
+                disabled: saving === 'prefs' || prefs.computerAccess === false,
+                hint: '命令以你的电脑账号权限运行，能访问作品目录以外的文件，所以默认关闭；打开后每次运行仍会先问你。',
+                onChange: (on) => savePrefs({ commandAccess: on }),
               }),
               e(AgentToggle, {
                 label: '覆盖已写好的章节前先问我', checked: Boolean(prefs.askBeforeOverwrite), disabled: saving === 'prefs',
-                hint: '重写、精修、恢复旧版本前先确认。旧版本总会自动保留，可以随时找回。',
+                hint: '改大纲、改创作约定、把章节恢复到旧版本前先确认。旧版本总会自动保留，可以随时找回。',
                 onChange: (on) => savePrefs({ askBeforeOverwrite: on }),
               }),
               e(AgentToggle, {
