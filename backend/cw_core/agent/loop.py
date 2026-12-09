@@ -18,6 +18,7 @@ from ..timeutil import iso_utc
 from .context import ContextBuilder
 from .registry import ToolContext, ToolRegistry
 from .steps import RunStore
+from .trace import TraceStore
 
 SYSTEM_PROMPT = """你是码章鲸的作者助理。你只通过工具读取和修改作品，不能声称未执行的操作已经完成。
 规则：
@@ -81,6 +82,8 @@ class AgentLoop:
         self.services = services or {}
         self.current_fence: Dict[str, int] = {}
         self.cancel_tokens: Dict[str, CancelToken] = {}
+        # What the author watches while a run works: live reasoning + steps.
+        self.traces = TraceStore(store.db)
 
     # -- public API -------------------------------------------------------
     def start_run(
@@ -175,6 +178,8 @@ class AgentLoop:
         cancel = CancelToken()
         self.cancel_tokens[run_id] = cancel
         self.store.transition(run_id, "running")
+        trace = self.traces.open(run_id)
+        trace_message: Dict[str, Optional[str]] = {"id": None}
         self.journal.append("run.started", {"runId": run_id}, session_id=run["sessionId"], book_id=run["bookId"])
         history = ContextBuilder(self.journal, books=self.services.get("book_store")).build(run["sessionId"], book_id=run["bookId"])
         if history and history[-1]["role"] == "user" and history[-1]["content"].strip() == user_text.strip():
@@ -243,8 +248,9 @@ class AgentLoop:
                     limit_note = f"这个任务已经调用了 {max_model_calls} 次模型，到了你设的上限"
                 if limit_note:
                     paused = self.store.transition(run_id, "paused")
-                    self.journal.add_message(current["sessionId"], role="assistant",
-                                             text=f"{limit_note}，先暂停在这里，做完的部分都保留着。点“继续”我就接着做。")
+                    note = self.journal.add_message(current["sessionId"], role="assistant",
+                                                    text=f"{limit_note}，先暂停在这里，做完的部分都保留着。点“继续”我就接着做。")
+                    trace_message["id"] = note.get("messageId")
                     self.journal.append("run.paused", {"runId": run_id, "reason": "limit"},
                                         session_id=current["sessionId"], book_id=current["bookId"])
                     return {"run": paused, "events": [], "paused": True, "limit": True}
@@ -275,6 +281,7 @@ class AgentLoop:
                         continue
                     outcome = self._execute_call(run_id, call, scope, run_mode, fence,
                                                  approved=(approved_calls or set()))
+                    self._trace_tool_end(trace, call["callId"], outcome)
                     calls_used += 1
                     if outcome == "awaiting":
                         state = self.store.run(run_id)
@@ -328,9 +335,16 @@ class AgentLoop:
                 usage = None
                 final_reason = None
                 error = None
+                trace.begin_think("思考" if rounds == 1 else "想下一步")
                 try:
                     for event in self.model.stream(request, cancel):
-                        if event.type == "text_delta":
+                        if event.type == "reasoning_preview":
+                            trace.reasoning_preview(event.text)
+                        elif event.type == "preview_reset":
+                            trace.preview_reset()
+                        elif event.type == "text_preview":
+                            pass  # the reply is shown once it is complete
+                        elif event.type == "text_delta":
                             text_parts.append(event.text)
                             if event.text:
                                 self.journal.append("text.delta", {"runId": run_id, "text": event.text},
@@ -348,6 +362,8 @@ class AgentLoop:
                             error = event.error
                 except Exception as exc:  # noqa: BLE001 - provider/stream failure must settle the run
                     error = f"{type(exc).__name__}: {exc}"
+                trace.reasoning_final("".join(reasoning_parts))
+                trace.end_think(failed=bool(error), detail="模型调用失败" if error else "")
                 if self.ledger is not None and attempt_id:
                     from ..models.pricing import Usage
 
@@ -382,7 +398,10 @@ class AgentLoop:
 
                 assistant_text = _strip_source_tags("".join(text_parts))
                 if assistant_text:
-                    self.journal.add_message(current["sessionId"], role="assistant", text=assistant_text)
+                    reply = self.journal.add_message(current["sessionId"], role="assistant", text=assistant_text)
+                    trace_message["id"] = reply.get("messageId")
+                    if not tool_calls:
+                        trace.answer()
                     if not tool_calls:
                         messages.append({"role": "assistant", "content": assistant_text})
                 if not tool_calls:
@@ -487,6 +506,7 @@ class AgentLoop:
                     call = self.store.call(call_id)
                     outcome = self._execute_call(run_id, call, scope, run_mode, fence,
                                                  approved=(approved_calls or set()))
+                    self._trace_tool_end(trace, call_id, outcome)
                     calls_used += 1
                     if outcome == "awaiting":
                         return {"run": self.store.run(run_id), "events": [], "awaiting": True}
@@ -508,9 +528,26 @@ class AgentLoop:
             self.store.transition(run_id, "completed")
             return self._finish(run_id, "completed", "达到本轮决策上限，已保存当前进度。", messages, fence)
         finally:
+            self.traces.close(run_id, trace_message["id"], iso_utc(self.clock.now()))
             self.store.release_lease(run_id, owner)
             self.current_fence.pop(run_id, None)
             self.cancel_tokens.pop(run_id, None)
+
+    def _trace_tool_end(self, trace, call_id: str, outcome: str) -> None:
+        try:
+            call = self.store.call(call_id)
+        except Exception:  # noqa: BLE001 - a trace must never break a run
+            call = {}
+        status = call.get("status")
+        if status == "succeeded":
+            trace.end_tool(call_id, "completed")
+        elif outcome in ("awaiting",):
+            return
+        else:
+            error = call.get("error") or {}
+            detail = error.get("message") if isinstance(error, dict) else ""
+            trace.end_tool(call_id, "failed", "已取消" if outcome == "cancelled" else
+                           "结果待核对" if outcome == "unknown" else str(detail or "没有成功"))
 
     def _model_steps(self, run_id: str) -> int:
         try:
@@ -613,6 +650,11 @@ class AgentLoop:
         self.journal.append("tool.call", {"runId": run_id, "callId": call["callId"], "toolId": spec.id,
                                           "args": call["args"]},
                             session_id=run["sessionId"], book_id=run["bookId"])
+        try:
+            self.traces.open(run_id).begin_tool(call["callId"], spec.id, call["args"],
+                                                getattr(spec, "description", "") or "")
+        except Exception:  # noqa: BLE001 - a trace must never break a run
+            pass
         ctx = ToolContext(workspace_id=run.get("workspaceId") or "", book_id=run["bookId"],
                           session_id=run["sessionId"], run_id=run_id, scope=call_scope,
                           clock=self.clock, services=self.services,

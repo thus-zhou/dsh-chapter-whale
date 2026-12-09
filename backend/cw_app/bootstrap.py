@@ -1525,6 +1525,17 @@ class Application:
                             target = message["messageId"]
                             break
                     approvals.append(self._approval_dto(full, target))
+        traces = getattr(self.loop, "traces", None)
+        if traces is not None:
+            try:
+                if run is not None:
+                    run["trace"] = traces.for_run(run["runId"])
+                found = traces.for_messages([m["messageId"] for m in messages if m.get("role") == "assistant"])
+                for message in messages:
+                    if message["messageId"] in found:
+                        message["trace"] = found[message["messageId"]]
+            except Exception:  # noqa: BLE001 - the thinking view is optional
+                pass
         return {
             "session": session,
             "asOfSeq": self.journal.last_seq(session_id),

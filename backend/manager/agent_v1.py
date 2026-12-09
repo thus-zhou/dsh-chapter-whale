@@ -6,8 +6,11 @@ routes intact and makes every failure reversible by unsetting the env var.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
+import queue
+import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -139,6 +142,7 @@ class GatewayModelPort:
                     candidates.append(backup)
         failures = []
         response = None
+        streamed = False
         for index, candidate in enumerate(candidates):
             attempt = dict(params)
             if candidate is not None:
@@ -147,10 +151,20 @@ class GatewayModelPort:
                 attempt["op_id"] = f"{op_id}:fb{index}"
             try:
                 if request.tools:
-                    response = gateway.invoke_with_tools_sync(
+                    call = lambda attempt=attempt: gateway.invoke_with_tools_sync(  # noqa: E731
                         self.role, request.messages, tools=request.tools, **attempt)
                 else:
-                    response = gateway.invoke_sync(self.role, request.messages, return_response=True, **attempt)
+                    call = lambda attempt=attempt: gateway.invoke_sync(  # noqa: E731
+                        self.role, request.messages, return_response=True, **attempt)
+                if index and streamed:
+                    yield ModelEvent("preview_reset")  # the backup model thinks from scratch
+                    streamed = False
+                for kind, value in _live_call(call, cancel):
+                    if kind == "preview":
+                        streamed = True
+                        yield value
+                    else:
+                        response = value
                 break
             except Exception as exc:  # noqa: BLE001 - mapped to a typed event
                 failures.append(str(exc))
@@ -196,6 +210,62 @@ class GatewayModelPort:
             if usage.get("source") != "unknown":
                 yield ModelEvent("usage", usage=usage)
         yield ModelEvent("final", finish_reason="tool_calls" if raw_calls else "stop")
+
+
+def _delta_sink_var():
+    try:
+        from services.ai_service import MODEL_DELTA_SINK
+    except Exception:  # noqa: BLE001 - standalone kernels without the writer have no live sink
+        return None
+    return MODEL_DELTA_SINK
+
+
+def _live_call(call, cancel=None):
+    """Run a blocking gateway call and yield live thinking while it works.
+
+    Yields ``("preview", ModelEvent)`` for every reasoning/text fragment the
+    provider streams, then ``("result", response)`` once.  Previews are for
+    display only (``reasoning_preview`` / ``text_preview``); the authoritative
+    reasoning and text still come from the final response, so a retried or
+    failed-over attempt cannot leave half a thought in the model context.
+    A ``reset`` preview means the provider started over (retry or backup).
+    """
+    sink_var = _delta_sink_var()
+    if sink_var is None:
+        yield ("result", call())
+        return
+    events: "queue.Queue" = queue.Queue()
+
+    def sink(kind, text):
+        events.put(("delta", kind, text))
+
+    def work():
+        token = sink_var.set(sink)
+        try:
+            events.put(("done", call(), None))
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the caller's thread
+            events.put(("error", exc, None))
+        finally:
+            sink_var.reset(token)
+
+    context = contextvars.copy_context()
+    worker = threading.Thread(target=context.run, args=(work,), name="cw-model-call", daemon=True)
+    worker.start()
+    while True:
+        item = events.get()
+        if item[0] == "delta":
+            _, kind, text = item
+            if kind == "reasoning":
+                yield ("preview", ModelEvent("reasoning_preview", text=text))
+            elif kind == "text":
+                yield ("preview", ModelEvent("text_preview", text=text))
+            elif kind == "reset":
+                yield ("preview", ModelEvent("preview_reset"))
+            continue
+        if item[0] == "error":
+            raise item[1]
+        yield ("result", item[1])
+        return
 
 
 def enabled() -> bool:

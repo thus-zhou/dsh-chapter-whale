@@ -102,3 +102,57 @@ test('自动接入保留独立模型配置，空配置选择宿主当前模型�
   assert.equal(settings.providers.find((p) => p.id === 'host').base_url, bridge.url);
   assert.equal(writes.filter((w) => w.path === '/api/ai/providers').length, 1);
 });
+
+test('0.8.6 思考强度映射到模型自己声明的档位（DSH 不做别名，错一档就整次失败）', async () => {
+  const { mapEffort } = await import('../dsh-model-bridge.mjs');
+  const deepseek = ['off', 'low', 'high', 'max'];
+  assert.equal(mapEffort('medium', deepseek), 'low');
+  assert.equal(mapEffort('minimal', deepseek), 'low');
+  assert.equal(mapEffort('xhigh', deepseek), 'high');
+  assert.equal(mapEffort('max', deepseek), 'max');
+  assert.equal(mapEffort('none', deepseek), 'off');
+  assert.equal(mapEffort('off', ['low', 'high']), undefined, '不支持关闭时用模型默认，而不是报错');
+  assert.equal(mapEffort('high', []), undefined, '不支持思考强度的模型不传');
+  assert.equal(mapEffort('high', ['quick', 'deep']), undefined, '未知档位名不猜');
+  assert.equal(mapEffort('medium', undefined), 'medium', '旧版宿主无法查询时保持原样');
+  assert.equal(mapEffort('auto', deepseek), undefined);
+});
+
+test('0.8.6 按模型档位发送强度；宿主拒绝强度时退回模型默认再试一次；工具轮回传思考', async (t) => {
+  const captured = [];
+  const configs = [];
+  const llm = {
+    listProviders: () => [{ id: 'account', name: 'DeepSeek 账号' }],
+    listModels: async () => [{ id: 'v4', name: 'V4' }],
+    resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }, { id: 'max' }] } }),
+    prepareCall: async (config) => {
+      configs.push(config);
+      if (config.reasoningEffort === 'max') throw Object.assign(new Error('unsupported'), { code: 'UNSUPPORTED_REASONING_EFFORT' });
+      return { config, stream: async function* (options) {
+        captured.push(options);
+        yield { type: 'reasoning-delta', text: '想' };
+        yield { type: 'text-delta', text: '好' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      } };
+    },
+  };
+  const bridge = new DshModelBridge({ llm });
+  t.after(() => bridge.close());
+  await bridge.ready; await bridge.refresh();
+  const call = (body) => fetch(`${bridge.url}/chat/completions`, {
+    method: 'POST', headers: { authorization: `Bearer ${bridge.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'account/v4', messages: [
+      { role: 'user', content: '写' },
+      { role: 'assistant', content: '', reasoning_content: '上一轮的思考', tool_calls: [{ id: 'c1', function: { name: 'read', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+    ], ...body }),
+  });
+  const first = await (await call({ reasoning_effort: 'medium' })).json();
+  assert.equal(first.choices[0].message.content, '好');
+  assert.equal(configs[0].reasoningEffort, 'low');
+  assert.deepEqual(captured[0].messages[1].content[0], { type: 'reasoning', text: '上一轮的思考' });
+  await (await call({ reasoning_effort: 'max' })).json();
+  assert.equal(configs[1].reasoningEffort, 'max');
+  assert.equal(configs[2].reasoningEffort, undefined, '被拒后用模型默认强度重试');
+  assert.equal(captured.length, 2);
+});
