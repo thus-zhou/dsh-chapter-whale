@@ -115,7 +115,7 @@ def patch_loader(executor):
 def install_executor(stream_review=REVISE, reviews=None, polish=None):
     executor = Mock()
     executor.execute_write_stream.side_effect = lambda *a, **k: stream([
-        {"type": "content", "chunk": "第1章的初稿正文，人物与因果完整。"},
+        {"type": "content", "chunk": "初稿正文，人物与因果完整。"},
         *([{"type": "review", "result": dict(stream_review)}] if stream_review is not None else []),
         {"type": "done", "success": True},
     ])
