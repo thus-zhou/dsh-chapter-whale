@@ -227,18 +227,13 @@ class ImportPrivacyTests(unittest.TestCase):
                 dsh_provider = next(v for v in saved["providers"].values() if v["protocol"] == "dsh_local")
                 self.assertEqual(dsh_provider["allowed_projects"], [])
 
-                # Free-channel import without a book is rejected outright.
-                response = client.post("/api/ai/free-channels/import", headers=HEADERS,
-                    json={"channel_id": "trae", "authorize_project": True})
-                self.assertEqual(response.status_code, 400, response.text)
-
-                # With an explicit registered book it is authorized for that book only.
-                response = client.post("/api/ai/free-channels/import", headers=HEADERS,
-                    json={"channel_id": "trae", "authorize_project": True, "project": str(proj)})
-                self.assertEqual(response.status_code, 200, response.text)
+                # Free-channel import is retired in 0.8.5, with or without a book.
+                for body in ({"channel_id": "trae", "authorize_project": True},
+                             {"channel_id": "trae", "authorize_project": True, "project": str(proj)}):
+                    response = client.post("/api/ai/free-channels/import", headers=HEADERS, json=body)
+                    self.assertEqual(response.status_code, 410, response.text)
                 saved = json.loads(cfg_path.read_text(encoding="utf-8"))
-                channel_provider = next(v for v in saved["providers"].values() if v.get("protocol") == "dsh_channel")
-                self.assertEqual(channel_provider["allowed_projects"], [str(proj.resolve())])
+                self.assertFalse(any(v.get("protocol") == "dsh_channel" for v in saved["providers"].values()))
 
                 # A dsh import naming a registered book records exactly that book.
                 response = client.post("/api/ai/providers/dsh/import", headers=HEADERS, json={"project": str(proj)})

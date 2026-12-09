@@ -333,30 +333,15 @@ def install(app, load, config_path, *, costs_db=None):
     def free_listing():
         return free_channels.snapshot(load(),cost_db_path)
 
+    # The free-channel scan/import belonged to the removed OFM channel.  The
+    # listing stays readable (old configs may still name a channel) but nothing
+    # can be scanned or imported any more.
+    _RETIRED = '免费渠道功能已移出发行包，请改用自有 API 或 DSH 宿主模型'
+
     @app.post('/api/ai/free-channels/scan')
     def free_scan(payload:dict):
-        if set(payload)-{'port'}:raise ValueError('渠道扫描包含未知字段')
-        catalog,_=free_channels.scan(payload.get('port'))
-        bridge.write_json_atomic(free_channels.cache_path(),catalog)
-        return free_listing()
+        raise HTTPException(status_code=410, detail=_RETIRED)
 
     @app.post('/api/ai/free-channels/import')
     def free_import(payload:dict):
-        if set(payload)-{'port','channel_id','authorize_project','project','project_id','projects'}:raise ValueError('渠道接入包含未知字段')
-        named=_explicit_projects(payload,app)
-        if not named:raise ValueError('请先选择需要授权的作品，再接入渠道')
-        known=_registered_projects(app)
-        allowed=[p for p in named if p in known]
-        if not allowed:raise ValueError('请选择已登记的作品，不扩大隐私授权范围')
-        payload = {**payload, 'projects': allowed}
-        # Network work stays outside the AI configuration lock.
-        current=load()
-        updated,identity,catalog=free_channels.import_channel(current,payload,known_projects=known)
-        def change(latest):
-            if latest != current:
-                raise ValueError('供应商设置已变化，请重新接入')
-            latest.clear()
-            latest.update(updated)
-        transaction(change, migrate_config=False)
-        bridge.write_json_atomic(free_channels.cache_path(),catalog)
-        return {'id':identity,**listing()}
+        raise HTTPException(status_code=410, detail=_RETIRED)

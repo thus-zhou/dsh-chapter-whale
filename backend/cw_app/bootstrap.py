@@ -270,9 +270,16 @@ class Application:
                 "revision": config.get("revision", 0), "providers": providers, "subAgents": sub_agents,
                 "subscriptions": subscriptions, "preferences": self.preferences_view()}
 
+    # computerAccess covers files in the book folder; commandAccess covers host
+    # commands and scripts, which run with the author's own account rights and
+    # are therefore off until the author turns them on (each run is still
+    # approved one at a time).  budgetAsked records that the first-use spend
+    # cap prompt was answered, so it is shown once.
     PREFERENCE_DEFAULTS = {"customInstructions": "", "autonomy": "auto", "webAccess": True,
-                           "computerAccess": True, "confirmPublish": True, "askBeforeOverwrite": False,
-                           "workflow": "auto", "taskMaxMinutes": None, "taskMaxModelCalls": None}
+                           "computerAccess": True, "commandAccess": False, "confirmPublish": True,
+                           "askBeforeOverwrite": False, "workflow": "auto", "taskMaxMinutes": None,
+                           "taskMaxModelCalls": None, "budgetAsked": False}
+    COMMAND_TOOLS = ("os.shell", "os.run_script")
     # Tools that replace author text (old text is kept as a version/backup).
     OVERWRITE_TOOLS = ("novel.write_outline", "novel.write_settings", "novel.restore_chapter")
 
@@ -310,7 +317,7 @@ class Application:
             raise Invalid("workflow must be auto, direct, light, standard or full")
         if "autonomy" in patch and patch["autonomy"] not in ("auto", "ask"):
             raise Invalid("autonomy must be auto or ask")
-        for key in ("webAccess", "computerAccess", "askBeforeOverwrite"):
+        for key in ("webAccess", "computerAccess", "commandAccess", "askBeforeOverwrite", "budgetAsked"):
             if key in patch and not isinstance(patch[key], bool):
                 raise Invalid(f"{key} must be true or false")
         if budget_given:
@@ -321,6 +328,7 @@ class Application:
             if budget in ("", 0, "0"):
                 budget = None
             engine.set_daily_budget(None if budget is None else str(budget))
+            patch["budgetAsked"] = True  # a cap set anywhere answers the first-use prompt
         prefs = {**self.preferences(), **patch}
         self._preferences_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._preferences_path.with_suffix(".tmp")
@@ -357,8 +365,10 @@ class Application:
         prefs = self.preferences()
         if not prefs["webAccess"] and tool.id.startswith("web."):
             return "作者在设置里关闭了联网"
-        if not prefs["computerAccess"] and tool.id.startswith(("shell.", "fs.")):
-            return "作者在设置里关闭了电脑操作"
+        if not prefs["computerAccess"] and (tool.id.startswith("fs.") or tool.id in self.COMMAND_TOOLS):
+            return "作者在设置里关闭了电脑操作（设置 › 权限与自动化 可以打开）"
+        if not prefs["commandAccess"] and tool.id in self.COMMAND_TOOLS:
+            return "作者没有允许运行电脑命令和脚本（设置 › 权限与自动化 › 允许运行电脑命令和脚本）"
         return None
 
     def subscription_action(self, action: str, login_id: str = "", sub: str = "chatgpt") -> Dict[str, Any]:

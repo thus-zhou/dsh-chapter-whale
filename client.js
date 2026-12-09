@@ -1237,7 +1237,6 @@ if (typeof globalThis !== 'undefined') globalThis.WorkbenchCore = WorkbenchCore;
             'nav.jobs': '日更任务',
             'nav.ai': 'AI 设置',
             'nav.providers': '模型定价',
-            'nav.free': '免费渠道',
             'nav.costs': '成本分析',
             'nav.operations': '操作历史',
           },
@@ -1266,7 +1265,6 @@ if (typeof globalThis !== 'undefined') globalThis.WorkbenchCore = WorkbenchCore;
             'nav.jobs': 'Daily jobs',
             'nav.ai': 'AI settings',
             'nav.providers': 'Model pricing',
-            'nav.free': 'Free channels',
             'nav.costs': 'Cost analysis',
             'nav.operations': 'Activity log',
           },
@@ -4606,12 +4604,18 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 hint: '查资料、看同题材热门套路时会用到。', onChange: (on) => savePrefs({ webAccess: on }),
               }),
               e(AgentToggle, {
-                label: '允许操作电脑文件和命令', checked: prefs.computerAccess !== false, disabled: saving === 'prefs',
-                hint: '只限作品所在的工作目录。', onChange: (on) => savePrefs({ computerAccess: on }),
+                label: '允许读写作品目录里的文件', checked: prefs.computerAccess !== false, disabled: saving === 'prefs',
+                hint: '导入导出、整理资料时会用到，只限作品所在的工作目录。', onChange: (on) => savePrefs({ computerAccess: on }),
+              }),
+              e(AgentToggle, {
+                label: '允许运行电脑命令和脚本', checked: prefs.commandAccess === true && prefs.computerAccess !== false,
+                disabled: saving === 'prefs' || prefs.computerAccess === false,
+                hint: '命令以你的电脑账号权限运行，能访问作品目录以外的文件，所以默认关闭；打开后每次运行仍会先问你。',
+                onChange: (on) => savePrefs({ commandAccess: on }),
               }),
               e(AgentToggle, {
                 label: '覆盖已写好的章节前先问我', checked: Boolean(prefs.askBeforeOverwrite), disabled: saving === 'prefs',
-                hint: '重写、精修、恢复旧版本前先确认。旧版本总会自动保留，可以随时找回。',
+                hint: '改大纲、改创作约定、把章节恢复到旧版本前先确认。旧版本总会自动保留，可以随时找回。',
                 onChange: (on) => savePrefs({ askBeforeOverwrite: on }),
               }),
               e(AgentToggle, {
@@ -5144,6 +5148,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 key: approval.approvalId, approval, onDone: reload,
               })),
               snap && snap.plan && !busy ? e(AgentPlanCard, { key: snap.plan.planId, plan: snap.plan, onDone: reload }) : null),
+            e(AgentBudgetAsk),
             e(AgentQueue, { queue: (snap && snap.queue) || [], onChanged: reload }),
             e('form', {
               className: 'cw-chat-composer',
@@ -5207,6 +5212,52 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 onKeyDown: (event) => { if (event.key === 'Enter' && custom.trim() && !event.nativeEvent.isComposing) answer('c', { text: custom.trim() }); },
               }),
               e(Button, { size: 'sm', busy: busy === 'c', disabled: Boolean(busy) || !custom.trim(), onClick: () => answer('c', { text: custom.trim() }) }, '就这样')));
+        }
+
+        // First use: offer a daily spend cap once. Any answer (including "no
+        // limit") is remembered; the cap can be changed later in settings.
+        function AgentBudgetAsk() {
+          const toast = useToast();
+          const [prefs, setPrefs] = React.useState(null);
+          const [busy, setBusy] = React.useState('');
+          const [custom, setCustom] = React.useState('');
+          React.useEffect(() => {
+            let alive = true;
+            api('/v1/settings/preferences').then((data) => { if (alive) setPrefs(data); }).catch(() => {});
+            return () => { alive = false; };
+          }, []);
+          if (!prefs || prefs.budgetAsked || (prefs.dailyBudgetCny !== null && prefs.dailyBudgetCny !== undefined)) return null;
+          const save = (key, body, done) => {
+            setBusy(key);
+            api('/v1/settings/preferences', { method: 'PUT', body: { ...body, budgetAsked: true } })
+              .then((data) => { setPrefs(data); toast.push(done, 'ok'); })
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setBusy(''));
+          };
+          const pick = (amount) => save(`a${amount}`, { dailyBudgetCny: String(amount) }, `已设为每天最多 ¥${amount}，可在设置里改`);
+          const clean = custom.trim();
+          const valid = /^\d+(\.\d{1,2})?$/.test(clean) && Number(clean) > 0;
+          return e('div', { className: 'cw-agent-ask cw-agent-budget-ask', role: 'group', 'aria-label': '每日花费上限' },
+            e('strong', { className: 'cw-agent-ask-question' }, '要给每天的模型花费设个上限吗？'),
+            e('div', { className: 'cw-agent-setting-hint' }, '所有作品合计，到上限后当天自动停下，第二天恢复。之后可以在设置里改。'),
+            e('div', { className: 'cw-agent-ask-options' },
+              [5, 20, 50].map((amount) => e('button', {
+                key: amount, type: 'button', disabled: Boolean(busy),
+                className: `cw-agent-ask-option${amount === 20 ? ' is-recommended' : ''}`,
+                onClick: () => pick(amount),
+              }, `¥${amount}`, amount === 20 ? e('span', { className: 'cw-agent-ask-badge' }, '推荐') : null)),
+              e('button', {
+                type: 'button', className: 'cw-agent-ask-option', disabled: Boolean(busy),
+                onClick: () => save('none', {}, '好的，不设上限。需要时在设置里加'),
+              }, '不限')),
+            e('div', { className: 'nh-row cw-agent-ask-more' },
+              e('input', {
+                className: 'nh-input cw-agent-ask-custom', placeholder: '自己填，比如 10', inputMode: 'decimal', value: custom,
+                'aria-label': '自定义每日上限（元）', 'aria-invalid': Boolean(clean) && !valid, disabled: Boolean(busy),
+                onChange: (event) => setCustom(event.target.value),
+                onKeyDown: (event) => { if (event.key === 'Enter' && valid && !event.nativeEvent.isComposing) pick(clean); },
+              }),
+              e(Button, { size: 'sm', busy: busy === `a${clean}`, disabled: Boolean(busy) || !valid, onClick: () => pick(clean) }, '就这样')));
         }
 
         function AgentQueue(props) {
@@ -13789,7 +13840,6 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           }, [props.initialTab]);
           const providers = usePoll(() => api('/ai/providers'), [], 0);
           const hostModels = usePoll(() => api('/ai/host-models'), [], 0);
-          const freeSnapshot = usePoll(() => api('/ai/free-channels'), [], POLL_MS * 2);
           const [busy, setBusy] = React.useState({});
           const [draft, setDraft] = React.useState(null);
           const [customOpen, setCustomOpen] = React.useState(false);
@@ -13962,36 +14012,6 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
             }
           };
 
-          const scanFreeChannels = async () => {
-            setBusy((c) => ({ ...c, freeScan: true }));
-            try {
-              await api('/ai/free-channels/scan', { method: 'POST', body: {} });
-              toast.push('免费渠道扫描完成', 'ok');
-              freeSnapshot.reload(true);
-            } catch (error) {
-              toast.push(`扫描失败：${error.message}`, 'err');
-            } finally {
-              setBusy((c) => ({ ...c, freeScan: false }));
-            }
-          };
-
-          const importFreeChannel = async (channelId) => {
-            setBusy((c) => ({ ...c, ['imp-' + channelId]: true }));
-            try {
-              await api('/ai/free-channels/import', {
-                method: 'POST',
-                body: { channel_id: channelId, authorize_project: Boolean(project), ...(project ? { project: project.path || project.id } : {}) },
-              });
-              toast.push('已接入该免费渠道到当前可用模型池', 'ok');
-              freeSnapshot.reload(true);
-              providers.reload(true);
-              refreshOverview?.();
-            } catch (error) {
-              toast.push(`接入失败：${error.message}`, 'err');
-            } finally {
-              setBusy((c) => ({ ...c, ['imp-' + channelId]: false }));
-            }
-          };
 
           return e(
             'div',
@@ -14115,42 +14135,6 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                           }),
                         )
                       : e('div', null, e(Skeleton, {}), e(Skeleton, {})),
-                  ),
-                )
-              : null,
-
-            tab === 'free'
-              ? e(
-                  'div',
-                  { className: 'nh-col', style: { gap: 'var(--nh-gap)' } },
-                  e(FreeChannelCard, { project, refreshOverview }),
-                  e(
-                    Card,
-                    {
-                      title: '本地免费额度网关渠道',
-                      hint: `${(freeSnapshot.data && freeSnapshot.data.connected_channels) || 0} 个已连接`,
-                      actions: e(Button, { size: 'sm', busy: busy.freeScan, onClick: scanFreeChannels }, '扫描本机免费渠道'),
-                    },
-                    ((freeSnapshot.data && freeSnapshot.data.channels) || []).length
-                      ? e(
-                          'div',
-                          { className: 'nh-catalog' },
-                          (freeSnapshot.data.channels || []).map((ch) =>
-                            e(
-                              'div',
-                              { key: ch.id, className: 'nh-panel' },
-                              e(
-                                'div',
-                                { className: 'nh-row', style: { justifyContent: 'space-between' } },
-                                e('strong', null, ch.name || ch.id),
-                                ch.imported ? e(Badge, { tone: 'ok' }, '已接入') : e(Badge, { tone: 'mute' }, ch.org || '免费额度'),
-                              ),
-                              e('div', { className: 'nh-muted' }, `账号 ${ch.enabled_accounts || 0}/${ch.accounts || 0} · 模型 ${(ch.models || []).length}`),
-                              e(Button, { size: 'sm', busy: busy['imp-' + ch.id], onClick: () => importFreeChannel(ch.id) }, ch.imported ? '重新同步' : '一键接入并授权'),
-                            ),
-                          ),
-                        )
-                      : e('div', { className: 'nh-muted' }, '点击右上角“扫描本机免费渠道”，也可直接在上方“免费渠道服务”登录后使用。'),
                   ),
                 )
               : null,
@@ -14859,63 +14843,6 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                           : null,
                       );
                     }),
-                  ),
-                ),
-              ),
-            ),
-          );
-        }
-
-        /* ---------------------------------------------------------- 免费渠道 */
-
-        function FreeChannelsPage() {
-          const channels = usePoll(() => api('/ai/free-channels'), [], POLL_MS);
-          const data = channels.data || {};
-          const list = data.channels || [];
-
-          return e(
-            'div',
-            { className: 'nh-page' },
-            e(
-              'div',
-              { className: 'nh-stats' },
-              e(Stat, { label: '渠道数', value: num(data.channel_count || 0) }),
-              e(Stat, { label: '已连接', value: num(data.connected_channels || 0) }),
-              e(Stat, { label: '可用模型', value: num(data.model_count || 0) }),
-              e(Stat, { label: '网关', value: data.gateway_enabled ? '启用' : '停用' }),
-            ),
-            e(
-              'div',
-              { style: { marginTop: 'var(--nh-gap)' } },
-              e(
-                Card,
-                { title: '免费额度渠道', hint: data.today || '' },
-                e(
-                  'div',
-                  { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(230px,1fr))', gap: 10 } },
-                  list.map((channel) =>
-                    e(
-                      'div',
-                      {
-                        key: channel.id,
-                        style: { border: '1px solid var(--nh-border-soft)', padding: '10px 12px' },
-                      },
-                      e(
-                        'div',
-                        { className: 'nh-row', style: { gap: 8 } },
-                        e('span', { style: { fontSize: 12, fontWeight: 500 } }, channel.name),
-                        e('span', { className: 'nh-spacer' }),
-                        channel.imported ? e(Badge, { tone: 'accent' }, '已导入') : null,
-                      ),
-                      e('div', { className: 'nh-k', style: { marginTop: 3 } }, channel.org),
-                      e(
-                        'div',
-                        { className: 'nh-row', style: { gap: 14, marginTop: 7 } },
-                        e('span', { className: 'nh-mono', style: { fontSize: 11 } }, `账号 ${channel.accounts}/${channel.enabled_accounts}`),
-                        e('span', { className: 'nh-mono', style: { fontSize: 11 } }, `模型 ${(channel.models || []).length}`),
-                        e('span', { className: 'nh-mono', style: { fontSize: 11 } }, `今日 ${channel.today_calls}`),
-                      ),
-                    ),
                   ),
                 ),
               ),
@@ -16001,11 +15928,6 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               setRoute('outline');
               return;
             }
-            if (nextRoute === 'free') {
-              setSubTabs((s) => ({ ...s, ai: 'free' }));
-              setRoute('ai');
-              return;
-            }
             if (nextRoute === 'providers') {
               setSubTabs((s) => ({ ...s, costs: 'pricing' }));
               setRoute('costs');
@@ -16246,7 +16168,6 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
               jobs: () => e(JobsPage, { ...pageProps, key: project?.id || 'empty' }),
               ai: () => e(AIPage, { ...pageProps, initialTab: subTabs.ai || undefined }),
               providers: () => e(CostsPage, { ...pageProps, initialTab: 'pricing' }),
-              free: () => e(AIPage, { ...pageProps, initialTab: 'free' }),
               costs: () => e(CostsPage, { ...pageProps, initialTab: subTabs.costs || undefined }),
               operations: () => e(CostsPage, { ...pageProps, initialTab: 'logs' }),
             };

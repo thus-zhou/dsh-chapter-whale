@@ -60,6 +60,22 @@ class InvalidationTests(unittest.TestCase):
         after = memory_library.context(self.project, chapter=5, query="钥匙")
         self.assertNotIn("钥匙在林砚手里", after["text"])
 
+    def test_deleting_a_chapter_takes_its_facts_out_of_the_prompt(self):
+        from integration import chapter_editor
+        self.fact(chapter=3)
+        kept = self.fact(chapter=1, title="旧设定")
+        digest = chapter_versions.file_sha256(chapter_versions.chapter_path(self.project, 3))
+        deleted = chapter_editor.delete_chapter(self.project, 3, expected_content_sha256=digest, op_id="rewind-t3")
+        self.assertEqual(deleted["status"], "deleted")
+        self.assertTrue(deleted["invalidated"])
+        saved = {row["title"]: row for row in memory_library.read(self.project)["items"]}
+        self.assertEqual(saved["钥匙在谁手里"]["status"], "needs_review")
+        self.assertEqual(saved["钥匙在谁手里"]["review"]["reason"], "chapter_deleted")
+        self.assertEqual(saved["旧设定"]["status"], kept["status"])
+        after = memory_library.context(self.project, chapter=5, query="钥匙")
+        self.assertNotIn("钥匙在谁手里", after["text"])
+        self.assertIn("旧设定", after["text"])
+
     def test_same_op_id_is_recorded_once(self):
         self.fact(chapter=3)
         first = invalidation.invalidate(self.project, chapters=[3], reason="revision_accepted", op_id="accept-1")
