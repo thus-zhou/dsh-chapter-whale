@@ -185,6 +185,11 @@ class ProviderPresetTests(unittest.TestCase):
         self.assertEqual(bound["default_binding"], {"provider_id": "prov1", "model_id": "deepseek-flash", "fallbacks": []})
         created = [c for c in calls if c[0] == "POST" and c[1] == "/api/ai/providers"][0][2]
         self.assertEqual(created["base_url"], "https://api.deepseek.com/v1")
+        # Official list prices are filled in, so a daily cap counts real money
+        # instead of a conservative ¥1 per unpriced call.
+        priced = [c[2] for c in calls if c[0] == "PUT" and c[1] == "/api/ai/providers/prov1" and "pricing" in (c[2] or {})]
+        self.assertEqual("1.20", priced[0]["pricing"]["deepseek-flash"]["output"])
+        self.assertEqual("USD", priced[0]["pricing"]["deepseek-flash"]["currency"])
         with self.assertRaises(Invalid):
             tools.configure_provider("nope", "sk-abcdefgh12345")
         with self.assertRaises(Invalid):
@@ -304,6 +309,22 @@ class FailoverTests(unittest.TestCase):
         events = list(GatewayModelPort(lambda: Broken()).stream(request))
         self.assertEqual(events[-1].type, "error")
         self.assertIn("备选模型也失败", events[-1].error)
+
+
+class ReasoningEchoTests(unittest.TestCase):
+    def test_deepseek_gets_empty_reasoning_and_others_do_not(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend" / "webnovel-writer" / "backend"))
+        from services.ai_service import AIService
+
+        messages = [{"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}], "reasoning_content": ""},
+                    {"role": "assistant", "content": "x", "reasoning_content": "想过了"}]
+        deepseek = AIService("https://api.deepseek.com/v1", "k", "deepseek-flash")._reasoning_echo(messages)
+        self.assertEqual("", deepseek[1]["reasoning_content"])
+        other = AIService("https://api.openai.com/v1", "k", "gpt")._reasoning_echo(messages)
+        self.assertNotIn("reasoning_content", other[1])
+        self.assertEqual("想过了", other[2]["reasoning_content"])
 
 
 class ThinkingLevelTests(unittest.TestCase):

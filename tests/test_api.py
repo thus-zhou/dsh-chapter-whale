@@ -464,6 +464,42 @@ class ApiTests(unittest.TestCase):
         self.assertIn(("restore", 2, "ver_0001_bb"), calls)
         self.assertNotIn(3, [c[1] for c in calls])
 
+    def test_rewind_finds_the_book_a_home_chat_wrote_to(self):
+        seen = []
+
+        class Engine:
+            def changes_since(self, project_id, at):
+                seen.append(project_id)
+                return {"chapters": [{"chapter": 1, "title": "新章", "action": "trash", "from_sha256": "x1",
+                                      "changes": 1, "conflict": None, "blocked": None}], "unknown": []}
+
+            def operation_active(self, op_id):
+                return False
+
+        self.app.engine = Engine()
+        second = self._two_turns(self.session_id)
+        run_id = self.app.db.one("SELECT run_id FROM runs WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
+                                 (self.session_id,))["run_id"]
+        with self.app.db.tx():
+            self.app.db.execute(
+                "INSERT INTO tool_calls (call_id, run_id, step_id, tool_id, tool_version, op_id, input_digest,"
+                " args_json, status, result_json, created_utc, updated_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("call_x", run_id, "step_x", "novel.create_book", "1.0.0", "op_x", "d",
+                 '{"title": "测试书"}', "succeeded", '{"book": {"id": "p9", "title": "测试书"}}',
+                 "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"))
+        preview = self.client.get(f"/api/v1/sessions/{self.session_id}/rewind",
+                                  params={"messageId": second["messageId"]}).json()
+        self.assertEqual(["p9"], preview["content"]["projects"])
+        self.assertEqual(["p9"], seen)
+        self.assertTrue(preview["modes"]["content"])
+        self.assertIn("新建的作品不会删除", preview["notUndone"])
+
+    def test_listing_branches_creates_nothing_and_any_chat_can_be_activated(self):
+        before = self.app.db.scalar("SELECT COUNT(*) FROM sessions")
+        self.assertEqual([], self.client.get("/api/v1/projects/none/sessions").json()["sessions"])
+        self.assertEqual(before, self.app.db.scalar("SELECT COUNT(*) FROM sessions"))
+        self.assertEqual(200, self.client.post(f"/api/v1/sessions/{self.session_id}/activate").status_code)
+
     def test_fork_continues_in_a_copy_and_the_old_conversation_can_come_back(self):
         session = self.client.post("/api/v1/projects/p2/session", json={}).json()
         second = self._two_turns(session["sessionId"])

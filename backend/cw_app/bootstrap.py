@@ -668,6 +668,34 @@ class Application:
                 out["spent"]["amounts"][row["currency"] or "CNY"] = round(float(row["total"]), 4)
         return out
 
+    def _rewind_projects(self, session: Dict[str, Any], run_ids: List[str]) -> List[str]:
+        """Books whose text a rewind looks at: the conversation's own book, plus
+        any book the rewound tasks wrote to (a book created from the home chat
+        belongs to no conversation yet)."""
+        found: List[str] = []
+        own = self._session_project(session)
+        if own:
+            found.append(own)
+        if run_ids:
+            marks = ",".join("?" for _ in run_ids)
+            for call in self.db.query(f"SELECT args_json, result_json FROM tool_calls WHERE run_id IN ({marks})"
+                                      " AND tool_id LIKE 'novel.%' AND status='succeeded' ORDER BY created_utc",
+                                      tuple(run_ids)):
+                for blob in (call["args_json"], call["result_json"]):
+                    try:
+                        data = json.loads(blob or "{}")
+                    except ValueError:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    project = next((data[k] for k in ("project", "book") if isinstance(data.get(k), dict)), {})
+                    for value in (data.get("projectId"), data.get("project_id"), project.get("id")):
+                        value = str(value or "").strip()
+                        if value and value not in found and len(value) <= 64 \
+                                and all(ch.isalnum() or ch in "-_" for ch in value):
+                            found.append(value)
+        return found
+
     def _content_rows(self, raw: Dict[str, Any]) -> List[Dict[str, Any]]:
         rows = []
         for item in raw.get("chapters") or []:
@@ -693,18 +721,24 @@ class Application:
         run_ids = [run["runId"] for run in point["runs"]]
         effects = self._rewind_effects(run_ids)
         engine = getattr(self, "engine", None)
-        project_id = self._session_project(session)
+        projects = self._rewind_projects(session, run_ids)
         content: Optional[Dict[str, Any]] = None
         content_error = None
-        if project_id and engine is not None:
-            try:
-                raw = engine.changes_since(project_id, point["at"])
-                rows = [{k: v for k, v in row.items() if not k.startswith("_")}
-                        for row in self._content_rows(raw)]
-                content = {"chapters": rows, "unknown": raw.get("unknown") or [],
+        if projects and engine is not None:
+            rows: List[Dict[str, Any]] = []
+            unknown: List[int] = []
+            for project_id in projects:
+                try:
+                    raw = engine.changes_since(project_id, point["at"])
+                except Exception as exc:  # noqa: BLE001 - the preview still shows the conversation side
+                    content_error = str(exc)[:300]
+                    continue
+                rows += [{**{k: v for k, v in row.items() if not k.startswith("_")}, "projectId": project_id}
+                         for row in self._content_rows(raw)]
+                unknown += list(raw.get("unknown") or [])
+            if rows or not content_error:
+                content = {"chapters": rows, "unknown": unknown, "projects": projects,
                            "willChange": sum(1 for row in rows if not row["blocked"])}
-            except Exception as exc:  # noqa: BLE001 - the preview still shows the conversation side
-                content_error = str(exc)[:300]
         running = 0
         if engine is not None:
             running = sum(1 for op in effects["operations"] if engine.operation_active(op))
@@ -801,15 +835,21 @@ class Application:
         point = self._checkpoint(session_id, message_id)
         effects = self._rewind_effects([run["runId"] for run in point["runs"]])
         rewind_id = new_id("rwd")
-        project_id = self._session_project(session)
+        projects = self._rewind_projects(session, [run["runId"] for run in point["runs"]])
         result: Dict[str, Any] = {"rewindId": rewind_id, "mode": mode, "draft": point["message"]["text"]}
+        if mode == "content" and (not projects or getattr(self, "engine", None) is None):
+            raise Invalid("这段对话之后没有改过任何作品的正文")
         if mode in ("conversation", "all"):
             self._stop_runs(point["runs"])
-        if mode in ("content", "all"):
-            if not project_id or getattr(self, "engine", None) is None:
-                raise Invalid("这段对话没有关联作品，没有正文可以退回")
-            result["content"] = self._rewind_content(project_id, point["at"], rewind_id, include_edited,
-                                                     effects["operations"])
+        if mode in ("content", "all") and projects and getattr(self, "engine", None) is not None:
+            merged: Dict[str, List[Dict[str, Any]]] = {"done": [], "skipped": []}
+            operations = effects["operations"]
+            for project_id in projects:
+                part = self._rewind_content(project_id, point["at"], rewind_id, include_edited, operations)
+                operations = []
+                merged["done"] += part["done"]
+                merged["skipped"] += part["skipped"]
+            result["content"] = merged
         now = iso_utc(self.clock.now())
         with self.db.tx():
             if mode in ("conversation", "all"):
@@ -878,9 +918,15 @@ class Application:
 
     def project_sessions(self, project_id: str) -> Dict[str, Any]:
         """All conversations of one book: the main one plus the branches forked from it."""
-        current = self.project_session(project_id)
+        project_id = str(project_id or "").strip()
+        if not project_id or len(project_id) > 64 or not all(ch.isalnum() or ch in "-_" for ch in project_id):
+            raise Invalid("invalid projectId")
+        label = f"project:{project_id}"
         rows = self.db.query("SELECT session_id, created_utc FROM sessions WHERE workspace_id=? AND label=?"
-                             " ORDER BY created_utc DESC", (self.workspace_id, current["label"]))
+                             " ORDER BY created_utc DESC", (self.workspace_id, label))
+        if not rows:  # listing must not create a conversation
+            return {"projectId": project_id, "current": None, "sessions": []}
+        current = self.project_session(project_id)
         out = []
         for row in rows:
             first = self.db.one("SELECT text FROM messages WHERE session_id=? AND role='user' AND status!='rewound'"
@@ -898,9 +944,8 @@ class Application:
 
     def activate_session(self, session_id: str) -> Dict[str, Any]:
         session = self.journal.session(session_id)
-        if not str(session.get("label") or "").startswith("project:"):
-            raise Invalid("只能切换作品下的对话")
-        self._point_session(session)
+        if str(session.get("label") or "").startswith("project:"):
+            self._point_session(session)  # a book's chat opens on this branch next time
         return session
 
     # -- ask card ---------------------------------------------------------

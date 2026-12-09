@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import os
 import time
 import uuid
@@ -24,6 +25,16 @@ SYSTEM_PROMPT = """你是码章鲸的作者助理。你只通过工具读取和�
 2. 修改正文、调用外部平台、产生费用、运行命令需要作者授权；缺少授权时停下等待。
 3. 不编造作品事实；引用设定时说明来源章节。
 4. 完成时用简短中文说明做了什么、改动了哪些资源、还需要作者决定什么。"""
+
+_SOURCE_TAG = re.compile(r"^\s*\[来源：[^\]\n]{0,80}\]\s*")
+
+
+def _strip_source_tags(text: str) -> str:
+    """Drop provenance tags a model copied from its context into its reply."""
+    previous = None
+    while previous != text:
+        previous, text = text, _SOURCE_TAG.sub("", text, count=1)
+    return text
 
 
 @dataclass
@@ -369,7 +380,7 @@ class AgentLoop:
                     self.store.transition(run_id, "failed")
                     return self._finish(run_id, "failed", f"模型调用失败：{error}", messages, fence)
 
-                assistant_text = "".join(text_parts)
+                assistant_text = _strip_source_tags("".join(text_parts))
                 if assistant_text:
                     self.journal.add_message(current["sessionId"], role="assistant", text=assistant_text)
                     if not tool_calls:
@@ -465,9 +476,10 @@ class AgentLoop:
                     turn = {"role": "assistant", "content": assistant_text, "tool_calls": assistant_tool_calls}
                     # Thinking models reject the next call (HTTP 400) unless the
                     # reasoning of a tool-call turn comes back with it.
-                    reasoning_text = "".join(reasoning_parts)
-                    if reasoning_text:
-                        turn["reasoning_content"] = reasoning_text
+                    # DeepSeek wants the field even when this turn produced no
+                    # reasoning tokens; the provider adapter drops an empty one
+                    # for vendors that do not know the field.
+                    turn["reasoning_content"] = "".join(reasoning_parts)
                     messages.append(turn)
                 messages.extend(deferred_errors)
 
