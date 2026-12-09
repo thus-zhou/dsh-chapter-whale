@@ -1845,12 +1845,14 @@
 }
 /* the host (DSH) has its own sidebar, so the viewport overstates our width:
    the workspace measures itself and sets data-fit */
-.nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) 56px; }
-.nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-agent-side .cw-agent-tasks { display: none; }
-.nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-layout-bar { flex-direction: column; padding: 6px 4px; }
-.nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-layout-doc { flex: none; width: 40px; padding: 0; justify-content: center; }
-.nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-layout-label { display: none; }
-.nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-layout-fold { display: none; }
+@media (min-width: 901px) {
+  .nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) 56px; }
+  .nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-agent-side .cw-agent-tasks { display: none; }
+  .nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-layout-bar { flex-direction: column; padding: 6px 4px; }
+  .nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-layout-doc { flex: none; width: 40px; padding: 0; justify-content: center; }
+  .nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-layout-label { display: none; }
+  .nh-root[data-ui="atelier"] .cw-ai-workspace[data-fit="compact"][data-doc="open"] .cw-layout-fold { display: none; }
+}
 @media (max-width: 900px) {
   .nh-root[data-ui="atelier"] .cw-ai-workspace[data-side],
   .nh-root[data-ui="atelier"] .cw-ai-workspace[data-doc="open"] { grid-template-columns: 1fr; }
