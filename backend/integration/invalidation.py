@@ -23,6 +23,7 @@ REASONS = {
     "chapter_generated": "重新生成正文",
     "revision_accepted": "接受修订",
     "version_restored": "恢复历史版本",
+    "chapter_deleted": "章节被删除（移入回收站）",
     "author_corrected": "作者更正设定",
     "manual": "人工触发",
 }

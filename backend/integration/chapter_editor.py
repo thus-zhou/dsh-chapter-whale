@@ -1211,8 +1211,20 @@ def _delete_chapter_locked(project, chapter: int, *, expected_version_id: str,
             pass
         if isinstance(manifest.get("draft"), dict):
             _drop_draft_doc(project, chapter, manifest["draft"].get("draft_id"))
+        # Facts, character knowledge and foreshadowing learned from this
+        # chapter must not keep steering later chapters once its text is gone
+        # (a conversation rewind moves new tail chapters here).  They are only
+        # marked for review, never deleted, so a restore from the bin keeps them.
+        invalidated: Dict[str, Any] = {}
+        try:
+            from integration import invalidation
+            invalidated = invalidation.invalidate(project, chapters=[chapter], reason="chapter_deleted",
+                                                  source=f"trash:{archive.name}"[:120], op_id=op)
+        except Exception as exc:
+            warnings.append(f"invalidation:{type(exc).__name__}")
         return {"status": "deleted", "chapter_id": chapter, "trash_entry": archive.name,
-                "archived_to": str(archive), "warnings": warnings}
+                "archived_to": str(archive), "warnings": warnings,
+                "invalidated": list(invalidated.get("marked") or [])}
 
 
 def _trash_entries(project) -> List[Dict[str, Any]]:
