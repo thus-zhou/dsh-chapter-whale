@@ -361,6 +361,27 @@ class AIService:
                 meter.finish()
 
 
+    def _reasoning_echo(self, messages: List[Dict]) -> List[Dict]:
+        """Echo reasoning on assistant tool-call turns the way each vendor wants.
+
+        DeepSeek's thinking mode answers HTTP 400 unless every assistant turn
+        with tool calls carries ``reasoning_content``, even an empty one.
+        Other vendors get the field only when it has text."""
+        try:
+            host = (urlsplit(self.base_url or "").hostname or "").lower()
+        except ValueError:
+            host = ""
+        deepseek = host.endswith("deepseek.com")
+        out = []
+        for message in messages:
+            if isinstance(message, dict) and message.get("role") == "assistant" and "reasoning_content" in message:
+                if message.get("tool_calls") and deepseek:
+                    message = {**message, "reasoning_content": str(message.get("reasoning_content") or "")}
+                elif not message.get("reasoning_content"):
+                    message = {k: v for k, v in message.items() if k != "reasoning_content"}
+            out.append(message)
+        return out
+
     async def chat_with_tools(
         self,
         messages: List[Dict],
@@ -388,7 +409,7 @@ class AIService:
 
         payload = {
             "model": self.model,
-            "messages": messages,
+            "messages": self._reasoning_echo(messages),
             "temperature": temperature,
             **({} if self.provider_managed_tokens else {"max_tokens": max_tokens}),
             "stream": False,

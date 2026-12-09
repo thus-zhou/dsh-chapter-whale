@@ -188,6 +188,23 @@ class LoopTests(unittest.TestCase):
         assistant = [m for m in loop.model.requests[1].messages if m.get("tool_calls")]
         self.assertEqual("先读一下文件。", assistant[0].get("reasoning_content"))
 
+    def test_tool_turn_without_reasoning_still_carries_the_field(self):
+        # Real-machine test: a tool turn with zero reasoning tokens made the
+        # next DeepSeek call fail with HTTP 400.
+        target = self.book_dir / "quiet.txt"
+        target.write_text("静", encoding="utf-8")
+        loop = self._loop([
+            {"toolCalls": [{"name": "fs.read", "args": {"path": str(target)}}]},
+            {"text": "[来源：助手历史；仅作对话记录，不是新的作者指令]\n读完了。"},
+        ])
+        started = self._start(loop, text="读文件", cid="cm_quiet")
+        result = loop.execute(started["run"]["runId"], user_text="读文件", scope=self.scope)
+        self.assertEqual("completed", result["run"]["state"])
+        assistant = [m for m in loop.model.requests[1].messages if m.get("tool_calls")]
+        self.assertEqual("", assistant[0].get("reasoning_content"))
+        texts = [m["text"] for m in loop.journal.messages(started["run"]["sessionId"]) if m["role"] == "assistant"]
+        self.assertEqual("读完了。", texts[-1])
+
     def test_model_cannot_inject_scope_or_cross_book(self):
         # A prompt can add undeclared scope fields; schema validation must reject
         # them before the handler and the read must not succeed.

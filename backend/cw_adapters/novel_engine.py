@@ -48,7 +48,17 @@ PROVIDER_PRESETS = (
      "keyUrl": "https://platform.deepseek.com/api_keys",
      # Official ids as of 2026-12 (api-docs.deepseek.com); used only when the
      # live /models call fails, so the picker is never empty after a key.
-     "fallbackModels": ["deepseek-flash", "deepseek-v4-pro"]},
+     "fallbackModels": ["deepseek-flash", "deepseek-v4-pro"],
+     # Official list prices (api-docs.deepseek.com/quick_start/pricing,
+     # 2026-12), per 1M tokens, peak rate so spend caps stay conservative.
+     # Without a price every call counts as an unknown ¥1 against the daily
+     # cap, which stopped a ¥2 cap after two calls in the real-machine test.
+     # Applied only where the author has not set a price; editable later.
+     "pricing": {
+         "deepseek-flash": {"input": "0.30", "cached": "0.006", "output": "1.20", "currency": "USD", "usd_to_cny": "7.2"},
+         "deepseek-v4-flash": {"input": "0.30", "cached": "0.006", "output": "1.20", "currency": "USD", "usd_to_cny": "7.2"},
+         "deepseek-v4-pro": {"input": "1.32", "cached": "0.044", "output": "3.96", "currency": "USD", "usd_to_cny": "7.2"},
+     }},
     {"presetId": "moonshot", "name": "Kimi（月之暗面）", "baseUrl": "https://api.moonshot.cn/v1",
      "keyUrl": "https://platform.moonshot.cn/console/api-keys"},
     {"presetId": "zhipu", "name": "智谱 GLM", "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
@@ -337,6 +347,7 @@ class NovelEngineTools:
             provider_id = (self.client.post("/api/ai/providers", body) or {}).get("id")
         if not provider_id:
             raise EngineError("保存厂商失败")
+        self._apply_preset_pricing(provider_id, preset)
         try:
             models = self.client.post(f"/api/ai/providers/{urllib.parse.quote(provider_id, safe='')}/models", {})
         except CwError as exc:
@@ -353,6 +364,22 @@ class NovelEngineTools:
         found = (models or {}).get("models") or []
         return {"providerId": provider_id, "models": found,
                 "adoptedAsDefault": self._adopt_as_default(provider_id, found)}
+
+    def _apply_preset_pricing(self, provider_id: str, preset: Dict[str, Any]) -> None:
+        """Fill in the vendor's list prices for models the author has not priced."""
+        known = preset.get("pricing") or {}
+        if not known:
+            return
+        try:
+            listing = self.client.get("/api/ai/providers") or {}
+            provider = next((p for p in listing.get("providers") or [] if p.get("id") == provider_id), {})
+            current = dict(provider.get("pricing") or {})
+            missing = {model: dict(price) for model, price in known.items() if model not in current}
+            if missing:
+                self.client.put(f"/api/ai/providers/{urllib.parse.quote(provider_id, safe='')}",
+                                {"pricing": {**current, **missing}})
+        except CwError:
+            pass  # unpriced calls still work; they just count conservatively
 
     def _adopt_as_default(self, provider_id: str, models: list) -> bool:
         """Make a newly keyed vendor the writing engine's default when the
@@ -931,4 +958,6 @@ ENGINE_SYSTEM_PROMPT = """你是「码章鲸」，一个专精网络小说创作
 4. 需要题材调研、热门套路、平台规则时用 web__search / web__fetch。
 5. 真正发布到番茄、运行系统命令属于不可撤回操作，系统会请作者确认；其余操作直接执行，不需要询问。
 6. 工具出错时读懂错误再调整，不要用相同参数重复失败的调用；不能声称未执行的操作已经完成。
-7. 回复用简短中文：先说结果，再列出做了什么、还在后台跑的任务和需要作者知道的事。"""
+7. 回复用简短中文：先说结果，再列出做了什么、还在后台跑的任务和需要作者知道的事。
+8. 真的需要作者拍板（剧情岔路、会推翻已有设定的改动）时，必须调用 agent__ask_author 给出 2–3 个选项并标出推荐项，不要在回复里用文字列选项让作者打字回答；其余细节按第 1 条自己决定。
+9. 只有已写完、内容完整的正式章节才可以发布；占位稿、空章、明显未完成或审查未过的章节，即使作者要求也先说明问题、建议补写或修改，不要发布。"""
