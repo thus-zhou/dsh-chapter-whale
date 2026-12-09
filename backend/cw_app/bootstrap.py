@@ -147,6 +147,7 @@ class Application:
                               router=self._route, services=self.services,
                               limits=LoopLimits(max_rounds=100_000, max_calls=100_000),
                               system_prompt=system_prompt)
+        self.loop.effort_resolver = self._effective_effort
         # Author preferences (settings page): standing instructions, autonomy
         # and tool switches, applied live to the policy and every turn.
         self._preferences_path = self.root / ".chapterwhale" / "preferences.json"
@@ -210,6 +211,17 @@ class Application:
                               binding=self.binding)
 
     # -- routing ----------------------------------------------------------
+    def _effective_effort(self, binding: Binding, effort: str) -> str:
+        """Map a requested level onto the levels the routed model offers."""
+        from cw_adapters.novel_engine import closest_effort
+
+        if effort in (None, "", "auto"):
+            return effort or "auto"
+        chosen = next((m for m in self.model.list_models()
+                       if (m.get("providerId"), m.get("modelId")) == (binding.provider_id, binding.model_id)), None)
+        offered = (chosen or {}).get("efforts")
+        return closest_effort(effort, list(offered)) if offered else effort
+
     def _route(self, scene: str):
         try:
             config = self.config.snapshot()

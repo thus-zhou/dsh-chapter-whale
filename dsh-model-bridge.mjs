@@ -33,6 +33,10 @@ const TRAILING_USAGE_MS = 2_000;
  * request for e.g. `medium` must be mapped to the nearest id the model lists.
  */
 const EFFORT_LADDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const EFFORT_PREFERENCE = {
+  minimal: ['minimal', 'low'], low: ['low', 'minimal', 'medium'], medium: ['medium', 'high', 'low'],
+  high: ['high', 'xhigh', 'medium'], xhigh: ['xhigh', 'high', 'max'], max: ['max', 'xhigh', 'high'],
+};
 const EFFORT_INFO_MS = 60_000;
 
 /** Map a requested generic effort onto one of `supported` (ids in least→greatest order). */
@@ -42,17 +46,21 @@ export function mapEffort(requested, supported) {
   if (!Array.isArray(supported)) return wanted; // older hosts: pass through unchanged
   if (!supported.length) return undefined;
   if (supported.includes(wanted)) return wanted;
-  const rank = EFFORT_LADDER.indexOf(wanted);
-  if (rank < 0) return undefined;
+  if (!EFFORT_LADDER.includes(wanted)) return undefined;
   if (wanted === 'off') return undefined; // cannot switch thinking off here: use the model default
+  // Same preference order as the backend (integration/reasoning.py), so the
+  // level the settings page shows is the level that runs. Never silently off.
+  for (const id of EFFORT_PREFERENCE[wanted] || []) {
+    if (id !== 'off' && supported.includes(id)) return id;
+  }
+  const rank = EFFORT_LADDER.indexOf(wanted);
   let best;
   let distance = Infinity;
   for (const id of supported) {
     const at = EFFORT_LADDER.indexOf(id);
     if (at <= 0) continue; // unknown ids, and never silently turn thinking off
     const gap = Math.abs(at - rank);
-    // Ties go to the cheaper level: a "medium" request on off/low/high/max is low.
-    if (gap < distance) { best = id; distance = gap; }
+    if (gap < distance || (gap === distance && at > EFFORT_LADDER.indexOf(best))) { best = id; distance = gap; }
   }
   return best;
 }

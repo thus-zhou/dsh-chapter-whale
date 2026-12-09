@@ -106,7 +106,7 @@ test('自动接入保留独立模型配置，空配置选择宿主当前模型�
 test('0.8.6 思考强度映射到模型自己声明的档位（DSH 不做别名，错一档就整次失败）', async () => {
   const { mapEffort } = await import('../dsh-model-bridge.mjs');
   const deepseek = ['off', 'low', 'high', 'max'];
-  assert.equal(mapEffort('medium', deepseek), 'low');
+  assert.equal(mapEffort('medium', deepseek), 'high', '与后端设置页显示的实际档位一致');
   assert.equal(mapEffort('minimal', deepseek), 'low');
   assert.equal(mapEffort('xhigh', deepseek), 'high');
   assert.equal(mapEffort('max', deepseek), 'max');
@@ -149,7 +149,7 @@ test('0.8.6 按模型档位发送强度；宿主拒绝强度时退回模型默�
   });
   const first = await (await call({ reasoning_effort: 'medium' })).json();
   assert.equal(first.choices[0].message.content, '好');
-  assert.equal(configs[0].reasoningEffort, 'low');
+  assert.equal(configs[0].reasoningEffort, 'high');
   assert.deepEqual(captured[0].messages[1].content[0], { type: 'reasoning', text: '上一轮的思考' });
   await (await call({ reasoning_effort: 'max' })).json();
   assert.equal(configs[1].reasoningEffort, 'max');
