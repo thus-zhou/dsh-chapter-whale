@@ -126,14 +126,40 @@ WORKFLOW_ORDER = ("auto", "direct", "light", "standard", "full")
 
 
 def resolve_workflow(setting: str, count: int = 1) -> str:
-    """"auto" picks per task: a big batch goes light, a chapter or two standard."""
+    """"auto" is always the standard workflow.
+
+    Up to 0.8.5 a batch of five or more chapters silently dropped to "light"
+    (no scene outline), so the chapters written unattended got the least care.
+    The cost of a batch is reported up front instead (see write_chapters).
+    """
     if setting in WORKFLOWS:
         return setting
-    return "light" if count >= 5 else "standard"
+    return "standard"
+
+
+def estimate_batch_cost(report: Any, count: int, recent: int = 10) -> Optional[Dict[str, Any]]:
+    """Average cost of this book's recent chapters times ``count``; None without history."""
+    if not isinstance(report, dict):
+        return None
+    rows = []
+    for row in report.get("chapters") or []:
+        key = row.get("key") if isinstance(row, dict) else None
+        chapter = key[1] if isinstance(key, (list, tuple)) and len(key) == 2 else None
+        try:
+            cost = float(row.get("cost_cny") or 0)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(chapter, int) and chapter > 0 and cost > 0:
+            rows.append((chapter, cost))
+    if not rows:
+        return None
+    rows = sorted(rows)[-recent:]
+    per = sum(cost for _, cost in rows) / len(rows)
+    return {"perChapterCny": round(per, 2), "totalCny": round(per * count, 2), "basisChapters": len(rows)}
 
 
 def workflow_options() -> list:
-    return [{"id": "auto", "label": "自动", "summary": "按任务大小自动选：一两章走标准流程，大批量走轻量"},
+    return [{"id": "auto", "label": "自动", "summary": "一律走标准流程；批量写之前先报预计花费"},
             *({"id": key, "label": value["label"], "summary": value["summary"]} for key, value in WORKFLOWS.items())]
 
 
@@ -751,8 +777,20 @@ class NovelEngineTools:
             key = "".join(ch for ch in ctx.op_id if ch.isalnum() or ch in "-_")[-64:]
             if len(key) >= 8:
                 body["operation_key"] = key
+        estimate = None
+        if count >= 2:
+            try:
+                estimate = estimate_batch_cost(self.client.get(f"/api/costs?project_id={_pid(args)}"), count)
+            except Exception:  # noqa: BLE001 - an estimate never blocks writing
+                estimate = None
         op = self.client.post(f"/api/projects/{_pid(args)}/generate", body)
-        return self._dispatch(op, ctx, args, f"续写 {count} 章（每章约 {words} 字，{depth['label']}流程）")
+        out = self._dispatch(op, ctx, args, f"续写 {count} 章（每章约 {words} 字，{depth['label']}流程）")
+        if count >= 2:
+            out["costEstimate"] = estimate
+            out["costNote"] = (f"预计花费约 ¥{estimate['totalCny']}（按本书最近 {estimate['basisChapters']} 章"
+                               f"每章平均 ¥{estimate['perChapterCny']} 估算），请在回复里告诉作者。"
+                               if estimate else "本书还没有可参考的花费记录，请告诉作者暂时无法预估花费。")
+        return out
 
     def review_chapter(self, args, ctx):
         number = int(args.get("chapter") or 0)
