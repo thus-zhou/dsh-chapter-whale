@@ -328,6 +328,7 @@ class Application:
             if budget in ("", 0, "0"):
                 budget = None
             engine.set_daily_budget(None if budget is None else str(budget))
+            patch["budgetAsked"] = True  # a cap set anywhere answers the first-use prompt
         prefs = {**self.preferences(), **patch}
         self._preferences_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._preferences_path.with_suffix(".tmp")

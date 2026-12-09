@@ -5148,6 +5148,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 key: approval.approvalId, approval, onDone: reload,
               })),
               snap && snap.plan && !busy ? e(AgentPlanCard, { key: snap.plan.planId, plan: snap.plan, onDone: reload }) : null),
+            e(AgentBudgetAsk),
             e(AgentQueue, { queue: (snap && snap.queue) || [], onChanged: reload }),
             e('form', {
               className: 'cw-chat-composer',
@@ -5211,6 +5212,52 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
                 onKeyDown: (event) => { if (event.key === 'Enter' && custom.trim() && !event.nativeEvent.isComposing) answer('c', { text: custom.trim() }); },
               }),
               e(Button, { size: 'sm', busy: busy === 'c', disabled: Boolean(busy) || !custom.trim(), onClick: () => answer('c', { text: custom.trim() }) }, '就这样')));
+        }
+
+        // First use: offer a daily spend cap once. Any answer (including "no
+        // limit") is remembered; the cap can be changed later in settings.
+        function AgentBudgetAsk() {
+          const toast = useToast();
+          const [prefs, setPrefs] = React.useState(null);
+          const [busy, setBusy] = React.useState('');
+          const [custom, setCustom] = React.useState('');
+          React.useEffect(() => {
+            let alive = true;
+            api('/v1/settings/preferences').then((data) => { if (alive) setPrefs(data); }).catch(() => {});
+            return () => { alive = false; };
+          }, []);
+          if (!prefs || prefs.budgetAsked || (prefs.dailyBudgetCny !== null && prefs.dailyBudgetCny !== undefined)) return null;
+          const save = (key, body, done) => {
+            setBusy(key);
+            api('/v1/settings/preferences', { method: 'PUT', body: { ...body, budgetAsked: true } })
+              .then((data) => { setPrefs(data); toast.push(done, 'ok'); })
+              .catch((error) => toast.push(agentErrorText(error), 'err'))
+              .finally(() => setBusy(''));
+          };
+          const pick = (amount) => save(`a${amount}`, { dailyBudgetCny: String(amount) }, `已设为每天最多 ¥${amount}，可在设置里改`);
+          const clean = custom.trim();
+          const valid = /^\d+(\.\d{1,2})?$/.test(clean) && Number(clean) > 0;
+          return e('div', { className: 'cw-agent-ask cw-agent-budget-ask', role: 'group', 'aria-label': '每日花费上限' },
+            e('strong', { className: 'cw-agent-ask-question' }, '要给每天的模型花费设个上限吗？'),
+            e('div', { className: 'cw-agent-setting-hint' }, '所有作品合计，到上限后当天自动停下，第二天恢复。之后可以在设置里改。'),
+            e('div', { className: 'cw-agent-ask-options' },
+              [5, 20, 50].map((amount) => e('button', {
+                key: amount, type: 'button', disabled: Boolean(busy),
+                className: `cw-agent-ask-option${amount === 20 ? ' is-recommended' : ''}`,
+                onClick: () => pick(amount),
+              }, `¥${amount}`, amount === 20 ? e('span', { className: 'cw-agent-ask-badge' }, '推荐') : null)),
+              e('button', {
+                type: 'button', className: 'cw-agent-ask-option', disabled: Boolean(busy),
+                onClick: () => save('none', {}, '好的，不设上限。需要时在设置里加'),
+              }, '不限')),
+            e('div', { className: 'nh-row cw-agent-ask-more' },
+              e('input', {
+                className: 'nh-input cw-agent-ask-custom', placeholder: '自己填，比如 10', inputMode: 'decimal', value: custom,
+                'aria-label': '自定义每日上限（元）', 'aria-invalid': Boolean(clean) && !valid, disabled: Boolean(busy),
+                onChange: (event) => setCustom(event.target.value),
+                onKeyDown: (event) => { if (event.key === 'Enter' && valid && !event.nativeEvent.isComposing) pick(clean); },
+              }),
+              e(Button, { size: 'sm', busy: busy === `a${clean}`, disabled: Boolean(busy) || !valid, onClick: () => pick(clean) }, '就这样')));
         }
 
         function AgentQueue(props) {

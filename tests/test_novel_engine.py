@@ -574,6 +574,23 @@ class PreferenceTests(unittest.TestCase):
         app.update_preferences({"budgetAsked": True})
         self.assertIs(app.preferences()["budgetAsked"], True)
 
+    def test_setting_a_spend_cap_answers_the_first_use_prompt(self):
+        root = _workspace(self)
+        app = Application(root, model=FakeModel([{"text": "ok"}]), auto_allow=autopilot_allows)
+        self.addCleanup(app.close)
+        caps = []
+
+        class Engine:
+            def set_daily_budget(self, value): caps.append(value)
+            def daily_budget(self): return caps[-1] if caps else None
+
+        app.engine = Engine()
+        view = app.preferences_view()
+        self.assertIs(view["budgetAsked"], False)
+        self.assertIsNone(view["dailyBudgetCny"])
+        view = app.update_preferences({"dailyBudgetCny": "20"})
+        self.assertEqual((view["dailyBudgetCny"], view["budgetAsked"]), ("20", True))
+
 class WritingDepthTests(unittest.TestCase):
     def test_workflow_not_effort_sets_scene_outlines_and_review_rounds(self):
         engine = FakeEngine()
