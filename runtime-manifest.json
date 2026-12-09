@@ -5,7 +5,7 @@
   "pythonSha256": "0ba1ee4bfcbdc3a559d27e2e9ce76d04a7839947a23f46375872c755c0d463b8",
   "distributionStatus": "tested-without-live-publish",
   "version": "0.7.0",
-  "buildId": "36b68fcdd696755968868fb3b2fa5c02d559215807fba16a3aa9b536af94893b",
+  "buildId": "287945d10b67594b3adedf673bf121129ec17ab74feee75e3c91dbd6316c17a8",
   "files": {
     "deploy/macos/requirements-macos.txt": "655a22b6fe1a34b88ef8c18b1e42834b66c651691fc720999133bb82c379c568",
     "backend/manager/__init__.py": "25bf932079fe1bfd101f94cec4ee47c279847dce466f19d01b9d407122945697",
@@ -90,7 +90,7 @@
     "backend/integration/platform_support.py": "82548e9e16c37b39fb8fec1e46af8ad2a04a2a4900ae17e5ab5ed25d28ac93c6",
     "backend/integration/provider_circuit.py": "35cc47d80e7991cb1d043e94f551420f7935eac6910e83b31f213fcdee228efa",
     "backend/integration/provider_client.py": "c480ab2fac4848fab929f35a8abc698ee7879ed719484f977b06adca2d33c395",
-    "backend/integration/providers.py": "41143a332fee85aac45090d00ad28bfb0452edb1b93e8cfca50e1f26bcb941e8",
+    "backend/integration/providers.py": "d4bad13c0cb3b9dafec9a73a32fb1e9663405fc141f08bdb76baecab5d8401c7",
     "backend/integration/publication_state.py": "f7aad4382c78bb65e6a0d3135021b7b1ca64de8c95e9e136694578ccfb19f89f",
     "backend/integration/publishing.py": "47bf6d16a134665f3da99543ce40e2477c33a59f93e33ac08be3bff23b9d88d3",
     "backend/integration/quality.py": "6f51cad660d825f3445bc7759ded78f3a4d00d47b839d5b07cdb684b91bc223b",
