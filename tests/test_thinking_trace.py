@@ -243,3 +243,15 @@ class LiveCallTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EffectiveEffortLedgerTests(unittest.TestCase):
+    def test_loop_records_the_level_that_runs(self):
+        from cw_core.ports.model import Binding
+
+        loop = AgentLoop.__new__(AgentLoop)
+        self.assertEqual("medium", loop._effective_effort(Binding("p", "m"), "medium"))
+        loop.effort_resolver = lambda binding, effort: "high"
+        self.assertEqual("high", loop._effective_effort(Binding("p", "m"), "medium"))
+        loop.effort_resolver = lambda binding, effort: 1 / 0
+        self.assertEqual("medium", loop._effective_effort(Binding("p", "m"), "medium"))

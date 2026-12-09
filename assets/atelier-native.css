@@ -2481,8 +2481,8 @@
   margin: 6px 0 4px; max-height: 320px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere;
   font-size: 13px; line-height: 1.75; color: var(--muted); scrollbar-width: thin;
 }
-.nh-root[data-ui="atelier"] .cw-think-text.is-tail {
-  max-height: 7.2em;
+.nh-root[data-ui="atelier"] .cw-think-text.is-tail { max-height: 7.2em; }
+.nh-root[data-ui="atelier"] .cw-think-text.is-tail[data-clipped="true"] {
   -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 2.2em); mask-image: linear-gradient(180deg, transparent 0, #000 2.2em);
 }
 .nh-root[data-ui="atelier"] .cw-think-caret { display: inline-block; width: 7px; height: 1em; margin-left: 2px; vertical-align: -2px; border-radius: 2px; background: #a78bfa; animation: cw-blink 1s steps(2) infinite; }

@@ -313,7 +313,8 @@ class AgentLoop:
                         attempt = self.ledger.reserve(
                             logical_call_id=logical_call_id, ordinal=1, scope="book" if run["bookId"] else "workspace",
                             scene=scene, provider_id=binding.provider_id, model_id=binding.model_id,
-                            config_rev=config_rev, effort_requested=effort, effort_effective=effort,
+                            config_rev=config_rev, effort_requested=effort,
+                            effort_effective=self._effective_effort(binding, effort),
                             run_id=run_id, step_id=step_id, book_id=run["bookId"],
                         )
                     except CwError as exc:
@@ -532,6 +533,16 @@ class AgentLoop:
             self.store.release_lease(run_id, owner)
             self.current_fence.pop(run_id, None)
             self.cancel_tokens.pop(run_id, None)
+
+    def _effective_effort(self, binding: Binding, effort: str) -> str:
+        """The level that really runs on this model (e.g. medium on DeepSeek is high)."""
+        resolver = getattr(self, "effort_resolver", None)
+        if not callable(resolver):
+            return effort
+        try:
+            return str(resolver(binding, effort) or effort)
+        except Exception:  # noqa: BLE001 - a ledger label must never block a call
+            return effort
 
     def _trace_tool_end(self, trace, call_id: str, outcome: str) -> None:
         try:
