@@ -17,6 +17,7 @@ from cw_core.policy.engine import ToolSpec
 
 from .args import valid_args
 
+ENGINE_STATE_DIR = ".webnovel"
 MAX_READ_BYTES = 2 * 1024 * 1024
 MAX_COPY_ENTRIES = 5000
 MAX_COPY_BYTES = 512 * 1024 * 1024
@@ -39,7 +40,7 @@ def _roots(ctx: ToolContext) -> List[Path]:
     return resolved
 
 
-def _resolve(ctx: ToolContext, raw: str) -> Path:
+def _resolve(ctx: ToolContext, raw: str, *, write: bool = False) -> Path:
     if not isinstance(raw, str) or not raw:
         raise Invalid("path is required")
     candidate = Path(raw).expanduser()
@@ -54,6 +55,12 @@ def _resolve(ctx: ToolContext, raw: str) -> Path:
     internal = {".chapterwhale", "book.sqlite3", "workspace.sqlite3"}
     if any(part in internal for part in target.parts) or target.name.startswith(".cwtmp-"):
         raise Forbidden("internal state files are not readable by tools", details={"path": str(target)})
+    # The writing engine's own state (.webnovel: progress, batches, draft
+    # checkpoints, receipts) only changes through the novel.* tools, which keep
+    # it consistent and go through approval.  Reading it stays allowed.
+    if write and ENGINE_STATE_DIR in target.parts:
+        raise Forbidden("engine state is read-only for file tools; use the novel.* tools",
+                        code="engine_state_readonly", details={"path": str(target)})
     return target
 
 
@@ -214,7 +221,7 @@ def _read(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
 
 @valid_args
 def _write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
-    target = _resolve(ctx, args["path"])
+    target = _resolve(ctx, args["path"], write=True)
     text = args.get("text")
     if text is None:
         raise Invalid("text is required")
@@ -233,7 +240,7 @@ def _write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
 
 @valid_args
 def _mkdir(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
-    target = _resolve(ctx, args["path"])
+    target = _resolve(ctx, args["path"], write=True)
     target.mkdir(parents=True, exist_ok=True)
     return {"path": str(target), "created": True}
 
@@ -241,7 +248,7 @@ def _mkdir(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
 @valid_args
 def _copy(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     source = _resolve(ctx, args["source"])
-    destination = _resolve(ctx, args["destination"])
+    destination = _resolve(ctx, args["destination"], write=True)
     if not source.exists():
         raise NotFound("source does not exist")
     if not source.is_dir() and not source.is_file():
@@ -295,8 +302,8 @@ def _copy(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
 
 @valid_args
 def _move(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
-    source = _resolve(ctx, args["source"])
-    destination = _resolve(ctx, args["destination"])
+    source = _resolve(ctx, args["source"], write=True)
+    destination = _resolve(ctx, args["destination"], write=True)
     if not source.exists():
         raise NotFound("source does not exist")
     if source == destination:
@@ -317,7 +324,7 @@ def _move(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
 
 @valid_args
 def _trash(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
-    target = _resolve(ctx, args["path"])
+    target = _resolve(ctx, args["path"], write=True)
     if not target.exists():
         raise NotFound("path does not exist")
     if any(target == root for root in _roots(ctx)):

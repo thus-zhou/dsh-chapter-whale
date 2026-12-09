@@ -67,6 +67,8 @@ def confirm_external_roots(built: Any) -> None:
 def run_cli(args: Sequence[str], *, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
     environment = dict(os.environ)
     environment["PYTHONPATH"] = str(BACKEND)
+    # Chinese Windows defaults to GBK; the CLI prints UTF-8 text.
+    environment["PYTHONUTF8"] = "1"
     if env:
         environment.update(env)
     return subprocess.run(
@@ -75,6 +77,8 @@ def run_cli(args: Sequence[str], *, env: Optional[Dict[str, str]] = None) -> sub
         env=environment,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=180,
     )
 

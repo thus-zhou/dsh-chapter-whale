@@ -327,6 +327,47 @@ class ReasoningEchoTests(unittest.TestCase):
         self.assertEqual("想过了", other[2]["reasoning_content"])
 
 
+class ThinkingHeadroomTests(unittest.TestCase):
+    def test_thinking_calls_get_room_for_reasoning(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend" / "webnovel-writer" / "backend"))
+        from services.ai_service import AIService
+
+        grow = AIService._with_thinking_headroom
+        self.assertEqual(6000 + 16384, grow(6000, {"thinking": {"type": "enabled"}, "reasoning_effort": "high"}))
+        self.assertEqual(6000, grow(6000, {"thinking": {"type": "disabled"}}))
+        self.assertEqual(6000, grow(6000, {}))
+        self.assertEqual(6000, grow(6000, {"reasoning_effort": "none"}))
+        self.assertEqual(65536, grow(60000, {"reasoning_effort": "max"}))
+        self.assertEqual(2000 + 8192, grow(2000, {"enable_thinking": True, "thinking_budget": 2048}))
+        self.assertEqual(2000 + 4096, grow(2000, {"reasoning": {"effort": "low"}}))
+
+
+class BriefFieldTests(unittest.TestCase):
+    def test_aliases_map_to_real_fields_and_unknown_fields_list_the_valid_ones(self):
+        from cw_adapters.novel_engine import NovelEngineTools
+
+        class Client:
+            def __init__(self):
+                self.saved = None
+
+            def get(self, path):
+                return {"brief": {"premise": "旧"}, "revision": 3}
+
+            def put(self, path, body):
+                self.saved = body
+                return {"revision": 4}
+
+        client = Client()
+        tools = NovelEngineTools(client)
+        out = tools.write_settings({"projectId": "p", "brief": {"protagonist": "林舟", "tone": "冷峻"}}, None)
+        self.assertEqual(["characters", "style"], out["fields"])
+        self.assertEqual({"premise": "旧", "characters": "林舟", "style": "冷峻"}, client.saved["brief"])
+        with self.assertRaises(Exception) as caught:
+            tools.write_settings({"projectId": "p", "brief": {"mood": "x"}}, None)
+        self.assertIn("characters", str(caught.exception))
+
+
 class ThinkingLevelTests(unittest.TestCase):
     def test_levels_follow_what_each_provider_really_accepts(self):
         from integration import reasoning

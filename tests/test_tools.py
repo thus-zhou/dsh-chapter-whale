@@ -173,6 +173,25 @@ class FileToolHardeningTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_engine_state_is_read_only_for_file_tools(self):
+        state = self.root / ".webnovel" / "batches"
+        state.mkdir(parents=True)
+        batch = state / "b.json"
+        batch.write_text('{"status": "partial"}', encoding="utf-8")
+        self.assertIn("partial", self.registry.get("fs.read")({"path": str(batch)}, self.ctx)["text"])
+        attempts = [
+            ("fs.write", {"path": str(batch), "text": "{}", "overwrite": True}),
+            ("fs.write", {"path": str(state / "new.json"), "text": "{}"}),
+            ("fs.mkdir", {"path": str(state / "x")}),
+            ("fs.trash", {"path": str(batch)}),
+            ("fs.move", {"source": str(batch), "destination": str(self.root / "b.json")}),
+            ("fs.copy", {"source": str(self.root), "destination": str(state / "copy")}),
+        ]
+        for tool, args in attempts:
+            with self.subTest(tool=tool), self.assertRaises(Forbidden):
+                self.registry.get(tool)(args, self.ctx)
+        self.assertEqual('{"status": "partial"}', batch.read_text(encoding="utf-8"))
+
     @unittest.skipUnless(POSIX, "posix symlink semantics")
     def test_write_does_not_follow_planted_temp_symlink(self):
         victim = self.outside / "pwn.txt"
