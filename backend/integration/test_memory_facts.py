@@ -243,6 +243,16 @@ class FocusContextCase(unittest.TestCase):
         self.assertIn(mem.FOCUS_HEADING, result["text"])
         self.assertLessEqual(len(result["text"]), 400)
 
+    def test_cast_outranks_absent_people_when_budget_is_tight(self):
+        doc = mem.read(self.root)
+        doc["items"].append(_legacy_item("a" * 64, title="何苗的习惯", content="何苗说话前总先咳一声。",
+                                         source={"kind": "chapter", "chapter": 4, "sha256": "a" * 64, "quote": "q"}))
+        bridge.write_json_atomic(mem._path(self.root), doc)
+        without = mem.context(self.root, "B", 10, "码头黄昏", budget=400, names=[])
+        self.assertNotIn("何苗说话前总先咳一声", without["text"])
+        with_cast = mem.context(self.root, "B", 10, "码头黄昏", budget=400, names=["何苗"])
+        self.assertIn("何苗说话前总先咳一声", with_cast["text"])
+
     def test_focus_never_reads_the_current_chapter(self):
         result = mem.context(self.root, "B", 9, "码头黄昏", budget=400, names=[], focus=True)
         self.assertNotIn("怀表留在值班室抽屉里", result["text"])
