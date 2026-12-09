@@ -1933,6 +1933,7 @@
 }
 .nh-root[data-ui="atelier"] .cw-agent-ask-question { font-size: 14.5px; line-height: 1.6; }
 .nh-root[data-ui="atelier"] .cw-agent-ask-options { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; }
+.nh-root[data-ui="atelier"] .cw-agent-budget-ask .cw-agent-ask-options { grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); }
 .nh-root[data-ui="atelier"] .cw-agent-ask-option {
   position: relative; display: flex; align-items: flex-start; gap: 8px; min-height: 44px;
   padding: 11px 14px; border-radius: 14px; border: 1px solid var(--line);
