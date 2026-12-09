@@ -5,7 +5,7 @@
   "pythonSha256": "0ba1ee4bfcbdc3a559d27e2e9ce76d04a7839947a23f46375872c755c0d463b8",
   "distributionStatus": "tested-without-live-publish",
   "version": "0.7.0",
-  "buildId": "287945d10b67594b3adedf673bf121129ec17ab74feee75e3c91dbd6316c17a8",
+  "buildId": "b519c1f35032a6b49d2dad6d285416a47bb3ca83b6a36bbffa19af7a09628d17",
   "files": {
     "deploy/macos/requirements-macos.txt": "655a22b6fe1a34b88ef8c18b1e42834b66c651691fc720999133bb82c379c568",
     "backend/manager/__init__.py": "25bf932079fe1bfd101f94cec4ee47c279847dce466f19d01b9d407122945697",
@@ -82,7 +82,7 @@
     "backend/integration/ofm_runtime.py": "46c6290c7a5d3caf68dd02e0c7a7b501c034b0a8a22fd1f866f0ccef86c14a84",
     "backend/integration/openrouter_login.py": "ff342e0b3890b246c7e66bbd2a2de1db99afd5dd171cc42dffb3184f45cae0f1",
     "backend/integration/outline_editor.py": "77b7a0bab18871c5ddcc2479a2a53b3ea5bd47b17d09bc8ac33ff4b5a3236746",
-    "backend/integration/owned_service.py": "ff585732566b3d4d61f17eed13ea4e034b14f653133f50a292f32440017357eb",
+    "backend/integration/owned_service.py": "e460ebc10138822f352a9a8cefb04da0b678f49684e14cba353995533eaab771",
     "backend/integration/planning_failover.py": "b838ba936b5a858c2eddc5c24ad5b0392dfd3874d9e4bd574e482d6638a6aa5d",
     "backend/integration/planning_output.py": "f19d4ff672a968423d511ee988fe84d16b95d060161a7e9619acf6c5c875c1a8",
     "backend/integration/platform_adapters.py": "4e05e0156bdafe0cd0350e4416dbb40286a51d83830f54432f7e54f03e4409d9",

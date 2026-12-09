@@ -53,7 +53,7 @@ Write-Output 'owned-idle-coordinator-stopped'
 """
             encoded=base64.b64encode(code.encode('utf-16le')).decode('ascii')
             result=subprocess.run(['powershell.exe','-NoProfile','-EncodedCommand',encoded],
-                capture_output=True,timeout=15,creationflags=subprocess.CREATE_NO_WINDOW)
+                capture_output=True,timeout=60,creationflags=subprocess.CREATE_NO_WINDOW)
             return result.returncode==0 and b'owned-idle-coordinator-stopped' in result.stdout
     except RuntimeError as exc:
         if '已有任务正在运行' in str(exc) or str(exc)=='resource_busy':return False
