@@ -5078,8 +5078,8 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const current = running[running.length - 1];
           const doneCount = steps.filter((s) => s.status === 'completed').length;
           const headline = live
-            ? (current && current.label) || (reasoning && reasoning.streaming ? '思考中' : fallbackLabel || '思考中')
-            : `已思考 ${cwFmtSeconds(seconds)}`;
+            ? (current && current.kind !== 'think' && current.label) || (current || (reasoning && reasoning.streaming) ? '思考中' : fallbackLabel || '思考中')
+            : (seconds >= 1 ? `已思考 ${cwFmtSeconds(seconds)}` : '已完成思考');
           const hasBody = Boolean(reasoning || steps.length);
           return e('div', { className: `cw-think${live ? ' is-live' : ''}${open ? ' is-open' : ''}`, role: live ? 'status' : undefined },
             e('button', {
