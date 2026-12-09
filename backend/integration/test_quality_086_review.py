@@ -1,4 +1,4 @@
-"""0.8.6 审稿分级熔断：有依据的设定/人物/时间线严重冲突才暂停后续写作。"""
+"""0.8.6：审稿分级熔断、网文意见维度、作者样本正向示例。"""
 import hashlib
 import json
 import tempfile
@@ -73,3 +73,33 @@ class HoldLifecycleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WebnovelOpinionTests(unittest.TestCase):
+    def test_hook_and_pacing_are_kept_as_advisory_issues(self):
+        from integration import quality_score
+        parsed = quality_score.extract(json.dumps({"verdict": "pass", "scores": {"文笔": 80}, "issues": [
+            {"dimension": "章末钩子", "severity": "critical", "issue": "章末平收", "evidence": "末段"},
+            {"dimension": "节奏与注水", "severity": "high", "issue": "复述前情两段", "evidence": "第4段"}]},
+            ensure_ascii=False))
+        self.assertEqual([("hook", "advisory"), ("pacing", "advisory")],
+                         [(row["dimension"], row["severity"]) for row in parsed["issues"]])
+        self.assertNotIn("hook", parsed["scores"])
+
+
+class AuthorSampleTests(unittest.TestCase):
+    def test_dialogue_paragraphs_are_preferred_and_profile_switch_respected(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "webnovel-writer" / "backend"))
+        from services.creative_brief import sample_excerpt
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual("", sample_excerpt(root))
+            samples = root / ".webnovel" / "samples"
+            samples.mkdir(parents=True)
+            narration = "街上的灯一盏一盏亮起来，卖烤红薯的老头把炉子往墙根挪了挪，风还是往脖子里钻。"
+            talk = "“你又来了？”老头头也不抬，“今天可没剩几个了啊。”“那我全要了呗。”"
+            (samples / ("a" * 32 + ".txt")).write_text(narration + "\n" + talk + "\n", encoding="utf-8")
+            self.assertEqual(talk, sample_excerpt(root, max_chars=len(talk) + 5))
+            (root / ".webnovel" / "style_profile.json").write_text('{"enabled": false}', encoding="utf-8")
+            self.assertEqual("", sample_excerpt(root))

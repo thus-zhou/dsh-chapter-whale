@@ -947,6 +947,18 @@ class SkillExecutor:
         "【细纲逐条核对】把本章细纲拆成动作、程序、冲突、代价，逐条核对正文是否写到；漏写的指出是哪一条。"
         "正文新增了细纲和前文都没有的规矩或设定，也要列出。核对上一章结尾的物件位置、持有人和人物能力限制是否接上。"
     )
+    WEBNOVEL_REVIEW_INSTRUCTION = (
+        "【网文两项（只提意见，不打分）】另外检查：章末钩子——章末有没有让读者想点下一章的转折、悬念或抉择；"
+        "节奏与注水——有没有重复解释、空转对话、复述前情、不推进的段落。"
+        "这两项只写进 issues，dimension 写「章末钩子」或「节奏与注水」，severity 一律 advisory，"
+        "不放进 scores，也不因为这两项判需修改。"
+    )
+    RULE_PRIORITY_INSTRUCTION = (
+        "【规则冲突时的优先级】作者创作约定与已发生事实 > 作者文风参考（示范学习指南、作者样本）"
+        "> 题材写作协议与题材风格 > 通用反AI腔约束。作者文风本来就偏短句、多比喻或冷硬时，以作者文风为准；"
+        "通用约束只用来避免没有出处的AI套路。"
+    )
+    AUTHOR_SAMPLE_NOTE = "下方【作者样本范段】来自作者自己提供的示范文本——学它的口吻、对白节奏和用词，禁止照抄句子、人物名字和情节。"
     STYLE_DEMO_NOTE = "下方【风格范文】展示了本子风格的标准笔触——学习它的节奏、用词和镜头感，但禁止照抄其中的具体人物、地名与句子。"
 
     # 场景匹配关键词：用于按需选择注入哪段范文
@@ -1446,12 +1458,19 @@ class SkillExecutor:
             return raw, {"original": raw_len, "final": raw_len, "trimmed": 0}
         return clipped, {"original": raw_len, "final": final_len, "trimmed": int(final_len < raw_len)}
 
+    def _author_sample_excerpt(self) -> str:
+        try:
+            from services.creative_brief import sample_excerpt
+            return sample_excerpt(self.project_root)
+        except Exception:  # noqa: BLE001 - a broken sample never blocks writing
+            return ""
+
     def _build_polish_prompt(self, chapter_id: int, content: str, suggestions: str, mode: str = "rewrite") -> str:
         world_state_block = self._world_state_prompt_block()
         # 0.8.6：润色同样受反AI腔约束——第 0 步对照发现润色会把单句格言段推高约四成。
         return (self.creative_guidance + self._shared_memory("C",chapter_id,content[:4000]) + "\n"
                 + (world_state_block + "\n" if world_state_block else "")
-                + self.ANTI_AI_STYLE_INSTRUCTION + "\n\n"
+                + self.ANTI_AI_STYLE_INSTRUCTION + "\n" + self.RULE_PRIORITY_INSTRUCTION + "\n\n"
                 + self._build_polish_prompt_body(chapter_id, content, suggestions, mode))
 
     def _candidate_prompt_text(self, text: str, max_chars: int) -> str:
@@ -5052,6 +5071,7 @@ class SkillExecutor:
 
         system_prompt += "\n" + self.creative_guidance + "\n" + self._shared_memory("D",chapter_id,chapter_outline+"\n"+str(content or "")[:4000])
         system_prompt += "\n" + self.OUTLINE_REVIEW_INSTRUCTION
+        system_prompt += "\n" + self.WEBNOVEL_REVIEW_INSTRUCTION
         style_hints = self._style_density_hints(content)
         if style_hints:
             system_prompt += "\n" + style_hints
@@ -6147,10 +6167,16 @@ class SkillExecutor:
             chapter_outline=chapter_outline,
             max_chars=write_budget.get("style_demos", 1800),
         )
-        if style_demo:
+        author_sample = self._author_sample_excerpt()
+        if author_sample:
+            # 作者样本优先于题材范文：正向示例用作者自己的文字。
+            prompt_layers.append(self.ANTI_AI_STYLE_INSTRUCTION + "\n" + self.AUTHOR_SAMPLE_NOTE
+                                 + "\n\n【作者样本范段】\n" + author_sample)
+        elif style_demo:
             prompt_layers.append(self.ANTI_AI_STYLE_INSTRUCTION + "\n" + self.STYLE_DEMO_NOTE + "\n\n" + style_demo)
         else:
             prompt_layers.append(self.ANTI_AI_STYLE_INSTRUCTION)
+        prompt_layers.append(self.RULE_PRIORITY_INSTRUCTION)
 
         # 场景技巧指南：按本章大纲关键词条件加载（战斗/情绪/场面/对话，最多 2 个、各限 ~900 字）
         scene_techniques = self._load_scene_technique_bundle(
