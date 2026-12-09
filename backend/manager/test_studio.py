@@ -251,7 +251,7 @@ class StudioTests(unittest.TestCase):
         async def generated(project,chapter,words,revisions,scenes=0):
             calls.append(chapter)
             if chapter==2 and calls.count(2)==1:raise ValueError("failed on second")
-            return {"content":f"第{chapter}章原创正文。","review":PASS,"revision_rounds":0,"executor":self.executor}
+            return {"content":f"原创正文{chapter}。","review":PASS,"revision_rounds":0,"executor":self.executor}
         identity="a"*32
         with patch.object(writer,"_generate_and_review",side_effect=generated):
             with self.assertRaises(ValueError):studio.batch(self.project,3,1000,0,identity)
