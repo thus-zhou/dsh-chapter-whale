@@ -1383,6 +1383,8 @@
   background: var(--muted); opacity: 0.55; pointer-events: auto; cursor: pointer;
 }
 .nh-root[data-ui="atelier"] .cw-agent-effort-tick.is-active { opacity: 0; }
+.nh-root[data-ui="atelier"] .cw-agent-effort-tick { font-size: 0; line-height: 0; color: transparent; overflow: hidden; white-space: nowrap; flex: none; }
+.nh-root[data-ui="atelier"] .cw-agent-effort-value { flex: none; min-width: 2.6em; font-size: 12px; font-weight: 600; color: var(--ink); white-space: nowrap; }
 .nh-root[data-ui="atelier"] .cw-agent-effort-auto {
   flex: none; white-space: nowrap;
   height: 22px; padding: 0 9px; border-radius: 999px; border: 1px solid transparent;
@@ -1664,6 +1666,8 @@
 .nh-root[data-ui="atelier"] .cw-agent-settings-body > .cw-agent-dialog-head { padding-bottom: 4px; }
 .nh-root[data-ui="atelier"] .cw-agent-settings-section { display: flex; flex-direction: column; gap: 4px; animation: cw-fade 220ms var(--ease); }
 .nh-root[data-ui="atelier"] .cw-agent-settings-section > .cw-agent-setting-hint { margin: 0 0 10px; }
+.nh-root[data-ui="atelier"] .cw-agent-settings-section > h4:not(:first-child) { margin-top: 22px; }
+.nh-root[data-ui="atelier"] .cw-agent-settings-section > h4 + .cw-agent-setting-hint { margin-bottom: 10px; }
 .nh-root[data-ui="atelier"] .cw-agent-setting-row {
   display: flex; align-items: center; justify-content: space-between; gap: 18px;
   padding: 14px 2px; border-bottom: 1px solid var(--line);
@@ -1737,7 +1741,7 @@
 .nh-root[data-ui="atelier"] .cw-agent-subagent-name { display: flex; align-items: center; gap: 8px; font-size: 14px; }
 .nh-root[data-ui="atelier"] .cw-agent-subagent-name::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--cw-iris); }
 .nh-root[data-ui="atelier"] .cw-agent-subagent-desc { font-size: 12px; color: var(--muted); line-height: 1.5; }
-.nh-root[data-ui="atelier"] .cw-agent-subagent-field { display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: center; gap: 10px; }
+.nh-root[data-ui="atelier"] .cw-agent-subagent-field { display: grid; grid-template-columns: 4.6em minmax(0, 1fr); align-items: center; gap: 10px; }
 .nh-root[data-ui="atelier"] .cw-agent-subagent-label { font-size: 12px; color: var(--muted); }
 .nh-root[data-ui="atelier"] .cw-agent-subagent-field .cw-agent-model-trigger { max-width: 100%; }
 .nh-root[data-ui="atelier"] .cw-agent-subagent-field .cw-agent-effort-range { width: 110px; }
@@ -1845,6 +1849,9 @@
   .nh-root[data-ui="atelier"] .cw-agent-side { order: -1; }
   .nh-root[data-ui="atelier"] .cw-ai-workspace .cw-layout-bar { flex-direction: row !important; }
   .nh-root[data-ui="atelier"] .cw-doc-drawer { order: -1; height: min(78vh, 760px); }
+  .nh-root[data-ui="atelier"] .cw-ai-workspace[data-side] .cw-agent-side { display: contents; }
+  .nh-root[data-ui="atelier"] .cw-ai-workspace[data-side] .cw-layout-bar { order: -2; }
+  .nh-root[data-ui="atelier"] .cw-ai-workspace[data-side] .cw-agent-side > .cw-agent-tasks { order: 2; }
   .nh-root[data-ui="atelier"] .cw-ai-workspace[data-side] { flex: none; height: auto; grid-template-rows: none; grid-auto-rows: auto; align-content: start; }
   .nh-root[data-ui="atelier"] .cw-ai-workspace[data-side] .cw-agent-chat { min-height: min(72vh, 640px); }
 }
@@ -2244,9 +2251,19 @@
   .nh-root[data-ui="atelier"] .cw-sel-bar, .nh-root[data-ui="atelier"] .cw-sel-pop, .nh-root[data-ui="atelier"] .cw-anno-card, .nh-root[data-ui="atelier"] .cw-doc-notice, .nh-root[data-ui="atelier"] mark.cw-anno, .nh-root[data-ui="atelier"] .cw-anno-wait i { animation: none !important; transition: none !important; }
 }
 
+/* top dock: keep the tabs clear of the service controls on narrow hosts */
+@media (max-width: 1080px) {
+  .nh-root[data-ui="atelier"] .cw-dock-capsule { min-width: 0; flex: 0 1 auto; overflow-x: auto; scrollbar-width: none; }
+  .nh-root[data-ui="atelier"] .cw-dock-capsule::-webkit-scrollbar { display: none; }
+  .nh-root[data-ui="atelier"] .cw-dock-track { width: max-content; }
+  .nh-root[data-ui="atelier"] .cw-dock-tools { flex: none; }
+  .nh-root[data-ui="atelier"] .cw-service-cluster > span:not(.nh-dot),
+  .nh-root[data-ui="atelier"] .cw-task-trigger > span { display: none; }
+  .nh-root[data-ui="atelier"] .cw-service-cluster .nh-btn { font-size: 0; gap: 0; padding: 0 8px; }
+}
 /* ---------- responsive + reduced motion ---------- */
 @media (max-width: 900px) {
-  .nh-root[data-ui="atelier"] .cw-agent-settings-page { grid-template-columns: 1fr; height: calc(100vh - 32px); }
+  .nh-root[data-ui="atelier"] .cw-agent-settings-page { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); height: calc(100vh - 32px); }
   .nh-root[data-ui="atelier"] .cw-agent-settings-nav { flex-direction: row; overflow-x: auto; padding: 12px; border-right: 0; border-bottom: 1px solid var(--cw-glass-line); }
   .nh-root[data-ui="atelier"] .cw-agent-settings-nav h3 { display: none; }
   .nh-root[data-ui="atelier"] .cw-agent-settings-tab { flex: none; }
