@@ -1746,6 +1746,11 @@ async def _generate_chapter_locked(
         _require_receipt_update(project_root, previous, save_repaired_memory)
         concurrent_engine.commit_completed()
         concurrent_engine.commit_checkpoint(prepare_only=True)
+    if not dry_run:
+        # A critical canon conflict in an earlier handoff stops batch and daily
+        # writing until the author approves or edits that chapter.
+        from .continuity_hold import require_clear
+        require_clear(project_root, selected_chapter)
     outline = _find_outline(project_root, selected_chapter)
     if not outline and not dry_run:
         from integration import model_roles, studio
@@ -1872,11 +1877,21 @@ async def _generate_chapter_locked(
         project_root, selected_chapter, content, receipt, generated["executor"])
     bridge = _CW_BRIDGE.get() or {}
     checks = list(bridge.get("checks") or [])
+    handoff_now = bool(human_review_handoff(generated["review"], body_digest(content.strip())))
+    hold = None
+    if handoff_now:
+        try:
+            from .continuity_hold import record as record_hold
+            hold = record_hold(project_root, selected_chapter, generated["review"],
+                               generated["review"].get("body_sha256") or body_digest(content.strip()))
+        except OSError:
+            hold = None
     result.update(
         {
             "status": "generated",
             "review_decision": generated["review"].get("review_decision"),
-            "human_review_required": bool(human_review_handoff(generated["review"], body_digest(content.strip()))),
+            "human_review_required": handoff_now,
+            "continuity_hold": hold,
             "revision_rounds": generated["revision_rounds"],
             "review": generated["review"],
             "post_save": post_save,
