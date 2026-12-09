@@ -468,6 +468,39 @@ def review_passed(review: Any) -> bool:
 MAX_AUTO_REVIEWS = 2
 
 
+def _gate_override(review: Any) -> Any:
+    """D said pass but the program's quality gate did not: revise, don't crash.
+
+    Before 0.8.6 a ``pass`` verdict whose scores missed the thresholds (or that
+    carried no scores at all) fell through to "审查结论不明确" and the chapter
+    was neither saved nor handed to the author; a resumed run replayed the same
+    cached review and failed again. The gate is the only judge of passing, so
+    its failures become the revision brief and the normal revise/handoff path
+    takes over.
+    """
+    if not isinstance(review, dict) or review.get("success") is not True:
+        return review
+    if review.get("review_decision") != "pass" or review_passed(review):
+        return review
+    from . import quality_gate
+    result = quality_gate.judge(review)
+    failures = [str(item) for item in result.get("failures") or []]
+    reasons = [str(item) for item in result.get("reasons") or []]
+    brief = "；".join(failures) or {
+        "scores_missing": "审查没有给出分项分数",
+        "dimensions_missing": "审查缺少部分维度的分数",
+    }.get(reasons[0] if reasons else "", "程序质量门槛未通过")
+    updated = dict(review)
+    updated.update({
+        "review_decision": "needs_revision",
+        "needs_revision": True,
+        "gate_override": {"model_verdict": "pass", "reasons": reasons, "failures": failures},
+        "raw_review": f"{review.get('raw_review') or ''}\n【程序质量门槛未通过】{brief}。"
+                      "请针对这些维度修改正文，不改变已确定的情节与设定。",
+    })
+    return updated
+
+
 def human_review_handoff(review: Any, body_sha256: str) -> bool:
     """Two-review cap handoff: saved locally with honest non-pass quality state."""
     return (
@@ -1308,6 +1341,7 @@ async def _generate_and_review_inner(
         if not isinstance(review, dict) or review.get("success") is not True:
             from integration.failure_info import ReviewIncomplete
             raise ReviewIncomplete(review, '审查没有返回可验证结果，已阻止发布')
+        review = _gate_override(review)
         decision = review.get("review_decision")
         if review_passed(review):
             studio.reject_sample_copy(project_root,content)

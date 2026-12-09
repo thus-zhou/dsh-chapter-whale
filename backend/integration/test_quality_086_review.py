@@ -3,6 +3,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from integration import continuity_hold as ch
@@ -103,3 +104,46 @@ class AuthorSampleTests(unittest.TestCase):
             self.assertEqual(talk, sample_excerpt(root, max_chars=len(talk) + 5))
             (root / ".webnovel" / "style_profile.json").write_text('{"enabled": false}', encoding="utf-8")
             self.assertEqual("", sample_excerpt(root))
+
+
+class GateOverrideTests(unittest.TestCase):
+    """D says pass but the gate does not: revise or hand off, never crash."""
+
+    def setUp(self):
+        from integration import quality_gate
+        patcher = mock.patch.object(quality_gate, "_config", return_value={})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_pass_without_scores_becomes_revision_brief(self):
+        from integration.writer_runner import _gate_override
+        review = {"success": True, "review_decision": "pass", "needs_revision": False,
+                  "raw_review": "结论：无需修改"}
+        out = _gate_override(review)
+        self.assertEqual(out["review_decision"], "needs_revision")
+        self.assertTrue(out["needs_revision"])
+        self.assertEqual(out["gate_override"]["model_verdict"], "pass")
+        self.assertIn("程序质量门槛未通过", out["raw_review"])
+        self.assertEqual(review["review_decision"], "pass")
+
+    def test_low_dimension_is_named_in_brief(self):
+        from integration.writer_runner import _gate_override
+        scores = {name: 90 for name in ("setting", "plot", "character", "prose", "dialogue", "style")}
+        scores["dialogue"] = 50
+        review = {"success": True, "review_decision": "pass", "needs_revision": False,
+                  "quality": {"scores": scores, "issues": [], "verdict": "pass"}}
+        out = _gate_override(review)
+        self.assertEqual(out["review_decision"], "needs_revision")
+        self.assertIn("50", out["raw_review"])
+
+    def test_real_pass_is_untouched(self):
+        from integration.writer_runner import _gate_override
+        scores = {name: 90 for name in ("setting", "plot", "character", "prose", "dialogue", "style")}
+        review = {"success": True, "review_decision": "pass", "needs_revision": False,
+                  "quality": {"scores": scores, "issues": [], "verdict": "pass"}}
+        self.assertIs(_gate_override(review), review)
+
+    def test_failed_review_is_untouched(self):
+        from integration.writer_runner import _gate_override
+        review = {"success": False, "review_decision": "unknown"}
+        self.assertIs(_gate_override(review), review)
