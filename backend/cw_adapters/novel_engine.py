@@ -743,12 +743,33 @@ class NovelEngineTools:
         updates = args.get("brief")
         if not isinstance(updates, dict) or not updates:
             raise Invalid("brief 必须是非空对象，例如 {\"premise\": \"…\", \"style\": \"…\"}")
+        mapped: Dict[str, str] = {}
+        unknown = []
+        for key, value in updates.items():
+            name = BRIEF_ALIASES.get(str(key).strip().casefold(), str(key).strip())
+            if name not in BRIEF_FIELDS:
+                unknown.append(str(key))
+                continue
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            mapped[name] = (mapped[name] + "\n" + text) if mapped.get(name) else text
+        if unknown:
+            allowed = "；".join(f"{k}（{v}）" for k, v in BRIEF_FIELDS.items())
+            raise Invalid(f"创作约定没有这些字段：{'、'.join(unknown)}。可用字段：{allowed}",
+                          code="unknown_brief_fields")
         current = self.client.get(f"/api/projects/{pid}/creative")
         brief = dict(current.get("brief") or {})
-        brief.update({str(k): str(v) for k, v in updates.items()})
+        brief.update(mapped)
         saved = self.client.put(f"/api/projects/{pid}/creative",
                                 {"brief": brief, "revision": int(current.get("revision") or 0)})
-        return {"saved": True, "revision": (saved or {}).get("revision")}
+        return {"saved": True, "fields": sorted(mapped), "revision": (saved or {}).get("revision")}
+
+    def abandon_batch(self, args, ctx):
+        pid = _pid(args)
+        batch = str(args.get("batchId") or "").strip()
+        if not batch or not (batch == "all" or all(ch in "0123456789abcdef" for ch in batch) and len(batch) == 32):
+            raise Invalid("batchId 必填：book_status 里 workflow.pending_batches 的 id，或 all")
+        result = self.client.post(f"/api/projects/{pid}/batches/{batch}/abandon", {}) or {}
+        return {"abandoned": result.get("abandoned", result), "note": "已写好的正文保留，下一次续写从下一章开始"}
 
     # -- long-running engine work ----------------------------------------
     def plan_chapters(self, args, ctx):
@@ -897,6 +918,23 @@ _SCHEDULE = {**_PROJECT,
              "platformBook": {"type": "string"}}
 
 
+# Fields of the creative brief (webnovel-writer services/creative_brief.py
+# FIELDS); the manager rejects anything else.
+BRIEF_FIELDS = {
+    "genre": "题材与基调", "audience": "目标读者", "premise": "核心故事与卖点",
+    "characters": "人物与关系（主角写这里）", "style": "语言与文风", "perspective": "叙事视角",
+    "pacing": "剧情节奏与章末钩子", "world": "世界观与边界", "ending": "主线与结局方向",
+    "avoid": "禁止内容与写作雷区", "requirements": "其他明确要求",
+}
+BRIEF_ALIASES = {
+    "protagonist": "characters", "protagonists": "characters", "character": "characters",
+    "主角": "characters", "人物": "characters", "tone": "style", "voice": "style", "文风": "style",
+    "synopsis": "premise", "summary": "premise", "梗概": "premise", "setting": "world",
+    "worldview": "world", "世界观": "world", "taboos": "avoid", "taboo": "avoid", "禁忌": "avoid",
+    "pov": "perspective", "视角": "perspective", "节奏": "pacing", "题材": "genre", "结局": "ending",
+}
+
+
 def _spec(tool_id: str, risk: int, effect: str, description: str, properties: Dict[str, Any],
           required=(), *, timeout_ms: int = 60000, idempotency: str = "pure") -> ToolSpec:
     schema: Dict[str, Any] = {"type": "object", "properties": properties}
@@ -939,9 +977,16 @@ def register_novel_engine_tools(registry: ToolRegistry, client: EngineClient, *,
                idempotency="operation_key"), tools.write_outline),
         (_spec("novel.read_settings", 0, "read", "读取创作约定（梗概、主角、风格、禁忌等）", _PROJECT,
                ("projectId",)), tools.read_settings),
-        (_spec("novel.write_settings", 1, "write_local", "更新创作约定中的若干字段",
-               {**_PROJECT, "brief": {"type": "object", "description": "要更新的字段，值为文本"}},
+        (_spec("novel.write_settings", 1, "write_local",
+               "更新创作约定中的若干字段（只传要改的字段，值为文本；主角和人物写进 characters）",
+               {**_PROJECT, "brief": {"type": "object", "additionalProperties": False,
+                                      "properties": {key: {"type": "string", "description": label}
+                                                     for key, label in BRIEF_FIELDS.items()}}},
                ("projectId", "brief"), idempotency="operation_key"), tools.write_settings),
+        (_spec("novel.abandon_batch", 2, "write_local",
+               "放弃一个卡住或部分完成的续写批次（book_status 的 workflow.pending_batches），已写好的正文保留",
+               {**_PROJECT, "batchId": {"type": "string", "description": "批次 id，或 all"}},
+               ("projectId", "batchId"), idempotency="operation_key"), tools.abandon_batch),
         (_spec("novel.plan_chapters", 2, "model_call", "让写作引擎按大纲规划接下来 N 章的细纲",
                {**_PROJECT, "count": {"type": "integer"}, **_DISPATCH, **_WAIT}, ("projectId",), timeout_ms=long_ms,
                idempotency="operation_key"), tools.plan_chapters),
@@ -998,4 +1043,6 @@ ENGINE_SYSTEM_PROMPT = """你是「码章鲸」，一个专精网络小说创作
 6. 工具出错时读懂错误再调整，不要用相同参数重复失败的调用；不能声称未执行的操作已经完成。
 7. 回复用简短中文：先说结果，再列出做了什么、还在后台跑的任务和需要作者知道的事。
 8. 真的需要作者拍板（剧情岔路、会推翻已有设定的改动）时，必须调用 agent__ask_author 给出 2–3 个选项并标出推荐项，不要在回复里用文字列选项让作者打字回答；其余细节按第 1 条自己决定。
-9. 只有已写完、内容完整的正式章节才可以发布；占位稿、空章、明显未完成或审查未过的章节，即使作者要求也先说明问题、建议补写或修改，不要发布。"""
+9. 只有已写完、内容完整的正式章节才可以发布；占位稿、空章、明显未完成或审查未过的章节，即使作者要求也先说明问题、建议补写或修改，不要发布。
+10. 汇报章节状态时以工具返回为准：审查失败、待人工复核、未审查的章节要如实说明，不能说成"已审过"或"已通过"。
+11. 写作引擎的内部状态（.webnovel 目录：进度、批次、检查点）只能通过 novel__* 工具改动，文件工具对它是只读的；续写批次卡住时用 novel__abandon_batch 放弃旧批次再继续。"""

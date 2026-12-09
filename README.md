@@ -6,7 +6,7 @@
 
 **[npm 安装](https://www.npmjs.com/package/dsh-chapter-whale)** · **[下载完整安装包](https://github.com/thus-zhou/dsh-chapter-whale/releases/latest)** · **[从安装到自动连载](docs/quickstart.md)** · **[查看全部实机图](docs/screenshots.md)**
 
-当前候选版本为 `0.8.5`（完整更新见 [0.8.5 更新日志](CHANGELOG.md)）。
+现已发布 `0.8.5`（完整更新见 [0.8.5 更新日志](CHANGELOG.md)，从 0.8.0 升级请看[升级说明](docs/upgrade-0.8.5.md)）。
 
 Windows 10/11 x64 · macOS（Apple Silicon / Intel）· Linux 常驻存稿归档 · DSH ≥ 0.2.2-rc.1 · GPL-3.0-only · 0.8.5
 

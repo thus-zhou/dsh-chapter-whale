@@ -225,6 +225,10 @@ class ProviderClient:
                         if str(chunk).startswith('[ERROR]'):raise RuntimeError(str(chunk))
                         emitted=emitted or bool(str(chunk or '').strip())
                         yield chunk
+                    if not emitted and getattr(client,'last_finish_reason',None)=='length':
+                        # Output budget spent (usually on thinking): the caller
+                        # owns that repair; another connection would pay again.
+                        self._remember(index,client);return
                     if not emitted:
                         from .failure_info import EmptyModelStream
                         raise EmptyModelStream('模型流未返回可见正文，尝试已配置且预算允许的备选')

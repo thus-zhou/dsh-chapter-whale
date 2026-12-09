@@ -378,6 +378,26 @@ class DestructiveEditTest(unittest.TestCase):
             self.assertTrue(restored["renumbered"])
             self.assertEqual(cv.read_version(project, 3)["text"], "第二章\n")
 
+    def test_delete_tail_rewinds_engine_progress_and_checkpoints(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = make_project(folder)
+            seed(project, 1, "第一章\n")
+            seed(project, 2, "第二章\n", title="第二章")
+            state = project / ".webnovel" / "state.json"
+            state.write_text(json.dumps({"current_chapter": 2, "progress": {"current_chapter": 2}}), encoding="utf-8")
+            checkpoints = project / ".webnovel" / "draft_checkpoints"
+            checkpoints.mkdir()
+            (checkpoints / "0002-abc.json").write_text("{}", encoding="utf-8")
+            (checkpoints / "0001-abc.json").write_text("{}", encoding="utf-8")
+            deleted = ce.delete_chapter(project, 2, expected_content_sha256=ce.chapter_state(project, 2)["sha256"])
+            self.assertEqual([], deleted["warnings"])
+            saved = json.loads(state.read_text(encoding="utf-8"))
+            self.assertEqual(1, saved["current_chapter"])
+            self.assertEqual(1, saved["progress"]["current_chapter"])
+            self.assertFalse((checkpoints / "0002-abc.json").exists())
+            self.assertTrue((checkpoints / "0001-abc.json").exists())
+            self.assertTrue((Path(deleted["archived_to"]) / "draft_checkpoints" / "0002-abc.json").is_file())
+
     def test_cannot_delete_middle_nonempty_chapter(self):
         with tempfile.TemporaryDirectory() as folder:
             project = make_project(folder)

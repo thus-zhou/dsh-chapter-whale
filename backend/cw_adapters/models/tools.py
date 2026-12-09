@@ -22,21 +22,32 @@ class LocalModelTester:
         )
         if not available:
             raise Invalid("requested provider/model is not available in this host")
+        # Thinking models spend their output budget on reasoning first, so a
+        # tiny budget comes back empty and reads as "model unavailable".  A
+        # reply, reasoning, or reported usage all prove the model answered.
         request = ModelRequest(binding=binding, messages=[
             {"role": "system", "content": "Connectivity test. Reply with OK only."},
             {"role": "user", "content": "ping"},
-        ], scene=scene, effort="low", max_output_tokens=16)
+        ], scene=scene, effort="low", max_output_tokens=1024)
         text = ""
+        reasoned = False
         usage = None
         for event in MeteredModel(self.model, self.ledger).stream(request, cancel):
             if event.type == "error":
                 raise CapabilityUnavailable(event.error or "model test failed")
             if event.type == "text_delta":
                 text += event.text or ""
+            elif event.type == "reasoning_delta":
+                reasoned = reasoned or bool(event.text)
             elif event.type == "usage":
                 usage = event.usage
-        return {"ok": True, "providerId": provider_id, "modelId": model_id,
-                "text": text, "usageKnown": usage is not None}
+        result = {"ok": True, "providerId": provider_id, "modelId": model_id,
+                  "text": text, "usageKnown": usage is not None}
+        if not text.strip():
+            result["note"] = ("模型已连通并作出响应，只是这次测试没有返回可见文字"
+                              "（思考模型常见），不代表模型不可用或模型名有误")
+            result["reasoningSeen"] = reasoned
+        return result
 
 
 def _list(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:

@@ -84,10 +84,16 @@ def bind_legacy(config, roles):
 
 def refresh_legacy(config):
     """Keep older entry points mapped to the same saved provider connection."""
+    # A binding still pointing at a retired free channel (0.8.0 and earlier)
+    # is left as it is: it fails clearly when used, and must not block saving
+    # the very provider the author is adding to replace it.
+    def live(binding):
+        provider=config.get('providers',{}).get(binding.get('provider_id'))
+        return not (isinstance(provider,dict) and provider.get('protocol') in RETIRED_PROTOCOLS)
     default=config.get('default_binding',{})
-    if default.get('provider_id') and default.get('model_id'):config.update(resolve(config,default))
+    if default.get('provider_id') and default.get('model_id') and live(default):config.update(resolve(config,default))
     for value in config.get('roles',{}).values():
-        if value.get('provider_id') and value.get('model_id'):value.update(resolve(config,value))
+        if value.get('provider_id') and value.get('model_id') and live(value):value.update(resolve(config,value))
 
 
 def resolve(config, binding):
