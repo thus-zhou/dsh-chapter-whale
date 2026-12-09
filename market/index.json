@@ -5,8 +5,8 @@
     "zh": "码章鲸 · 全自动小说写作与发布"
   },
   "description": {
-    "en": "Scheduled, unattended novel writing and Fanqie publishing, with configurable tasks and optional free-quota models and vendor logins.",
-    "zh": "自定义小说日更任务，按计划无人值守写作与番茄发布，接入部分免费模型并支持部分厂商账号登录。"
+    "en": "Conversational AI assistant for scheduled, unattended novel writing and Fanqie publishing, with configurable tasks and DSH or your own model providers.",
+    "zh": "对话式 AI 写作助手：自定义小说日更任务，按计划无人值守写作与番茄发布，使用 DSH 已登录模型或自有模型接口。"
   },
   "metadata": {
     "categories": {
@@ -52,8 +52,8 @@
         "zh": "码章鲸 · 全自动小说写作与番茄发布"
       },
       "description": {
-        "en": "Windows x64 & macOS (Apple Silicon / Intel) unattended novel writing and Fanqie publishing with configurable schedules, chapter counts and word targets, plus optional free-quota models and supported vendor logins.",
-        "zh": "Windows x64 与 macOS（Apple Silicon / Intel）全自动小说写作与番茄发布工作台：自定义更新时间、章数和篇幅，按任务无人值守执行，支持 DSH 已登录模型及多种独立渠道。"
+        "en": "Windows x64 & macOS (Apple Silicon / Intel) conversational novel-writing assistant: just say what you want, and it plans, writes, reviews, rewinds and schedules daily updates and Fanqie publishing, using DSH models or your own providers.",
+        "zh": "Windows x64 与 macOS（Apple Silicon / Intel）对话式小说写作助手：说出想法即可自动建书、写章、审稿、回退与安排日更和番茄发布，支持 DSH 已登录模型及自有模型接口。"
       },
       "icon": "https://raw.githubusercontent.com/thus-zhou/dsh-chapter-whale/main/icon.svg",
       "author": "thus-zhou",
@@ -78,8 +78,8 @@
       },
       "versions": [
         {
-          "version": "0.8.0",
-          "publishTimestamp": 1796530670,
+          "version": "0.8.5",
+          "publishTimestamp": 1796821029,
           "source": {
             "type": "npm",
             "registry": "https://registry.npmjs.org/"
