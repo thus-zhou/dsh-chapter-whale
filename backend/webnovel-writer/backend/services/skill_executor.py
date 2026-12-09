@@ -99,6 +99,11 @@ def enforce_claude_tool_policy(agent_or_skill_md: Path, tool_name: str) -> None:
         )
 
 
+
+# Output budgets for C calls that thinking models tend to exhaust (0.8.6 A/B).
+TARGETED_FIX_BUDGETS = (12000, 24000)
+TAIL_REPAIR_BUDGET = 4000
+
 class _EntityWriteJournal:
     """Record pre-write file states so entity writes roll back cleanly on failure."""
 
@@ -1276,7 +1281,9 @@ class SkillExecutor:
             appendix = await self.ai_service.chat(
                 [{"role": "user", "content": prompt}],
                 temperature=0.4,
-                max_tokens=380,
+                # 380 left nothing after thinking on DeepSeek V4.1 Flash (0.8.6 A/B);
+                # only the tokens actually used are billed.
+                max_tokens=TAIL_REPAIR_BUDGET,
             )
             appendix = self._safe_text(appendix).strip()
             if not appendix:
@@ -1746,13 +1753,16 @@ class SkillExecutor:
         # propagate immediately. Both calls are metered, and no partial edit is applied.
         # Thinking models (DeepSeek V4.1 Flash) spend thousands of tokens before
         # the JSON; 4000 came back empty in real runs.
-        for budget in (8000, 16000):
-            raw = await self.ai_service.chat(
-                [{"role": "user", "content": prompt}],
-                temperature=0.1, max_tokens=budget, response_format="json_object",
-            )
-            meta = getattr(self.ai_service, 'last_response_meta', {})
+        # The 0.8.6 A/B saw low-effort thinking spend 8-12k tokens on this
+        # prompt and return no content; the provider wrapper raises
+        # AIOutputError for empty content, so the call sits inside the retry.
+        for budget in TARGETED_FIX_BUDGETS:
             try:
+                raw = await self.ai_service.chat(
+                    [{"role": "user", "content": prompt}],
+                    temperature=0.1, max_tokens=budget, response_format="json_object",
+                )
+                meta = getattr(self.ai_service, 'last_response_meta', {})
                 if isinstance(meta, dict) and meta.get('finish_reason') == 'length':
                     raise AIOutputError(f'模型 C 定点修补达到输出 Token 上限（{budget}），未应用残缺补丁')
                 json_text = self._extract_json_object_text(raw)
@@ -1764,7 +1774,7 @@ class SkillExecutor:
                     raise AIOutputError('定点修补必须返回明确的edits数组，未把无效结果当作修订完成')
                 break
             except AIOutputError:
-                if budget == 16000:
+                if budget == TARGETED_FIX_BUDGETS[-1]:
                     raise
                 prompt += '\n上次输出截断或格式无效。直接输出完整 JSON 对象及 edits 数组；精简理由和修改范围，不重复整章。'
         edits = data['edits']

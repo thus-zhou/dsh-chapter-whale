@@ -147,3 +147,33 @@ class GateOverrideTests(unittest.TestCase):
         from integration.writer_runner import _gate_override
         review = {"success": False, "review_decision": "unknown"}
         self.assertIs(_gate_override(review), review)
+
+
+class TargetedFixEmptyRetryTests(unittest.TestCase):
+    """Empty content (thinking ate the budget) moves to the larger budget."""
+
+    def test_empty_first_budget_retries_with_larger_one(self):
+        import asyncio
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "webnovel-writer" / "backend"))
+        from services import skill_executor as se
+        from services.ai_service import AIOutputError
+
+        budgets = []
+
+        class Service:
+            last_response_meta = {"finish_reason": "stop"}
+
+            async def chat(self, messages, temperature=0.7, max_tokens=4000, response_format=None):
+                budgets.append(max_tokens)
+                if len(budgets) == 1:
+                    raise AIOutputError("provider returned empty content")
+                return '{"edits": []}'
+
+        executor = se.SkillExecutor.__new__(se.SkillExecutor)
+        executor.ai_service = Service()
+        executor._build_targeted_fix_patch_prompt = lambda chapter, content, suggestions: "prompt"
+        executor._apply_targeted_fix_edits = lambda content, edits: (content, {})
+        updated, report = asyncio.run(executor._run_targeted_fix_edit_pass(1, "正文", "意见"))
+        self.assertEqual(updated, "正文")
+        self.assertEqual(budgets, list(se.TARGETED_FIX_BUDGETS))
