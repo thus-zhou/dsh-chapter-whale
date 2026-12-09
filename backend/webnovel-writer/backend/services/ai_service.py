@@ -209,6 +209,45 @@ class AIService:
             return False
         return host in {'127.0.0.1', 'localhost', '::1'}
 
+    # Thinking tokens count against max_tokens on DeepSeek/GLM-style APIs. A
+    # role that asked for N visible tokens gets extra room for its thinking
+    # level, so a high-effort review is not cut off before it writes anything.
+    THINKING_HEADROOM = {'minimal': 2000, 'low': 4000, 'medium': 8000, 'high': 12000, 'xhigh': 20000, 'max': 24000}
+    HEADROOM_CAP = 32000
+
+    @classmethod
+    def thinking_headroom(cls, options):
+        if not isinstance(options, dict) or not options:
+            return 0
+        thinking = options.get('thinking')
+        if isinstance(thinking, dict) and thinking.get('type') == 'disabled':
+            return 0
+        if options.get('enable_thinking') is False:
+            return 0
+        if isinstance(options.get('thinking_budget'), int):
+            return options['thinking_budget']
+        reasoning = options.get('reasoning')
+        if isinstance(reasoning, dict):
+            if reasoning.get('enabled') is False:
+                return 0
+            level = reasoning.get('effort')
+        else:
+            level = options.get('reasoning_effort')
+        if level in (None, 'none'):
+            return cls.THINKING_HEADROOM['high'] if isinstance(thinking, dict) else 0
+        return cls.THINKING_HEADROOM.get(level, cls.THINKING_HEADROOM['high'])
+
+    def _apply_headroom(self, payload, options):
+        """Raise payload max_tokens by the thinking headroom, never above the cap
+        unless the caller already asked for more."""
+        requested = payload.get('max_tokens')
+        if self.provider_managed_tokens or not isinstance(requested, int):
+            return payload
+        extra = self.thinking_headroom(options)
+        if extra:
+            payload['max_tokens'] = max(requested, min(requested + extra, self.HEADROOM_CAP))
+        return payload
+
     def _reasoning_options(self, effort=None):
         # User settings take precedence over automatic stage recommendations;
         # an explicit Agent request effort is scoped to this invocation only.
@@ -283,7 +322,9 @@ class AIService:
             **({} if self.provider_managed_tokens else {"max_tokens": max_tokens}),
             "stream": False
         }
-        payload.update(self._reasoning_options())
+        options = self._reasoning_options()
+        payload.update(options)
+        self._apply_headroom(payload, options)
 
         # 添加 response_format 参数（强制 JSON 输出）
         if response_format in {"json", "json_object"}:
@@ -416,7 +457,9 @@ class AIService:
             "tools": tools,
             "tool_choice": "auto",
         }
-        payload.update(self._reasoning_options(effort))
+        options = self._reasoning_options(effort)
+        payload.update(options)
+        self._apply_headroom(payload, options)
 
         self._debug(f"AI Tools Request (Model: {self.model}, tools={len(tools)})")
 
@@ -558,7 +601,9 @@ class AIService:
                 **({} if self.provider_managed_tokens else {"max_tokens": max_tokens}),
                 "stream": True
             }
-            payload.update(self._reasoning_options())
+            options = self._reasoning_options()
+            payload.update(options)
+            self._apply_headroom(payload, options)
             if request_usage:
                 payload["stream_options"] = {"include_usage":True}
             meter = costs.Attempt(self.base_url,self.model,payload,attempt+1,secret=self.api_key)

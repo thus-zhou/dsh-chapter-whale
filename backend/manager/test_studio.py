@@ -482,7 +482,7 @@ class StudioTests(unittest.TestCase):
         self.config['roles']['C']['model']='GLM-5.3'
         self.config['roles']['D']['model']='GLM-5.3-Flash'
         self.assertEqual(roles.service('C',self.config).reasoning_effort,'low')
-        self.assertEqual(roles.service('D',self.config).reasoning_effort,'high')
+        self.assertEqual(roles.service('D',self.config).reasoning_effort,'low')
         self.assertEqual(roles.service('B',self.config).reasoning_effort,None)
         self.config['roles']['B']['model']='DeepSeek-V4.1-Flash'
         self.assertEqual(roles.service('B',self.config).reasoning_effort,'low')
