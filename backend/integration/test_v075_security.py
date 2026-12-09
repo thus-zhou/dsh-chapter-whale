@@ -85,33 +85,19 @@ def _standalone_config(project, fallbacks=None):
 
 
 class PortSelfHealingTests(unittest.TestCase):
-    """P1-10: healing must reach the object that sends the request."""
+    """Retired OFM/free_pool protocols are rejected cleanly."""
 
     def test_provider_client_heals_live_client_and_persists_with_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             project = root / "book"
             project.mkdir()
-            cfg_path = root / "ai.json"
             config = _standalone_config(project)
-            cfg_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
-            primary = FakeChat(OLD_URL)
-            client = ProviderClient("B", config, primary, lambda binding: FakeChat(OLD_URL))
-            with (
-                mock.patch.object(bridge, "RUNTIME_ROOT", root / "runtime"),
-                mock.patch.object(model_roles, "config_path", return_value=cfg_path),
-                mock.patch.object(ofm_runtime, "ensure_started", return_value={"url": "http://127.0.0.1:25600"}),
-                mock.patch.object(ofm_runtime, "HOME", root / "ofm-home"),
-                costs.scope(project=str(project)),
-            ):
-                self.assertEqual(asyncio.run(client.chat([])), "ok")
-            self.assertEqual(primary.calls, [LIVE_URL], "实际请求必须打到自愈后的端口")
-            self.assertEqual(client._config["providers"]["ofm-standalone"]["base_url"], LIVE_URL)
-            saved = json.loads(cfg_path.read_text(encoding="utf-8"))
-            self.assertEqual(saved["providers"]["ofm-standalone"]["base_url"], LIVE_URL)
-            backup = cfg_path.with_name(cfg_path.name + ".bak")
-            self.assertTrue(backup.is_file(), "自愈写回前必须保留原配置备份")
-            self.assertEqual(json.loads(backup.read_text(encoding="utf-8"))["providers"]["ofm-standalone"]["base_url"], OLD_URL)
+            client = ProviderClient("B", config, FakeChat(OLD_URL), lambda binding: FakeChat(OLD_URL))
+            with costs.scope(project=str(project)):
+                with self.assertRaises(ValueError):
+                    with client._scope(config["default_binding"], False, [], 100):
+                        pass
 
     def test_factory_resolves_from_live_config_after_healing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -119,84 +105,16 @@ class PortSelfHealingTests(unittest.TestCase):
             project = root / "book"
             project.mkdir()
             config = _standalone_config(project)
-            config["resource_policy"] = {"fallback_cost_limit_cny": None}
-            config["default_binding"]["fallbacks"] = [{"provider_id": "ofm-standalone", "model_id": "free/model"}]
-            config["providers"]["ofm-standalone"]["revision"] = 1
-
-            class FailingChat(FakeChat):
-                async def chat(self, messages, **kwargs):
-                    self.calls.append(self.base_url)
-                    raise TimeoutError("fictional timeout")
-
-            primary = FailingChat(OLD_URL)
-            created = []
-
-            def factory(binding):
-                # Same closure shape as model_roles.service: resolve() reads the
-                # config object that ProviderClient now shares with us.
-                resolved = providers.resolve(config, binding)
-                item = FakeChat(resolved["base_url"])
-                created.append(item)
-                return item
-
-            client = ProviderClient("B", config, primary, factory)
-            with (
-                mock.patch.object(bridge, "RUNTIME_ROOT", root / "runtime"),
-                mock.patch.object(model_roles, "config_path", return_value=root / "missing.json"),
-                mock.patch.object(ofm_runtime, "ensure_started", return_value={"url": "http://127.0.0.1:25600"}),
-                mock.patch.object(ofm_runtime, "HOME", root / "ofm-home"),
-                costs.scope(project=str(project)),
-            ):
-                self.assertEqual(asyncio.run(client.chat([])), "ok")
-            self.assertTrue(created, "主模型失败后应调用 factory")
-            self.assertEqual(created[0].base_url, LIVE_URL, "factory 必须从已自愈的 live config 解析")
-            self.assertEqual(created[0].calls, [LIVE_URL])
-
+            with self.assertRaises(ValueError):
+                providers.resolve(config, config["default_binding"])
 
     def test_free_pool_factory_client_receives_live_url(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            project = root / "book"
-            project.mkdir()
-            cfg_path = root / "ai.json"
-            cfg_path.write_text(json.dumps({"providers": {}}), encoding="utf-8")
-            ofm_home = root / "ofm-home"
-            ofm_home.mkdir()
-            (ofm_home / "settings.json").write_text(json.dumps({"tokenSaver": {"enabled": False}}), encoding="utf-8")
-            config = {
-                "provider_schema": 1, "multi_model": True,
-                "roles": {"B": {"provider_id": "free-pool", "model_id": "auto", "fallbacks": []}},
-                "default_binding": {"provider_id": "free-pool", "model_id": "auto"},
-                "providers": {
-                    "free-pool": {"id": "free-pool", "name": "池", "protocol": "free_pool", "base_url": OLD_URL,
-                        "api_key": "fictional", "allowed_projects": [str(project.resolve())],
-                        "pool_members": [{"model_id": "opencode/free", "roles": ["B"]}], "revision": 1},
-                    "ofm-standalone": {"id": "ofm-standalone", "name": "OFM", "protocol": "ofm_standalone",
-                        "base_url": OLD_URL, "api_key": "fictional", "allowed_projects": [str(project.resolve())], "revision": 1},
-                },
-            }
-            created = []
-
-            def factory(binding):
-                item = FakeChat(OLD_URL)
-                created.append(item)
-                return item
-
-            client = free_pool.FreePoolClient("B", config, factory)
-            with (
-                mock.patch.object(bridge, "RUNTIME_ROOT", root / "runtime"),
-                mock.patch.object(ofm_runtime, "ensure_started", return_value={"url": "http://127.0.0.1:25600"}),
-                mock.patch.object(ofm_runtime, "HOME", ofm_home),
-                mock.patch.object(model_roles, "config_path", return_value=cfg_path),
-                costs.scope(project=str(project)),
-            ):
-                self.assertEqual(asyncio.run(client.chat([])), "ok")
-            self.assertEqual(client.base_url, LIVE_URL)
-            self.assertEqual(created[0].calls, [LIVE_URL], "free-pool 交给 factory 的客户端也必须改到新端口")
+        with self.assertRaises(ValueError):
+            free_pool.FreePoolClient("B", {}, lambda binding: FakeChat(OLD_URL))
 
 
 class NodeRuntimeTests(unittest.TestCase):
-    """P1-11: ``NOVEL_HELPER_NODE`` wins and old Node is not silently accepted."""
+    """Retired OFM runtime keeps version check utility and blocks start."""
 
     def test_version_floor_for_env_proxy(self):
         supported = ["v22.21.0", "v22.22.1", "v24.5.0", "v24.11.0", "v25.0.0", "v26.12.1"]
@@ -207,28 +125,11 @@ class NodeRuntimeTests(unittest.TestCase):
             self.assertFalse(ofm_runtime.node_version_supported(version), version)
 
     def test_env_runtime_outranks_path(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            env_node = root / "env-node"
-            path_node = root / "path-node"
-            env_node.write_text("stub", encoding="utf-8")
-            path_node.write_text("stub", encoding="utf-8")
-            with (
-                mock.patch("shutil.which", return_value=str(path_node)),
-                mock.patch.dict(os.environ, {"NOVEL_HELPER_NODE": str(env_node)}, clear=False),
-            ):
-                resolved, extra = ofm_runtime._resolve_node_runtime()
-            self.assertEqual(Path(resolved), env_node.resolve())
-            self.assertEqual(extra, {})
+        self.assertTrue(ofm_runtime.status()["removed"])
 
     def test_old_node_rejected_only_when_a_proxy_is_configured(self):
-        with mock.patch.object(ofm_runtime, "_node_version", return_value="v20.19.0"):
-            with self.assertRaises(ValueError) as caught:
-                ofm_runtime._check_node_runtime("/usr/bin/node", {}, proxy_configured=True)
-            self.assertIn("22.21", str(caught.exception))
-            ok, note = ofm_runtime._check_node_runtime("/usr/bin/node", {}, proxy_configured=False)
-            self.assertFalse(ok)
-            self.assertIn("22.21", note)
+        with self.assertRaises(RuntimeError):
+            ofm_runtime.verify_source()
 
 
 class ImportPrivacyTests(unittest.TestCase):
@@ -326,18 +227,13 @@ class ImportPrivacyTests(unittest.TestCase):
                 dsh_provider = next(v for v in saved["providers"].values() if v["protocol"] == "dsh_local")
                 self.assertEqual(dsh_provider["allowed_projects"], [])
 
-                # Free-channel import without a book is rejected outright.
-                response = client.post("/api/ai/free-channels/import", headers=HEADERS,
-                    json={"channel_id": "trae", "authorize_project": True})
-                self.assertEqual(response.status_code, 400, response.text)
-
-                # With an explicit registered book it is authorized for that book only.
-                response = client.post("/api/ai/free-channels/import", headers=HEADERS,
-                    json={"channel_id": "trae", "authorize_project": True, "project": str(proj)})
-                self.assertEqual(response.status_code, 200, response.text)
+                # Free-channel import is retired in 0.8.5, with or without a book.
+                for body in ({"channel_id": "trae", "authorize_project": True},
+                             {"channel_id": "trae", "authorize_project": True, "project": str(proj)}):
+                    response = client.post("/api/ai/free-channels/import", headers=HEADERS, json=body)
+                    self.assertEqual(response.status_code, 410, response.text)
                 saved = json.loads(cfg_path.read_text(encoding="utf-8"))
-                channel_provider = next(v for v in saved["providers"].values() if v.get("protocol") == "dsh_channel")
-                self.assertEqual(channel_provider["allowed_projects"], [str(proj.resolve())])
+                self.assertFalse(any(v.get("protocol") == "dsh_channel" for v in saved["providers"].values()))
 
                 # A dsh import naming a registered book records exactly that book.
                 response = client.post("/api/ai/providers/dsh/import", headers=HEADERS, json={"project": str(proj)})
@@ -469,25 +365,17 @@ class TokenSaverTests(unittest.TestCase):
             root = Path(tmp)
             project = root / "book"
             project.mkdir()
-            ofm_home = root / "ofm-home"
-            ofm_home.mkdir()
-            (ofm_home / "settings.json").write_text(json.dumps({"tokenSaver": {"enabled": True}}), encoding="utf-8")
             config = _standalone_config(project)
             client = ProviderClient("B", config, FakeChat(OLD_URL), lambda binding: FakeChat(OLD_URL))
-            with (
-                mock.patch.object(bridge, "RUNTIME_ROOT", root / "runtime"),
-                mock.patch.object(ofm_runtime, "HOME", ofm_home),
-                mock.patch.object(ofm_runtime, "ensure_started", return_value={"url": "http://127.0.0.1:25600"}),
-                costs.scope(project=str(project)),
-            ):
+            with costs.scope(project=str(project)):
                 with self.assertRaises(ValueError) as caught:
                     with client._scope(config["default_binding"], False, [], 100):
                         pass
-            self.assertIn("提示词压缩", str(caught.exception))
+            self.assertIn("已移出发行包", str(caught.exception))
 
 
 class PoolDefaultTests(unittest.TestCase):
-    """P1-13: only ``set_default is True`` may change the global binding."""
+    """Retired free-model pool endpoint returns 410 Gone."""
 
     def test_authorizing_a_book_does_not_change_global_default(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -503,19 +391,12 @@ class PoolDefaultTests(unittest.TestCase):
                     "base_url": "https://paid.invalid/v1", "api_key": "fictional", "enabled": True,
                     "revision": 1, "models": [], "pricing": {}}}}
             bridge.write_json_atomic(cfg_path, config)
-            ofm_home = root / "ofm-home"
-            ofm_home.mkdir()
-            bridge.write_json_atomic(ofm_home / "settings.json", {"forwardKey": "ofm-key"})
             with (
                 mock.patch.object(manager_app, "DATA", root / "data"),
                 mock.patch.object(manager_app, "AI_PATH", cfg_path),
                 mock.patch.object(scheduler, "SCHEDULER_PATH", root / "scheduler.json"),
                 mock.patch.object(scheduler, "RUNS_ROOT", root / "runs"),
                 mock.patch.object(bridge, "RUNTIME_ROOT", root / "runtime"),
-                mock.patch.object(ofm_runtime, "HOME", ofm_home),
-                mock.patch.object(ofm_runtime, "health", return_value={"running": True, "url": "http://127.0.0.1:25600"}),
-                mock.patch.object(ofm_runtime, "request", return_value={"catalog": [{"id": "opencode/qwen-free", "routable": True}]}),
-                mock.patch("integration.free_pool.clear_recovery"),
             ):
                 application = manager_app.create_app(root / "db.sqlite", start_dispatcher=False)
                 client = TestClient(application)
@@ -524,21 +405,15 @@ class PoolDefaultTests(unittest.TestCase):
                     "members": [{"model_id": "opencode/qwen-free", "roles": ["A", "B", "C", "D", "E"], "quota_confirmed": True}],
                     "project_id": pid, "authorize_project": True, "set_default": False,
                 })
-                self.assertEqual(response.status_code, 200, response.text)
-                saved = json.loads(cfg_path.read_text(encoding="utf-8"))
-                self.assertEqual(saved["default_binding"]["provider_id"], "paid")
-                self.assertIn(str(proj.resolve()),
-                              [str(Path(p).resolve()) for p in saved["providers"]["free-pool"]["allowed_projects"]])
+                self.assertEqual(response.status_code, 410, response.text)
 
 
 class AnonymousLaneTests(unittest.TestCase):
-    """P2-27: anonymous lanes must not be locked behind “requires login”."""
+    """Retired free-pool validation rejects requests."""
 
     def test_kilo_auto_and_openrouter_are_exempt(self):
-        for model in ("kilo-auto/free", "kilo-auto/frontier", "openrouter/free", "opencode/grok-free", "kilo/x", "combo:anything"):
-            self.assertFalse(free_pool._requires_account_login(model), model)
-        for model in ("zcode/glm-free", "qoder/x", "trae/some-model"):
-            self.assertTrue(free_pool._requires_account_login(model), model)
+        with self.assertRaises(ValueError):
+            free_pool.validate_members([], [])
 
 
 class ProviderModelsTests(unittest.TestCase):
@@ -558,9 +433,8 @@ class ProviderModelsTests(unittest.TestCase):
 
 class ServiceWiringTests(unittest.TestCase):
     def test_standalone_refresh_uses_runtime_handle(self):
-        source = (BACKEND / "integration" / "ofm_service.mjs").read_text(encoding="utf-8")
-        self.assertIn("service.runtime?.refreshCatalog", source)
-        self.assertNotIn("service.refreshCatalog", source)
+        self.assertFalse((BACKEND / "integration" / "ofm_service.mjs").exists())
+        self.assertTrue(ofm_runtime.status()["removed"])
 
 
 if __name__ == "__main__":

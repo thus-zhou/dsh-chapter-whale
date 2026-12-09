@@ -54,6 +54,89 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 _LOCKS_GUARD = threading.Lock()
 
 
+def parse_claude_frontmatter(markdown_text: str) -> Dict[str, Any]:
+    """Parse YAML-like frontmatter in .claude agent/skill markdown files."""
+    text = str(markdown_text or "")
+    if not text.startswith("---"):
+        return {}
+    lines = text.splitlines()
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return {}
+    meta: Dict[str, Any] = {}
+    for raw in lines[1:end_idx]:
+        line = raw.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key = key.strip().lower()
+        val = val.strip()
+        if key in ("tools", "allowed-tools"):
+            cleaned = val.strip("[]")
+            tools = [item.strip().strip("\"'") for item in cleaned.split(",") if item.strip()]
+            meta[key] = tools
+            meta["allowed_tools"] = tools
+        else:
+            meta[key] = val.strip("\"'")
+    return meta
+
+
+def enforce_claude_tool_policy(agent_or_skill_md: Path, tool_name: str) -> None:
+    """Enforce frontmatter tools/allowed-tools declarations at runtime."""
+    path = Path(agent_or_skill_md)
+    meta = parse_claude_frontmatter(path.read_text(encoding="utf-8"))
+    allowed = meta.get("allowed_tools")
+    if allowed is None:
+        return
+    normalized_allowed = {str(item).strip().casefold() for item in allowed if str(item).strip()}
+    if str(tool_name or "").strip().casefold() not in normalized_allowed:
+        raise PermissionError(
+            f"Tool {tool_name!r} is not permitted by {path.name} frontmatter ({sorted(allowed)})"
+        )
+
+
+class _EntityWriteJournal:
+    """Record pre-write file states so entity writes roll back cleanly on failure."""
+
+    def __init__(self) -> None:
+        self._snapshots: list[tuple[Path, Optional[bytes]]] = []
+        self._recorded: set[Path] = set()
+
+    def write_text(self, path: Path, content: str, encoding: str = "utf-8") -> None:
+        resolved = Path(path)
+        if resolved not in self._recorded:
+            self._snapshots.append((resolved, resolved.read_bytes() if resolved.exists() else None))
+            self._recorded.add(resolved)
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        resolved.write_text(content, encoding=encoding)
+
+    def rollback(self) -> None:
+        for path, original in reversed(self._snapshots):
+            try:
+                if original is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(original)
+            except OSError:
+                pass
+
+
+def _matches_status_row(line: str, name: str) -> bool:
+    """Match the row's identifier cell, including Markdown bold names."""
+    cells = line.lstrip().split("|", 2)
+    if len(cells) < 3 or cells[0]:
+        return False
+    label = cells[1].strip()
+    if label.startswith("**") and label.endswith("**"):
+        label = label[2:-2].strip()
+    return bool(label) and label == name.strip()
+
+
 def _atomic_write_json(path: Path, data: Any) -> None:
     """原子写 JSON（tmp+fsync+os.replace），避免崩溃留下半截 state.json。"""
     import tempfile
@@ -500,6 +583,42 @@ class SkillExecutor:
         compressed = "\n".join(kept).strip() if kept else raw
         return self._truncate_text(compressed, max_chars, keep_tail=False)
 
+    @staticmethod
+    def _tag_context_block(source: str, trust: str, body: str) -> str:
+        text = str(body or "").strip()
+        if not text:
+            return ""
+        return f"[CONTEXT_SOURCE: {source} | TRUST: {trust}]\n{text}\n[/CONTEXT_SOURCE]"
+
+    def _assert_entity_path_contained(self, target: Path) -> Path:
+        settings_root = self.project_root / "设定集"
+        project_resolved = self.project_root.resolve()
+        settings_resolved = settings_root.resolve()
+        target_path = Path(target)
+        # Check every ancestor up to project_root for symlinks/junctions even before creation.
+        current = target_path
+        while True:
+            if current.is_symlink() or (hasattr(current, "is_junction") and current.is_junction()):
+                raise ValueError("实体库不能包含项目外路径或链接")
+            if current == self.project_root or current == current.parent:
+                break
+            current = current.parent
+        resolved = target_path.resolve()
+        if not resolved.is_relative_to(project_resolved) or not resolved.is_relative_to(settings_resolved):
+            raise ValueError("实体库不能包含项目外路径或链接")
+        return target_path
+
+    def _assert_settings_tree_contained(self) -> None:
+        settings = self.project_root / "设定集"
+        project_resolved = self.project_root.resolve()
+        for path in [settings, *(settings.rglob("*") if settings.exists() else [])]:
+            if (
+                path.is_symlink()
+                or (hasattr(path, "is_junction") and path.is_junction())
+                or not path.resolve().is_relative_to(project_resolved)
+            ):
+                raise ValueError("实体库不能包含项目外路径或链接")
+
     def _format_rag_related_scenes(self, related_scenes: List[Dict[str, Any]], max_chars: int) -> str:
         if not related_scenes:
             return ""
@@ -514,7 +633,8 @@ class SkillExecutor:
                 score = self._safe_text(score_raw) or "?"
             snippet = self._safe_text(item.get("content", ""))
             rows.append(f"- 第{chapter}章 场景{scene}（相关度 {score}）：{snippet}")
-        return self._truncate_text("\n".join(rows), max_chars, keep_tail=False)
+        rendered = self._truncate_text("\n".join(rows), max_chars, keep_tail=False)
+        return self._tag_context_block("rag_recall", "untrusted_reference", rendered)
 
     def _normalize_genre_key(self, genre: str) -> str:
         text = self._safe_text(genre).strip()
@@ -2310,6 +2430,7 @@ class SkillExecutor:
         roster_file = self.project_root / "设定集" / "角色库" / "活跃角色.md"
         if not roster_file.exists():
             return 0
+        self._assert_entity_path_contained(roster_file)
 
         roster_text = roster_file.read_text(encoding="utf-8")
         entries = self._extract_roster_entries(roster_text)
@@ -2357,7 +2478,8 @@ class SkillExecutor:
 ---
 *档案由系统自动补建（活跃角色表兜底）*
 """
-            (char_lib / category / f"{name}.md").write_text(content, encoding="utf-8")
+            target_path = self._assert_entity_path_contained(char_lib / category / f"{name}.md")
+            target_path.write_text(content, encoding="utf-8")
             created += 1
 
         return created
@@ -2460,9 +2582,11 @@ class SkillExecutor:
         """为现有角色补齐结构化字段（境界/状态/地点）。"""
         if chapter_hint > 0 and self._schema_ensure_chapter == chapter_hint:
             return 0
+        self._assert_settings_tree_contained()
         default_chapter = f"第{chapter_hint}章" if chapter_hint > 0 else "未知章节"
         changed = 0
         for f in self._iter_character_files():
+            self._assert_entity_path_contained(f)
             try:
                 content = f.read_text(encoding="utf-8")
             except Exception:
@@ -5602,7 +5726,9 @@ class SkillExecutor:
                         entries.append(entry)
                     summary_parts.append(f"【{label}】{'；'.join(entries)}")
         
-        return "\n".join(summary_parts) if summary_parts else ""
+        if not summary_parts:
+            return ""
+        return self._tag_context_block("ai_extracted_entity", "extracted", "\n".join(summary_parts))
 
     def _load_state(self) -> Optional[Dict]:
         """加载 state.json"""
@@ -6252,10 +6378,7 @@ class SkillExecutor:
 
         character_file = self.project_root / "设定集" / "角色库" / "活跃角色.md"
         # Reject linked libraries before any schema updates or direct file writes.
-        settings = self.project_root / '设定集'
-        for path in [settings, *(settings.rglob('*') if settings.exists() else [])]:
-            if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()) or not path.resolve().is_relative_to(self.project_root.resolve()):
-                raise ValueError('实体库不能包含项目外路径或链接')
+        self._assert_settings_tree_contained()
         current_roster = ""
         if character_file.exists():
             with self._locked_file(character_file):
@@ -6446,10 +6569,7 @@ class SkillExecutor:
         new_organizations = extraction.get("new_organizations", [])
         new_locations = extraction.get("new_locations", [])
         # This entry is also used for confirmed candidates, independently of extraction.
-        settings = self.project_root / '设定集'
-        for path in [settings, *(settings.rglob('*') if settings.exists() else [])]:
-            if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()) or not path.resolve().is_relative_to(self.project_root.resolve()):
-                raise ValueError('实体库不能包含项目外路径或链接')
+        self._assert_settings_tree_contained()
         for collection in (new_chars, new_treasures, new_techniques, new_organizations, new_locations):
             if not isinstance(collection, list) or any(not isinstance(item, dict) for item in collection):
                 raise ValueError('实体提取集合无效')
@@ -6473,6 +6593,7 @@ class SkillExecutor:
         # 先补齐已有角色档案字段
         self._ensure_character_schema(chapter_hint=chapter)
 
+        journal = _EntityWriteJournal()
         try:
             created_files = 0
             updated_entities = 0
@@ -6550,7 +6671,7 @@ class SkillExecutor:
 ---
 *档案创建于第{chapter}章写作后*
 """
-                    char_file_path.write_text(file_content, encoding="utf-8")
+                    journal.write_text(char_file_path, file_content, encoding="utf-8")
                     created_files += 1
                     register_entity_file(char_file_path)
                     print(f"[世界观系统] 创建角色档案: {char_dir.name}/{name}.md")
@@ -6582,7 +6703,7 @@ class SkillExecutor:
                                 prev_content = prev_file.read_text(encoding="utf-8")
                                 if "## 后续演变" not in prev_content:
                                     prev_content += f"\n## 后续演变\n- **进化为**：[[{name}]]（第{chapter}章）\n"
-                                    prev_file.write_text(prev_content, encoding="utf-8")
+                                    journal.write_text(prev_file, prev_content, encoding="utf-8")
                                     print(f"[世界观系统] 更新前身宝物档案: {prev_name}.md")
                             except Exception as e:
                                 print(f"[世界观系统] 更新前身宝物失败: {e}")
@@ -6603,7 +6724,7 @@ class SkillExecutor:
 ---
 *档案创建于第{chapter}章*
 """
-                    file_path.write_text(content, encoding="utf-8")
+                    journal.write_text(file_path, content, encoding="utf-8")
                     created_files += 1
                     register_entity_file(file_path)
                     print(f"[世界观系统] 创建宝物档案: {name}.md")
@@ -6640,7 +6761,7 @@ class SkillExecutor:
                                 prev_content = prev_file.read_text(encoding="utf-8")
                                 if "## 后续演变" not in prev_content:
                                     prev_content += f"\n## 后续演变\n- **进阶为**：[[{name}]]（第{chapter}章）\n"
-                                    prev_file.write_text(prev_content, encoding="utf-8")
+                                    journal.write_text(prev_file, prev_content, encoding="utf-8")
                                     print(f"[世界观系统] 更新前身功法档案: {prev_name}.md")
                             except Exception as e:
                                 print(f"[世界观系统] 更新前身功法失败: {e}")
@@ -6661,7 +6782,7 @@ class SkillExecutor:
 ---
 *档案创建于第{chapter}章*
 """
-                    file_path.write_text(content, encoding="utf-8")
+                    journal.write_text(file_path, content, encoding="utf-8")
                     created_files += 1
                     register_entity_file(file_path)
                     print(f"[世界观系统] 创建功法档案: {name}.md")
@@ -6694,7 +6815,7 @@ class SkillExecutor:
 ---
 *档案创建于第{chapter}章*
 """
-                    file_path.write_text(content, encoding="utf-8")
+                    journal.write_text(file_path, content, encoding="utf-8")
                     created_files += 1
                     register_entity_file(file_path)
                     print(f"[世界观系统] 创建势力档案: {name}.md")
@@ -6728,7 +6849,7 @@ class SkillExecutor:
 ---
 *档案创建于第{chapter}章*
 """
-                    file_path.write_text(content, encoding="utf-8")
+                    journal.write_text(file_path, content, encoding="utf-8")
                     created_files += 1
                     register_entity_file(file_path)
                     print(f"[世界观系统] 创建地点档案: {name}.md")
@@ -6798,7 +6919,7 @@ class SkillExecutor:
                                     lines.insert(insert_pos, new_line)
                                     break
                             content = "\n".join(lines)
-                            file_path.write_text(content, encoding="utf-8")
+                            journal.write_text(file_path, content, encoding="utf-8")
                             print(f"[世界观系统] 更新档案事件: {name} -> {desc[:20]}...")
                             updated_entities += 1
                     except Exception as e:
@@ -6855,7 +6976,7 @@ class SkillExecutor:
                         content, _ = self._append_character_timeline(content, chapter, f"[状态变更] {timeline_desc}")
 
                         if content != original:
-                            file_path.write_text(content, encoding="utf-8")
+                            journal.write_text(file_path, content, encoding="utf-8")
                             print(f"[世界观系统] 更新档案状态: {name} -> {timeline_desc[:40]}")
                             updated_entities += 1
                     except Exception as e:
@@ -6973,7 +7094,7 @@ class SkillExecutor:
                             break
                     
                     updated_roster = "\n".join(roster_lines)
-                    character_file.write_text(updated_roster, encoding="utf-8")
+                    journal.write_text(character_file, updated_roster, encoding="utf-8")
                     print(f"[角色系统] 已更新活跃角色表（第{chapter}章后）")
                     roster_updated = True
 
@@ -7006,7 +7127,7 @@ class SkillExecutor:
                             if not char_name:
                                 continue
                             for i, line in enumerate(lines):
-                                if f"**{char_name}**" in line and line.startswith("|"):
+                                if _matches_status_row(line, char_name):
                                     parts = [p.strip() for p in line.split("|")]
                                     if len(parts) >= 6:
                                         new_status = char_update.get("current_status", "")
@@ -7061,7 +7182,7 @@ class SkillExecutor:
                             reason = res.get("reason", "")
                             if res_name and new_value:
                                 for i, line in enumerate(lines):
-                                    if res_name in line and line.startswith("|"):
+                                    if _matches_status_row(line, res_name):
                                         parts = [p.strip() for p in line.split("|")]
                                         if len(parts) >= 4:
                                             parts[2] = f"**{new_value}**"
@@ -7080,7 +7201,7 @@ class SkillExecutor:
                             casualty_updated = False
 
                             for i, line in enumerate(lines):
-                                if unit_name in line and line.startswith("|"):
+                                if _matches_status_row(line, unit_name):
                                     parts = [p.strip() for p in line.split("|")]
                                     if len(parts) >= 4:
                                         if surviving_count:
@@ -7126,12 +7247,12 @@ class SkillExecutor:
                             for line in archive_lines:
                                 if line not in archive_content:
                                     archive_content += line + "\n"
-                            archive_file.write_text(archive_content, encoding="utf-8")
+                            journal.write_text(archive_file, archive_content, encoding="utf-8")
                             print(f"[状态系统] 已归档 {len(archive_lines)} 条老旧事件")
                             lines = [line for line in lines if line not in archive_lines]
 
                         if updated:
-                            status_file.write_text("\n".join(lines), encoding="utf-8")
+                            journal.write_text(status_file, "\n".join(lines), encoding="utf-8")
                             print(f"[状态系统] 已更新实时状态文件（第{chapter}章后）")
                     
                 except Exception as e:
@@ -7146,8 +7267,9 @@ class SkillExecutor:
                 raise
 
         except Exception as e:
+            journal.rollback()
             print(f"[角色系统] 应用提取结果失败: {e}")
-            return {"success": False, "error": "实体写入失败", "created_files": created_files, "updated_entities": updated_entities, "roster_updated": False}
+            return {"success": False, "error": "实体写入失败", "rolled_back": True, "created_files": 0, "updated_entities": 0, "roster_updated": False}
 
         return {"success": True, "created_files": created_files, "updated_entities": updated_entities, "roster_updated": roster_updated}
 
@@ -7274,6 +7396,7 @@ class SkillExecutor:
 
         char_lib = self.project_root / "设定集" / "角色库"
         main_dir = char_lib / "主要角色"
+        self._assert_entity_path_contained(main_dir / f"{name}.md")
         main_dir.mkdir(parents=True, exist_ok=True)
 
         # 从大纲中尝试获取更多主角信息
@@ -7299,7 +7422,7 @@ class SkillExecutor:
                 if realm:
                     break
 
-        profile_path = main_dir / f"{name}.md"
+        profile_path = self._assert_entity_path_contained(main_dir / f"{name}.md")
         profile_path.write_text(f"""# {name}
 
 ## 基本信息
@@ -7538,6 +7661,7 @@ class SkillExecutor:
             )
 
             settings_dir = self.project_root / "设定集"
+            self._assert_settings_tree_contained()
             created_count = 0
             
             # 创建角色档案
@@ -7559,7 +7683,7 @@ class SkillExecutor:
                     importance = self._safe_text(char.get("importance", ""))
                     char_dir = char_lib / self._infer_character_category(importance=importance, identity=identity)
                     
-                    char_file = char_dir / f"{name}.md"
+                    char_file = self._assert_entity_path_contained(char_dir / f"{name}.md")
                     if char_file.exists():
                         continue
                     char["name"] = name
@@ -7599,7 +7723,7 @@ class SkillExecutor:
                         continue
                     if self._find_entity_file_in_dir(lib, name):
                         continue
-                    file_path = lib / f"{name}.md"
+                    file_path = self._assert_entity_path_contained(lib / f"{name}.md")
                     content = f"""# {name}
 
 ## 基本信息
@@ -7627,7 +7751,7 @@ class SkillExecutor:
                         continue
                     if self._find_entity_file_in_dir(lib, name):
                         continue
-                    file_path = lib / f"{name}.md"
+                    file_path = self._assert_entity_path_contained(lib / f"{name}.md")
                     content = f"""# {name}
 
 ## 基本信息
@@ -7655,7 +7779,7 @@ class SkillExecutor:
                         continue
                     if self._find_entity_file_in_dir(lib, name):
                         continue
-                    file_path = lib / f"{name}.md"
+                    file_path = self._assert_entity_path_contained(lib / f"{name}.md")
                     content = f"""# {name}
 
 ## 基本信息
@@ -7683,7 +7807,7 @@ class SkillExecutor:
                         continue
                     if self._find_entity_file_in_dir(lib, name):
                         continue
-                    file_path = lib / f"{name}.md"
+                    file_path = self._assert_entity_path_contained(lib / f"{name}.md")
                     content = f"""# {name}
 
 ## 基本信息
@@ -7714,6 +7838,8 @@ class SkillExecutor:
             else:
                 print(f"[世界观系统] 第{volume}卷无新增元素")
             
+        except ValueError:
+            raise
         except Exception as e:
             print(f"[世界观系统] 创建档案失败: {e}")
 
@@ -7722,6 +7848,7 @@ class SkillExecutor:
         character_file = self.project_root / "设定集" / "角色库" / "活跃角色.md"
         if not character_file.exists():
             return
+        self._assert_entity_path_contained(character_file)
         
         roster = self._read_file(character_file)
         existing_keys = {self._name_key(e["name"]) for e in self._extract_roster_entries(roster)}

@@ -1,0 +1,22 @@
+{
+  "name": "@chapterwhale/workbench",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "码章鲸 DSH 对话工作台：React 18 + TypeScript，esbuild 单文件构建",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test ../../tests/workbench/node/*.test.mjs"
+  },
+  "dependencies": {
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.18",
+    "@types/react-dom": "18.3.5",
+    "esbuild": "0.25.12",
+    "typescript": "5.7.3"
+  }
+}

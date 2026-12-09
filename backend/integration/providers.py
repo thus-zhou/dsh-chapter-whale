@@ -7,7 +7,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-PROTOCOLS = {'openai_compatible', 'dsh_local', 'dsh_channel','ofm_standalone','free_pool'}
+PROTOCOLS = {'openai_compatible', 'dsh_local', 'dsh_channel', 'chatgpt_plan'}
+RETIRED_PROTOCOLS = {'ofm_standalone', 'free_pool'}
 
 
 def permits_project(provider, project):
@@ -83,10 +84,16 @@ def bind_legacy(config, roles):
 
 def refresh_legacy(config):
     """Keep older entry points mapped to the same saved provider connection."""
+    # A binding still pointing at a retired free channel (0.8.0 and earlier)
+    # is left as it is: it fails clearly when used, and must not block saving
+    # the very provider the author is adding to replace it.
+    def live(binding):
+        provider=config.get('providers',{}).get(binding.get('provider_id'))
+        return not (isinstance(provider,dict) and provider.get('protocol') in RETIRED_PROTOCOLS)
     default=config.get('default_binding',{})
-    if default.get('provider_id') and default.get('model_id'):config.update(resolve(config,default))
+    if default.get('provider_id') and default.get('model_id') and live(default):config.update(resolve(config,default))
     for value in config.get('roles',{}).values():
-        if value.get('provider_id') and value.get('model_id'):value.update(resolve(config,value))
+        if value.get('provider_id') and value.get('model_id') and live(value):value.update(resolve(config,value))
 
 
 def resolve(config, binding):
@@ -99,6 +106,8 @@ def resolve(config, binding):
     provider = pool.get(identity)
     if not isinstance(provider, dict) or not provider.get('enabled', True):
         raise ValueError('模型供应商不存在或已停用')
+    if provider.get('protocol') in RETIRED_PROTOCOLS:
+        raise ValueError('免费渠道功能已移出发行包，请在模型设置中切换到自有 API 或 DSH 宿主模型')
     if provider.get('protocol') not in PROTOCOLS:
         raise ValueError('暂不支持此原生协议，请使用 OpenAI 兼容接口')
     from .model_roles import validate_url
@@ -136,8 +145,16 @@ def save(config, identity, payload):
         models_payload = list(dict.fromkeys(x.strip() for x in models_payload))
     url = validate_url(payload.get('base_url', old.get('base_url', '')))
     protocol = payload.get('protocol', old.get('protocol', 'openai_compatible'))
+    if protocol in RETIRED_PROTOCOLS:
+        raise ValueError('免费渠道功能已移出发行包，请改用自有 API 或 DSH 宿主模型')
     if protocol not in PROTOCOLS:raise ValueError('不支持的供应商协议')
-    if protocol in {'dsh_local','dsh_channel','ofm_standalone','free_pool'}:
+    if protocol=='chatgpt_plan':
+        # Billed to the author's ChatGPT plan: fixed official endpoint, the
+        # OAuth tokens live in chatgpt_auth.json, the key is only a marker.
+        from .chatgpt_login import API_BASE, PLAN_KEY
+        if url!=API_BASE:raise ValueError('ChatGPT 套餐只能使用 OpenAI 官方接口')
+        payload={**payload,'api_key':PLAN_KEY}
+    if protocol in {'dsh_local','dsh_channel'}:
         from urllib.parse import urlsplit
         if urlsplit(url).hostname not in {'127.0.0.1', 'localhost', '::1'}:
             raise ValueError('dsh 网关必须是本机地址')
@@ -175,6 +192,36 @@ def save(config, identity, payload):
     return doc, identity
 
 
+def detach(doc, identity):
+    """Move the engine default off a provider that is being deleted.
+
+    A default bound to it moves to another usable provider; when none is
+    left the default is cleared, so the engine says "请先配置 AI 模型" rather
+    than trapping the author with a key they cannot remove.  Explicit role
+    (sub-agent) bindings and fallback chains still have to be undone first."""
+    default = doc.get('default_binding') or {}
+    if default.get('provider_id') != identity:
+        return
+    for other_id, item in doc.get('providers', {}).items():
+        if other_id == identity or not item.get('enabled', True):
+            continue
+        if not (item.get('api_key') or item.get('protocol') in {'dsh_local', 'dsh_channel'}):
+            continue
+        models = [m.get('id') if isinstance(m, dict) else m for m in item.get('models') or []]
+        models = [m for m in models if m]
+        if not models:
+            continue
+        value = {'provider_id': other_id, 'model_id': models[0], 'fallbacks': []}
+        try:
+            doc.update(resolve(doc, value))
+        except ValueError:
+            continue
+        doc['default_binding'] = value
+        return
+    doc['default_binding'] = {'provider_id': '', 'model_id': '', 'fallbacks': []}
+    doc['api_key'] = ''
+
+
 def referenced(doc, identity):
     if identity=='ofm-standalone' and 'free-pool' in doc.get('providers',{}):return True
     for binding in [doc.get('default_binding', {}), *doc.get('roles', {}).values()]:
@@ -188,11 +235,12 @@ def discover(config, identity):
     item = config.get('providers', {}).get(identity)
     if not item:raise KeyError('供应商不存在')
     if not item.get('api_key'):raise ValueError('此供应商尚未保存密钥，不会借用环境或其他供应商凭据')
-    if item.get('protocol')=='free_pool':return {'models':['auto'],'count':1}
-    if item.get('protocol')=='ofm_standalone':
-        from . import ofm_runtime
-        value=ofm_runtime.request('/api/management/summary')
-        models=[r['id'] for r in value.get('catalog',[]) if r.get('routable')]
+    if item.get('protocol') in RETIRED_PROTOCOLS:
+        raise ValueError('免费渠道功能已移出发行包，请改用自有 API 或 DSH 宿主模型')
+    if item.get('protocol')=='chatgpt_plan':
+        from . import chatgpt_login
+        from .model_roles import config_path
+        models=chatgpt_login.list_models(config_path().parent)
         item.update(models=models,last_check={'at':datetime.now(timezone.utc).isoformat(),'status':'models_read','count':len(models)})
         return {'models':models,'count':len(models)}
     if item.get('protocol')=='dsh_channel':

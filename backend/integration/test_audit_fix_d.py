@@ -169,14 +169,13 @@ class PaidPrimaryFallbackTests(unittest.TestCase):
                     with costs.scope(project=str(project_a.resolve())):
                         client = model_roles.service('B', config)
                         self.assertIsInstance(client, ProviderClient)
-                        with contextlib.redirect_stdout(io.StringIO()):
-                            first = asyncio.run(client.chat(
-                                [{'role': 'user', 'content': 'chapter one'}]))
-                    self.assertEqual(first, 'ofm-ok')
+                        with self.assertRaises(ValueError) as caught:
+                            with contextlib.redirect_stdout(io.StringIO()):
+                                asyncio.run(client.chat(
+                                    [{'role': 'user', 'content': 'chapter one'}]))
+                    self.assertIn('已移出发行包', str(caught.exception))
                     self.assertEqual(client._primary.base_url, paid.url,
-                                     'OFM fallback heal must not rewrite the paid primary')
-                    self.assertEqual(client._client.base_url, ofm.url,
-                                     'the OFM fallback itself must still be healed')
+                                     'OFM fallback rejection must not rewrite the paid primary')
                     self.assertEqual(config['providers']['paid']['base_url'], paid.url)
 
                     with costs.scope(project=str(project_b.resolve())):
@@ -187,12 +186,7 @@ class PaidPrimaryFallbackTests(unittest.TestCase):
 
                 self.assertEqual([r['authorization'] for r in paid.requests],
                                  [f'Bearer {PAID_SECRET}', f'Bearer {PAID_SECRET}'])
-                self.assertTrue(ofm.requests, 'fallback must actually call the fake OFM')
-                self.assertEqual({r['authorization'] for r in ofm.requests},
-                                 {f'Bearer {OFM_KEY}'})
-                self.assertNotIn(PAID_SECRET, json.dumps(
-                    [r['authorization'] for r in ofm.requests]))
-                self.assertNotIn(PAID_SECRET, b' '.join(r['body'] for r in ofm.requests).decode())
+                self.assertEqual(ofm.requests, [], 'retired OFM fallback must receive zero traffic')
             finally:
                 paid.close()
                 ofm.close()
@@ -221,7 +215,7 @@ class PaidPrimaryFallbackTests(unittest.TestCase):
                         with self.assertRaises(ValueError) as caught:
                             with contextlib.redirect_stdout(io.StringIO()):
                                 asyncio.run(client.chat([{'role': 'user', 'content': 'raw prose'}]))
-                    self.assertIn('提示词压缩', str(caught.exception))
+                    self.assertIn('已移出发行包', str(caught.exception))
                     self.assertEqual(client._primary.base_url, paid.url,
                                      'the rejected fallback must not rewrite the paid primary')
                 self.assertEqual(ofm.requests, [], 'tokenSaver must stop the OFM request')
@@ -457,72 +451,26 @@ class ModelControlCharacterTests(unittest.TestCase):
                                self._payload(pricing={bad: {'input': '1', 'output': '2'}}))
 
 
-class NodeRuntimeEnvTests(unittest.TestCase):
-    """P2-19: explicit runtime paths are authoritative; Electron is not Node."""
+class RetiredOfmRuntimeTests(unittest.TestCase):
+    """Retired OFM runtime must not probe or spawn external Node processes."""
 
-    def test_explicit_missing_node_does_not_fall_back_to_path(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fallback = Path(tmp) / 'path-node'
-            fallback.write_text('stub', encoding='utf-8')
-            missing = Path(tmp) / 'missing-node'
-            with (
-                mock.patch.dict(os.environ, {'NOVEL_HELPER_NODE': str(missing)}, clear=False),
-                mock.patch('shutil.which', return_value=str(fallback)) as which,
-            ):
-                with self.assertRaises(ValueError) as caught:
-                    ofm_runtime._resolve_node_runtime()
-            self.assertIn('NOVEL_HELPER_NODE', str(caught.exception))
-            self.assertIn(str(missing), str(caught.exception))
-            which.assert_not_called()
-
-    def test_electron_probe_reads_process_versions_node(self):
-        probe = mock.Mock(returncode=0, stdout='22.9.0', stderr='')
-        with mock.patch.object(ofm_runtime.subprocess, 'run', return_value=probe) as run:
-            version = ofm_runtime._node_version('/fake/electron',
-                                                {'ELECTRON_RUN_AS_NODE': '1'})
-        self.assertEqual(version, '22.9.0')
-        args, kwargs = run.call_args
-        self.assertNotIn('--version', args[0])
-        self.assertEqual(args[0][1], '-e')
-        self.assertIn('process.versions.node', args[0][2])
-        self.assertEqual(kwargs['env']['ELECTRON_RUN_AS_NODE'], '1')
-
-    def test_electron_without_node_version_is_an_error_even_without_proxy(self):
-        with mock.patch.object(ofm_runtime, '_node_version', return_value=None):
-            with self.assertRaises(ValueError) as caught:
-                ofm_runtime._check_node_runtime('/fake/electron',
-                                                {'ELECTRON_RUN_AS_NODE': '1'},
-                                                proxy_configured=False)
-        self.assertIn('Electron', str(caught.exception))
-
-    def test_electron_resolution_marks_run_as_node(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            electron = Path(tmp) / 'electron'
-            electron.write_text('stub', encoding='utf-8')
-            with (
-                mock.patch.dict(os.environ, {'NOVEL_HELPER_NODE': '',
-                                             'NOVEL_HELPER_NODE_ELECTRON': str(electron)},
-                                clear=False),
-                mock.patch('shutil.which', return_value=None),
-                mock.patch.object(Path, 'is_file', lambda self: str(self) == str(electron)),
-            ):
-                resolved, extra = ofm_runtime._resolve_node_runtime()
-            self.assertEqual(Path(resolved), electron.resolve())
-            self.assertEqual(extra, {'ELECTRON_RUN_AS_NODE': '1'})
-
-    def test_missing_electron_path_is_an_error(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            missing = Path(tmp) / 'missing-electron'
-            with (
-                mock.patch.dict(os.environ, {'NOVEL_HELPER_NODE': '',
-                                             'NOVEL_HELPER_NODE_ELECTRON': str(missing)},
-                                clear=False),
-                mock.patch('shutil.which', return_value=None),
-                mock.patch.object(Path, 'is_file', lambda self: False),
-            ):
-                with self.assertRaises(ValueError) as caught:
-                    ofm_runtime._resolve_node_runtime()
-            self.assertIn('NOVEL_HELPER_NODE_ELECTRON', str(caught.exception))
+    def test_retired_ofm_runtime_surface_blocks_all_execution(self):
+        self.assertFalse(hasattr(ofm_runtime, '_resolve_node_runtime'))
+        self.assertFalse(hasattr(ofm_runtime, 'subprocess'))
+        status = ofm_runtime.status()
+        self.assertTrue(status['removed'])
+        self.assertFalse(status['available'])
+        self.assertFalse(status['running'])
+        self.assertFalse(ofm_runtime.restore_if_enabled())
+        self.assertEqual(ofm_runtime.health(), {'running': False, 'removed': True})
+        for action in (
+            ofm_runtime.verify_source,
+            lambda: ofm_runtime.ensure_started(start=True),
+            lambda: ofm_runtime.request('/health'),
+            lambda: ofm_runtime.rpc('ping'),
+        ):
+            with self.assertRaisesRegex(RuntimeError, '已移出发行包'):
+                action()
 
 
 class PackageMetadataTests(unittest.TestCase):

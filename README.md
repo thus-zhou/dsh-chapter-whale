@@ -1,23 +1,31 @@
 # 码章鲸 · 全自动小说写作与番茄发布
 
-**0.8.0（GPL-3.0-only）：自由编辑直写工作台、三方合并与批注修订、主编室编排、世界状态记忆检索、双轨质量门禁与并发任务队列；Windows 轻量包复用经校验的 v0.7.0 运行时并安装 0.8.0 后端。**
+**0.8.5（GPL-3.0-only）：对话式 AI 助手（默认开启，可在插件配置 `agentV1=false` 关闭）、PR6 安全与可靠性全量加固、自由编辑直写工作台与三方合并；彻底移除第三方免费渠道，Windows 轻量包复用经校验的 v0.7.0 运行时并安装 0.8.5 后端。**
 
-码章鲸是运行在 DeepSeek Harness（DSH）里的无人值守小说工作台。连接模型、登录账号、设定任务后，由本机服务按计划完成章节写作、审查修订、发布与状态核验。你可以安排更新时间、每次章数和篇幅，在 Windows 上也可接入部分免费模型渠道。
+码章鲸是运行在 DeepSeek Harness（DSH）里的无人值守小说工作台。连接 DSH 宿主模型或自有 OpenAI 兼容 API、设定任务后，由本机服务按计划完成章节写作、审查修订、发布与状态核验；也可开启对话式 Agent v1 工作台以对话驱动主编室与画布修订。
 
 **[npm 安装](https://www.npmjs.com/package/dsh-chapter-whale)** · **[下载完整安装包](https://github.com/thus-zhou/dsh-chapter-whale/releases/latest)** · **[从安装到自动连载](docs/quickstart.md)** · **[查看全部实机图](docs/screenshots.md)**
 
-现已发布 `0.8.0`（完整更新见 [0.8.0 更新日志](CHANGELOG.md)）。
+现已发布 `0.8.5`（完整更新见 [0.8.5 更新日志](CHANGELOG.md)，从 0.8.0 升级请看[升级说明](docs/upgrade-0.8.5.md)）。
 
-Windows 10/11 x64 · macOS（Apple Silicon / Intel）· Linux 常驻存稿归档 · DSH ≥ 0.2.2-rc.1 · GPL-3.0-only · 0.8.0
+Windows 10/11 x64 · macOS（Apple Silicon / Intel）· Linux 常驻存稿归档 · DSH ≥ 0.2.2-rc.1 · GPL-3.0-only · 0.8.5
 
-> Windows 上已使用独立 DSH 环境实装；macOS 插件首发安装与独立工作区 `.venv` 服务启动已在 GitHub Actions `macos-latest` 跑通，真实番茄及七猫页面、真实模型调用、物理机 Intel Mac 与外网 Webhook 仍待验。详见[验证记录](RELEASE_STATUS.md)。
+> Windows 上已使用独立 DSH `0.2.2-rc.3` 宿主环境、DPAPI 探针及 `verify-package.mjs` 首启实测通过；macOS Apple Silicon 与 Intel 双架构隔离 `.venv` 首启及全套测试已在 GitHub Actions 跑通。真实番茄及七猫页面、真实付费模型账单与 macOS 物理机钥匙串仍待对应真机/账号验收。详见[验证记录](RELEASE_STATUS.md)。
 
-**安装三步**：① 在 DSH 插件管理中添加 npm 包名 `dsh-chapter-whale`，或从[最新发布页](https://github.com/thus-zhou/dsh-chapter-whale/releases/latest)下载插件 `.tgz` → ② 安装后重启 DSH → ③ 侧栏打开「码章鲸」：创建作品，使用 DSH 已登录模型开始写作，需要发布时再登录番茄。
+**安装三步**：① 在 DSH 插件管理中添加 npm 包名 `dsh-chapter-whale`，或从[最新发布页](https://github.com/thus-zhou/dsh-chapter-whale/releases/latest)下载插件 `.tgz` → ② 安装后重启 DSH → ③ 侧栏打开「码章鲸」：创建作品，使用 DSH 已登录模型或自有 API 开始写作，需要发布时再登录番茄。
 
 - **Windows x64**：首次启动在 `%LOCALAPPDATA%\ChapterWhale\workspace` 建独立工作区，自动下载并校验固定 Python 与 Chromium 运行环境。
-- **macOS（arm64 / x64）**：需本机已安装 Python 3.11+（`brew install python@3.13` 或 Python 官网安装包），首次启动自动在 `~/Library/Application Support/ChapterWhale/workspace/.venv` 创建隔离环境并安装依赖；若需在 Mac 上启用浏览器发布，按[上手指南](docs/quickstart.md)安装 Chromium 一次即可。作品与账号数据留在独立工作区，卸载插件不会删除。
+- **macOS（arm64 / x64）**：需本机已安装 Python 3.11–3.13（推荐 `brew install python@3.13` 或 Python 官网安装包），首次启动自动在 `~/Library/Application Support/ChapterWhale/workspace/.venv` 创建隔离环境并按锁定清单安装依赖；若需在 Mac 上启用浏览器发布，按[上手指南](docs/quickstart.md)安装 Chromium 一次即可。作品与账号数据留在独立工作区，卸载插件不会删除。
 
-![码章鲸 0.7.0：液态玻璃工作台、全自动小说写作与番茄发布](assets/screenshots/02-dashboard.jpg)
+![码章鲸 0.8.5：AI 写作双栏主界面、对话式 Agent v1 与番茄发布](assets/screenshots/08-dashboard-light.jpg)
+
+## 0.8.5 核心更新与修复
+
+- **「清简书桌」界面重构与 AI 写作中心化**：默认浅色瓷白与深石墨双主题，单行顶栏四大入口（`AI 写作 / 书库与设定 / 自动日更 / 模型与费用`），首页升级为「左栏 AI 写作对话 + 右栏正文稿纸」双栏协作流，精简「显示与排版」设置并同步统一 Agent v1 工作台配色。
+- **对话式 AI 助手（默认开启）**：新增对话流 + 章节差异画布工作台（`packages/workbench`）、宿主桥（`packages/host-dsh`）与 `chapter_whale_run` 语义工具，支持草稿版本基线校验、价目配置回执与作者审批卡。
+- **安全与账本可靠性加固（B01–B12）**：`/api/v1/auth/session` 强制一次性兑换码、R3 单次审批、进程 SID Windows ACL、统一双账本消除重复扣费、SQL 聚合下推、OS 级文件锁无锁并发切换、崩溃恢复与遗留写作器实体回滚。
+- **移除第三方免费渠道（OFM）**：彻底移出 `our-free-model` 无源产物与硬编码凭据并加固发行扫描硬门禁，全面收敛至 DSH 宿主模型与用户自有 API。
+- **macOS 依赖锁与版本边界**：锁定 35 项依赖与 203 个 wheel SHA-256，`findMacPython()` 限定 Python `3.11–3.13` 区间。
 
 ## 0.8.0 核心更新与修复
 
@@ -73,7 +81,7 @@ Windows 10/11 x64 · macOS（Apple Silicon / Intel）· Linux 常驻存稿归档
 | 自动完成一批章节 | 按每次章数、目标字数与已有规划推进写作 |
 | 写完继续检查和修订 | 在任务流程中执行审查，并按设置尝试修订 |
 | 合格章节自动提交番茄 | 校验作品、账号、来源与审查记录后，执行发布并核验状态 |
-| 尽量利用已有模型资源 | 接入部分免费额度模型，以及支持的厂商账号渠道 |
+| 尽量利用已有模型资源 | 直接复用 DSH 已登录宿主模型，或配置自己的 OpenAI 兼容 API |
 | 随时知道任务做到哪里 | 查看当前章节、批次、进度、发布状态与操作历史 |
 
 **首次配置完成并启用自动调度后，正常运行不需要逐章手动点击“生成”和“发布”。** 电脑与本地服务需要保持运行，模型可用、账号登录有效；验证码或授权失效时，由账号本人处理后继续。
@@ -109,27 +117,31 @@ flowchart LR
 
 ![日更任务的时间、章数、字数与执行控制](assets/screenshots/01-automation.jpg)
 
-*0.7.0 独立测试环境，使用示例作品与停用的演示任务；自动调度关闭。*
+*0.8.5 独立 DSH 测试环境，使用示例作品与停用的演示任务；自动调度关闭。*
 
-## 直接使用 DSH 已登录的模型
+## 对话式 Agent v1 工作台（0.8.5 新增）
 
-打开码章鲸后，自动接入 DSH 中已登录或已配置的模型，并在尚未配置创作模型时使用 DSH 当前模型。无需重新填写账号密钥。在「AI 设置」中可切换通用模型、分别设置 A–E 分工；更换 DSH 登录后点击「使用 DSH 当前模型」刷新。
+`0.8.5` 起对话式 AI 助手默认开启：在「AI 写作」里直接说要做什么（新开一本、续写、改大纲、安排日更），它会自己拆成步骤去做，需要你拍板时弹出确认卡片。插件配置里把 `agentV1` 设为 `false` 即回退到 0.8.0 的界面。
 
-DSH 的登录凭据由宿主处理。写作时保持 DSH 运行，模型计费与额度沿用对应账号规则。已保存的独立接口和模型绑定会保留。
+权限都在「设置 › 权限与自动化」里：
 
-## 免费额度与其他厂商渠道
+- **允许读写作品目录里的文件**：默认开，只限作品所在的工作目录。
+- **允许运行电脑命令和脚本**：默认关。命令以你的电脑账号权限运行，能访问作品目录以外的文件；打开后每次运行仍会先问你。关掉上一项时这一项也随之失效。
+- **发布到平台**：始终先问你，不能关闭。
+- **每天模型花费上限**：第一次使用时会在对话框上方问一次（¥5 / ¥20 / ¥50 / 自己填 / 不限），之后在设置里改。所有作品合计，到上限后当天自动停下。
 
-已有可用的厂商账号，可以通过支持的渠道授权，再把可用模型用于写作任务；已有 API 服务，也可以直接配置 OpenAI 兼容接口。
+从 0.8.0 升级请看 [升级说明](docs/upgrade-0.8.5.md)。
 
-- **渠道集中查看**：在同一个页面查看账号渠道、模型与使用状态。
-- **部分厂商登录**：按对应渠道提供的登录流程完成授权，扫码或验证码由本人操作。
-- **免费额度模型**：选择已可用、已确认额度类型的模型，配置到写作流程或免费渠道池。
-- **按需轮换**：免费渠道池支持选入模型和授权作品，按配置尝试可用连接。
-- **付费备选自行决定**：需要时再配置自己的备选模型与费用策略。
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/03-agent-workbench.jpg" alt="0.8.5 对话式 Agent v1 双栏工作台与章节差异画布"><br>对话流与章节差异画布联动</td>
+    <td width="50%"><img src="assets/screenshots/10-agent-settings.jpg" alt="0.8.5 对话式 Agent v1 模型与成本账本设置"><br>模型价目配置与成本账本控制</td>
+  </tr>
+</table>
 
-![部分免费模型与厂商账号渠道的实机页面](assets/screenshots/03-free-channels.jpg)
+## 直接使用 DSH 已登录的模型或自有 API
 
-画面展示可用渠道目录与未登录状态。实际支持的登录方式、可用模型、额度和授权要求，以对应渠道的当前返回为准。完整管理页的「AI 设置 → 免费额度接入」提供渠道服务与授权操作；侧栏「免费渠道」用于查看状态。
+打开码章鲸后，自动接入 DSH 中已登录或已配置的模型，并在尚未配置创作模型时使用 DSH 当前模型；也可以直接配置自己的 OpenAI 兼容接口与各角色（A–E）独立模型。`0.8.5` 已彻底移除第三方免费渠道（`our-free-model`），所有模型凭据仅由本机保护存储或 DSH 宿主桥接处理。
 
 ## 自动运行，也能看清每一步
 
@@ -158,7 +170,7 @@ DSH 的登录凭据由宿主处理。写作时保持 DSH 运行，模型计费�
 
 模型分工、审查策略、成本统计和操作历史也保留在工作台中，需要时再进一步调整。[查看新版完整界面 →](docs/screenshots.md)
 
-> 图片来自 0.7.0 正式插件在 DSH `0.2.2-rc.3` 独立隔离环境中的界面，采用示例作品《潮汐之后（界面演示）》、停用演示任务与测试适配器。没有调用真实模型、登录发布账号或发布章节。
+> 图片来自 `0.8.5` 候选版本在 DSH `0.2.2-rc.3` 独立隔离环境与 Playwright 工作台中的实机截图，采用合成示例作品《潮汐之后（界面演示）》与《长夜行舟》及停用演示任务。没有调用真实模型、登录发布账号或发布章节。
 
 ## 安装后，按这四步开始
 
@@ -187,16 +199,16 @@ npm pack dsh-chapter-whale@latest
 在 DSH 插件管理中添加对应版本的下载包地址，安装完成后重启 DSH，从侧栏打开「码章鲸」，点击「开始使用码章鲸」。
 
 ```text
-https://github.com/thus-zhou/dsh-chapter-whale/releases/download/v0.8.0/dsh-chapter-whale-0.8.0.tgz
+https://github.com/thus-zhou/dsh-chapter-whale/releases/download/v0.8.5/dsh-chapter-whale-0.8.5.tgz
 ```
 
-`dsh-chapter-whale-0.8.0.tgz` 是跨平台轻量插件包（Windows 首次启动自动下载并校验 `v0.7.0` 固定运行时归档 `dsh-chapter-whale-runtime-win32-x64-0.7.0.tgz`，始终安装 `0.8.0` 包内后端代码；macOS 首次启动基于本机 Python 3.11+ 创建隔离 `.venv`）。已有相同运行时的工作区直接复用，不重复下载。
+`dsh-chapter-whale-0.8.5.tgz` 是跨平台轻量插件包（Windows 首次启动自动下载并校验 `v0.7.0` 固定运行时归档 `dsh-chapter-whale-runtime-win32-x64-0.7.0.tgz`，始终安装 `0.8.5` 包内后端代码；macOS 首次启动基于本机 Python 3.11–3.13 创建隔离 `.venv`）。已有相同运行时的工作区直接复用，不重复下载。
 
 <details>
 <summary>使用命令行安装</summary>
 
 ```powershell
-dsh plugin --profile web add https://github.com/thus-zhou/dsh-chapter-whale/releases/download/v0.8.0/dsh-chapter-whale-0.8.0.tgz
+dsh plugin --profile web add https://github.com/thus-zhou/dsh-chapter-whale/releases/download/v0.8.5/dsh-chapter-whale-0.8.5.tgz
 ```
 
 这条命令面向 `dsh web`；桌面版请在应用内添加地址。也可以通过[自定义市场源](https://raw.githubusercontent.com/thus-zhou/dsh-chapter-whale/main/market/index.json)安装；首次启动按固定 buildId 和摘要核对运行时。插件版本与运行时版本分别记录。
@@ -239,9 +251,9 @@ http://127.0.0.1:18765
 
 可以在首次配置、模型连接和账号授权完成后，按已启用的任务自动写作、审查、修订并提交发布，正常执行不需要逐章点击。电脑或服务停止、额度耗尽、验证码、平台登录失效等情况需要恢复相应条件。
 
-**免费模型在哪里登录？**
+**支持哪些模型接入方式？**
 
-先启动码章鲸，打开本机完整管理页，进入「AI 设置 → 免费额度接入」，启动独立渠道服务，再按支持渠道的页面操作。各厂商的账号、授权和额度规则分别生效。
+支持直接复用 DSH 中已登录的宿主模型，或在「AI 设置 → 模型与角色 / 供应商管理」中配置自己的 OpenAI 兼容接口。`0.8.5` 起已不再内置或保留第三方免费渠道。
 
 **为什么建好任务还没有自动运行？**
 
@@ -257,7 +269,7 @@ Windows 默认保存在 `%LOCALAPPDATA%\ChapterWhale\workspace`，macOS 默认�
 
 **支持什么系统和平台？**
 
-当前 `0.8.0` 插件正式声明支持 Windows 10/11 x64 与 macOS（Apple Silicon `arm64` / Intel `x86_64`），要求 DSH ≥ 0.2.2-rc.1；发布适配番茄小说（审核与发布规则仍由平台决定）。macOS 上基于 Windows DPAPI 的免费额度独立服务通道暂不开放（建议直接复用 DSH 已登录模型或自配 API Key）。Linux / macOS 无头常驻存稿见 [deploy/linux](deploy/linux/README.md) 与 [deploy/macos](deploy/macos/README.md)。
+当前 `0.8.5` 插件正式声明支持 Windows 10/11 x64 与 macOS（Apple Silicon `arm64` / Intel `x86_64`），要求 DSH ≥ 0.2.2-rc.1；发布适配番茄小说（审核与发布规则仍由平台决定）。`0.8.5` 已移除第三方免费渠道，模型调用统一走 DSH 已登录模型或自有 API Key。Linux / macOS 无头常驻存稿见 [deploy/linux](deploy/linux/README.md) 与 [deploy/macos](deploy/macos/README.md)。
 
 ## 许可证与第三方组件
 
@@ -268,11 +280,11 @@ Windows 默认保存在 `%LOCALAPPDATA%\ChapterWhale\workspace`，macOS 默认�
 ## 文档与项目状态
 
 - [从安装到自动连载](docs/quickstart.md)：模型、厂商登录、番茄账号、任务和自动调度。
-- [九张 0.7.0 实机截图](docs/screenshots.md)：各页面的用途及独立演示环境说明。
+- [十张 0.8.5 实机截图](docs/screenshots.md)：各页面的用途及独立演示环境说明。
 - [0.7.0 复测与验收记录](docs/retest-0.7.0.md) 与 [验证边界总览](RELEASE_STATUS.md)：单测、`check-release`、本机 DSH 实装与待实机项清单。
 - [插件市场收录进度](market/SUBMISSION.md)：已提交的申请与已核对的自动收录记录。
 - [反馈问题](https://github.com/thus-zhou/dsh-chapter-whale/issues)：附上版本、错误提示和脱敏截图，方便定位。
 
-包名为 `dsh-chapter-whale`，当前版本为 `0.8.0`（许可证 `GPL-3.0-only`）。项目使用 AI 辅助开发，组件与归因声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [`LICENSES/`](LICENSES/)。
+包名为 `dsh-chapter-whale`，当前版本为 `0.8.5`（许可证 `GPL-3.0-only`）。项目使用 AI 辅助开发，组件与归因声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [`LICENSES/`](LICENSES/)。
 
 **[查看发布状态与验证边界 →](RELEASE_STATUS.md)**

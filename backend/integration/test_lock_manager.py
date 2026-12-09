@@ -1,4 +1,5 @@
 """八级锁序、SQLite 嵌套与分域短锁。"""
+import os
 import sqlite3
 import tempfile
 import threading
@@ -66,6 +67,32 @@ class LockManagerTest(unittest.TestCase):
             finally:
                 release.set()
                 thread.join(5)
+
+    def test_lock_preserves_empty_and_existing_lock_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "permanent.lock"
+            for contents in (b"", b"legacy marker"):
+                path.write_bytes(contents)
+                with safety.file_lock(path):
+                    with safety.file_lock(path):
+                        self.assertEqual(path.stat().st_size, len(contents))
+                self.assertEqual(path.read_bytes(), contents)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows byte-range locks")
+    def test_existing_byte_range_owner_is_reported_as_contention(self):
+        import msvcrt
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "empty.lock"
+            with path.open("w+b") as owner:
+                msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
+                try:
+                    with self.assertRaises(safety.PublicationBlocked):
+                        with safety.file_lock(path):
+                            self.fail("second handle acquired a held range")
+                finally:
+                    msvcrt.locking(owner.fileno(), msvcrt.LK_UNLCK, 1)
+            with safety.file_lock(path):
+                self.assertEqual(path.stat().st_size, 0)
 
     def test_unknown_level_rejected(self):
         with tempfile.TemporaryDirectory() as folder:

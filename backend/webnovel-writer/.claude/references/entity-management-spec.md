@@ -126,6 +126,7 @@ Data Agent (AI 语义分析)
 │    - protagonist_state: 主角状态快照                    │
 │    - strand_tracker: 节奏追踪                           │
 │    - disambiguation_warnings/pending: 消歧记录          │
+│    - 回流上下文标注 source/trust (author_canon/ai_extracted/rag_recall) │
 └─────────────────────────────────────────────────────────┘
     ↓
 index.db 更新完成

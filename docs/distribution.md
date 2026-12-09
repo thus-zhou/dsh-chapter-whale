@@ -24,7 +24,7 @@
 
 ## 3. 安装、覆盖与回滚
 
-1. 解包发行包，插件由 DSH 加载；首次启动时 `prepareManaged` 把 `backend/{manager,integration,webnovel-writer,fanqie_auto_publish,vendor}`、`runtime/python`、`runtime/browsers` 复制到 `%LOCALAPPDATA%\ChapterWhale\workspace`。
+1. 解包发行包，插件由 DSH 加载；首次启动时 `prepareManaged` 把 `backend/{manager,integration,webnovel-writer,fanqie_auto_publish,cw_*}`、`runtime/python`、`runtime/browsers` 复制到 `%LOCALAPPDATA%\ChapterWhale\workspace`。
 2. 复制完成后，用 `runtime-manifest.json` 对已安装的后端逐文件复核；有不一致或缺失就报错并且**不写入** `.chapter-whale-release.json`，避免把半成品当作已完成安装。
 3. 已有同 `buildId` 的安装再次启动时，会抽查 `manager` 与 `integration` 的关键文件；与清单不符则要求重新安装，而不是继续用旧源码运行。
 4. 运行时目录里不得存在后端模块的同名副本（`runtime/python/Lib/site-packages` 下的 `manager`/`integration`/`fanqie_auto_publish`/`services`/`routers`），否则旧源码可能先于新代码被 `import`；`scripts/check-release.mjs` 会拒绝这种清单。
@@ -51,7 +51,7 @@
 | 文件 | 作用 | 现状 |
 | --- | --- | --- |
 | `LICENSE` | 本仓库自有代码许可 | MIT（Copyright (c) 2026 novel-helper contributors） |
-| `LICENSES/` | 发行包内许可全文与索引 | `GPL-3.0.txt`、`MIT-chapter-whale.txt`、`MIT-our-free-model.txt`、`README.md`，随包分发 |
+| `LICENSES/` | 发行包内许可全文与索引 | `GPL-3.0.txt`、`MIT-chapter-whale.txt`、`README.md`，随包分发（`MIT-our-free-model.txt` 随 OFM 移除一并删除） |
 | `backend/webnovel-writer/LICENSE` | 上游写作器许可 | GPL-3.0-only 全文（35 KB），随包分发 |
 | `backend/webnovel-writer/README.md` | 上游说明 | 声明 GPL v3 与上游仓库地址 |
 | `THIRD_PARTY_NOTICES.md` | 第三方组件汇总 | 覆盖写作器、发布适配、Our Free Model、Python、Chromium/Playwright 与依赖 |
@@ -64,12 +64,12 @@
 0.6.0 起按路线 A 定案，细节见 `docs/license-decision.md` 与 `docs/license-inventory.md`：
 
 1. **已定**：发行包整体按 GPL-3.0-only 声明（`package.json` 的 `license`、`market/losebird-entry.json`），自有代码的 MIT 通过 `LICENSES/MIT-chapter-whale.txt` 与 README「许可证与第三方组件」一节说明；`THIRD_PARTY_NOTICES.md` 文首写明组合分发范围。
-2. **已定**：对应源码随包提供全量 `backend/webnovel-writer/` 与可复现的重建命令（见 `LICENSES/README.md`、`docs/license-decision.md` §9），不再依赖 Release 页单独归档。
-3. **未定**：`backend/vendor/our-free-model-source` 的上游仓库 URL 与版本号仍只有维护者说明，需补书面来源后才能对外声称已核实。
+2. **已定**：对应源码随包提供全量 `backend/webnovel-writer/` 与可复现的重建命令（见 `LICENSES/README.md`、`docs/license-decision.md` §6），不再依赖 Release 页单独归档。
+3. **已通过移除闭环（F19/F101/F102）**：原第三方 `dsh-our-free-model` 及其免费渠道已于 2026-12-08 彻底移出源码与发行包；`scripts/check-release.mjs` 强制阻止任何 OFM 产物或硬编码云凭据进入分发。
 4. **未定**：`fanqie_auto_publish` 的版权行（是否补「Copyright (c) 2026 novel-helper contributors」）。
 5. **已定**：市场条目许可字段统一为 `GPL-3.0-only`，与第 1 条一致。
 
-在 3、4 有结论前，发行仍按现状：不删除任何许可文本，不声称「许可已全部核实」。
+权属与发行门禁仍待核验：不删除任何许可文本，不声称「许可已全部核实」。
 
 ## 7. 组装完整发行包
 

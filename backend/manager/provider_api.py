@@ -94,7 +94,7 @@ def install(app, load, config_path, *, costs_db=None):
         transaction(lambda doc:None);return listing()
     @app.post('/api/ai/providers')
     def add(payload:dict):
-        if payload.get('protocol') in {'free_pool','ofm_standalone'}:raise ValueError('请在免费额度工作台创建此托管连接')
+        if payload.get('protocol') in {'free_pool','ofm_standalone'}:raise ValueError('免费渠道功能已移出发行包，请改用自有 API 或 DSH 宿主模型')
         def change(doc):
             updated,identity=providers.save(doc,None,payload);doc.clear();doc.update(updated);return identity
         return {'id':transaction(change),**listing()}
@@ -102,14 +102,15 @@ def install(app, load, config_path, *, costs_db=None):
     def update(identity:str,payload:dict):
         def change(doc):
             if identity not in doc['providers']:raise KeyError('供应商不存在')
-            if doc['providers'][identity].get('protocol') in {'free_pool','ofm_standalone'} or payload.get('protocol') in {'free_pool','ofm_standalone'}:raise ValueError('请在免费额度工作台管理此连接')
+            if doc['providers'][identity].get('protocol') in {'free_pool','ofm_standalone'} or payload.get('protocol') in {'free_pool','ofm_standalone'}:raise ValueError('免费渠道功能已移出发行包，请移除该旧连接并改用自有 API 或 DSH 宿主模型')
             updated,_=providers.save(doc,identity,payload);doc.clear();doc.update(updated)
         transaction(change);return listing()
     @app.delete('/api/ai/providers/{identity}')
     def remove(identity:str):
         def change(doc):
-            if providers.referenced(doc,identity):raise ValueError('请先解除模型和备选链绑定')
             if identity not in doc['providers']:raise KeyError('供应商不存在')
+            providers.detach(doc,identity)
+            if providers.referenced(doc,identity):raise ValueError('请先解除模型和备选链绑定')
             del doc['providers'][identity]
         transaction(change);return listing()
     @app.post('/api/ai/providers/{identity}/models')
@@ -190,6 +191,128 @@ def install(app, load, config_path, *, costs_db=None):
                 if role=='default':doc['default_binding']=copy.deepcopy(value);doc.update(providers.resolve(doc,value))
                 else:doc.setdefault('roles',{})[role]={**doc.get('roles',{}).get(role,{}),**copy.deepcopy(value),**providers.resolve(doc,value)}
         transaction(change);return listing()
+    @app.put('/api/ai/limits')
+    def set_limits(payload: dict):
+        """Author spend caps from the settings page (only the daily cap for now)."""
+        if set(payload)-{'daily_cost_cny'}:raise ValueError('费用上限包含未知字段')
+        value=payload.get('daily_cost_cny')
+        if value is not None:
+            from integration.costs import number
+            from decimal import Decimal
+            value=number(value)
+            if Decimal(value)<=0:raise ValueError('每日花费上限必须大于 0')
+        def change(doc):
+            policy=dict(doc.get('resource_policy') or {})
+            if value is None:policy.pop('daily_cost_cny',None)
+            else:policy['daily_cost_cny']=value
+            doc['resource_policy']=policy
+        transaction(change);return listing()
+
+    # -- Sign in with ChatGPT (plan usage) ------------------------------
+    from integration import chatgpt_login
+
+    def _chatgpt_provider(doc):
+        return next((k for k,v in doc.get('providers',{}).items() if v.get('protocol')=='chatgpt_plan'),None)
+
+    def _ensure_chatgpt_provider():
+        """After a successful sign-in, register the plan as a provider with its models."""
+        def change(doc):
+            identity=_chatgpt_provider(doc)
+            if identity is None:
+                updated,identity=providers.save(doc,None,{'name':'ChatGPT 套餐','base_url':chatgpt_login.API_BASE,'protocol':'chatgpt_plan'})
+                doc.clear();doc.update(updated)
+            return identity
+        identity=transaction(change)
+        try:
+            models(identity)
+        except (ValueError,KeyError,RuntimeError,chatgpt_login.LoginError,chatgpt_login.LoginRequired):
+            pass
+        return identity
+
+    @app.get('/api/ai/chatgpt')
+    def chatgpt_status():
+        return {**chatgpt_login.status(config_path.parent),'providerId':_chatgpt_provider(load())}
+
+    @app.post('/api/ai/chatgpt/login')
+    def chatgpt_login_start(payload: dict | None = None):
+        view=chatgpt_login.start(config_path.parent,on_success=_ensure_chatgpt_provider)
+        if (payload or {}).get('open_browser',True):
+            try:
+                import webbrowser
+                view['browserOpened']=bool(webbrowser.open(view['authorizeUrl']))
+            except Exception:
+                view['browserOpened']=False
+        return view
+
+    @app.get('/api/ai/chatgpt/login/{login_id}')
+    def chatgpt_login_poll(login_id: str):
+        return chatgpt_login.poll(login_id)
+
+    @app.delete('/api/ai/chatgpt')
+    def chatgpt_logout():
+        chatgpt_login.logout(config_path.parent)
+        return chatgpt_status()
+
+    # -- Sign in with OpenRouter (OAuth PKCE -> the author's own API key) ----
+    from integration import openrouter_login
+
+    def _openrouter_provider(doc):
+        base=openrouter_login.API_BASE.rstrip('/')
+        return next((k for k,v in doc.get('providers',{}).items()
+                     if str(v.get('base_url','')).rstrip('/')==base and v.get('protocol','openai_compatible')=='openai_compatible'),None)
+
+    def _save_openrouter_key(key):
+        def change(doc):
+            identity=_openrouter_provider(doc)
+            payload={'api_key':key,'enabled':True}
+            if identity is None:
+                payload.update(name='OpenRouter',base_url=openrouter_login.API_BASE,protocol='openai_compatible')
+            updated,identity=providers.save(doc,identity,payload)
+            doc.clear();doc.update(updated)
+            return identity
+        identity=transaction(change)
+        try:
+            models(identity)
+        except (ValueError,KeyError,RuntimeError):
+            pass
+        return identity
+
+    @app.get('/api/ai/openrouter')
+    def openrouter_status():
+        doc=load();identity=_openrouter_provider(doc)
+        provider=(doc.get('providers') or {}).get(identity) or {}
+        return {'signedIn':bool(identity and provider.get('api_key')),'providerId':identity}
+
+    @app.post('/api/ai/openrouter/login')
+    def openrouter_login_start(payload: dict | None = None):
+        view=openrouter_login.start(on_key=_save_openrouter_key)
+        if (payload or {}).get('open_browser',True):
+            try:
+                import webbrowser
+                view['browserOpened']=bool(webbrowser.open(view['authorizeUrl']))
+            except Exception:
+                view['browserOpened']=False
+        return view
+
+    @app.get('/api/ai/openrouter/login/{login_id}')
+    def openrouter_login_poll(login_id: str):
+        return openrouter_login.poll(login_id)
+
+    @app.delete('/api/ai/openrouter')
+    def openrouter_logout():
+        """Forget the key here.  The key itself stays valid on OpenRouter until
+        the author deletes it at openrouter.ai/keys."""
+        openrouter_login.cancel_all()
+        def change(doc):
+            identity=_openrouter_provider(doc)
+            if identity is None:return
+            providers.detach(doc,identity)
+            if providers.referenced(doc,identity):raise ValueError('OpenRouter 还被写作角色或备选链使用，请先改绑')
+            updated,_=providers.save(doc,identity,{'api_key':''})
+            doc.clear();doc.update(updated)
+        transaction(change)
+        return openrouter_status()
+
     @app.post('/api/ai/providers/dsh/import')
     def dsh(payload: dict | None = None):
         payload=payload or {}
@@ -210,30 +333,15 @@ def install(app, load, config_path, *, costs_db=None):
     def free_listing():
         return free_channels.snapshot(load(),cost_db_path)
 
+    # The free-channel scan/import belonged to the removed OFM channel.  The
+    # listing stays readable (old configs may still name a channel) but nothing
+    # can be scanned or imported any more.
+    _RETIRED = '免费渠道功能已移出发行包，请改用自有 API 或 DSH 宿主模型'
+
     @app.post('/api/ai/free-channels/scan')
     def free_scan(payload:dict):
-        if set(payload)-{'port'}:raise ValueError('渠道扫描包含未知字段')
-        catalog,_=free_channels.scan(payload.get('port'))
-        bridge.write_json_atomic(free_channels.cache_path(),catalog)
-        return free_listing()
+        raise HTTPException(status_code=410, detail=_RETIRED)
 
     @app.post('/api/ai/free-channels/import')
     def free_import(payload:dict):
-        if set(payload)-{'port','channel_id','authorize_project','project','project_id','projects'}:raise ValueError('渠道接入包含未知字段')
-        named=_explicit_projects(payload,app)
-        if not named:raise ValueError('请先选择需要授权的作品，再接入渠道')
-        known=_registered_projects(app)
-        allowed=[p for p in named if p in known]
-        if not allowed:raise ValueError('请选择已登记的作品，不扩大隐私授权范围')
-        payload = {**payload, 'projects': allowed}
-        # Network work stays outside the AI configuration lock.
-        current=load()
-        updated,identity,catalog=free_channels.import_channel(current,payload,known_projects=known)
-        def change(latest):
-            if latest != current:
-                raise ValueError('供应商设置已变化，请重新接入')
-            latest.clear()
-            latest.update(updated)
-        transaction(change, migrate_config=False)
-        bridge.write_json_atomic(free_channels.cache_path(),catalog)
-        return {'id':identity,**listing()}
+        raise HTTPException(status_code=410, detail=_RETIRED)

@@ -3,7 +3,7 @@
 // 下载替身里故意放一份“旧版本后端标记”，任何情况下都不允许被复制进工作区。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile, stat } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile, stat, chmod } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -46,11 +46,15 @@ const CODE = {
   'integration/writer_runner.py': `${NEW_MARKER}\nprint("integration")\n`,
   'webnovel-writer/skill.md': `${NEW_MARKER}\n`,
   'fanqie_auto_publish/publish.py': `${NEW_MARKER}\n`,
-  'vendor/ofm.py': `${NEW_MARKER}\n`,
+  'cw_core/__init__.py': `${NEW_MARKER}\n`,
+  'cw_domain/__init__.py': `${NEW_MARKER}\n`,
+  'cw_adapters/__init__.py': `${NEW_MARKER}\n`,
+  'cw_migrate/__init__.py': `${NEW_MARKER}\n`,
+  'cw_app/__init__.py': `${NEW_MARKER}\n`,
 };
 
 async function manifestFor(files, buildId, includeRuntime) {
-  const entries = {};
+  const entries = { "packages/host-dsh/dist/index.js": sha256("fixture bridge") };
   for (const [relative, content] of Object.entries(files)) {
     entries[`backend/${relative}`] = sha256(Buffer.from(content));
   }
@@ -65,6 +69,7 @@ async function manifestFor(files, buildId, includeRuntime) {
 async function makePackage({ buildId = 'cand-a', bundled = true, code = CODE, extra = {} } = {}) {
   const root = await freshDir('pkg');
   await writeTree(join(root, 'backend'), code);
+  await writeTree(root, { 'packages/host-dsh/dist/index.js': 'fixture bridge' });
   for (const [relative, content] of Object.entries(extra)) {
     await writeFile(join(root, ...relative.split('/')), content);
   }
@@ -363,13 +368,31 @@ test('cross-platform path helpers resolve Windows and macOS layouts', async () =
   assert.ok(candidates.includes('/opt/homebrew/bin/python3'));
   assert.ok(candidates.includes('/usr/local/bin/python3'));
   assert.ok(candidates.includes('/Users/tester/.pyenv/shims/python3'));
+  assert.ok(candidates.includes('python3.13'));
+  assert.throws(() => mod.findMacPython(['/nonexistent/python3.14']), /Python 3\.11–3\.13/);
+  if (process.platform !== 'win32') {
+    const dir = await freshDir('mac-py');
+    try {
+      const py314 = join(dir, 'python3.14.sh');
+      const py313 = join(dir, 'python3.13.sh');
+      await writeFile(py314, '#!/bin/sh\nexit 1\n');
+      await writeFile(py313, '#!/bin/sh\necho /fake/bin/python3.13\n');
+      await chmod(py314, 0o755);
+      await chmod(py313, 0o755);
+      assert.equal(mod.findMacPython([py314, py313]), '/fake/bin/python3.13');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 test('P01 macOS 首装隔离 venv、清理旧代码且保留作者数据', { skip: process.platform !== 'darwin' }, async () => {
   const pkg = await makePackage({ bundled: false });
   await writeTree(pkg.root, {
-    'deploy/macos/requirements-macos.txt': '# empty for skip-pip venv test\n',
+    'deploy/macos/requirements-macos.txt': '# offline empty requirements for venv lifecycle test\n',
   });
+  pkg.manifest.files['deploy/macos/requirements-macos.txt'] = sha256(await readFile(join(pkg.root, 'deploy/macos/requirements-macos.txt')));
+  await writeFile(join(pkg.root, 'runtime-manifest.json'), JSON.stringify(pkg.manifest));
   const mod = await loadModule(pkg.root);
   const workspace = await freshDir('ws-mac');
   const config = {
@@ -378,8 +401,6 @@ test('P01 macOS 首装隔离 venv、清理旧代码且保留作者数据', { ski
     python: mod.managedPythonPath(workspace, 'darwin'),
     entry: join(workspace, 'manager', 'app.py'),
   };
-  const previousSkip = process.env.CHAPTER_WHALE_SKIP_MAC_PIP;
-  process.env.CHAPTER_WHALE_SKIP_MAC_PIP = '1';
   try {
     await mod.prepareManaged(config);
     assert.ok(existsSync(config.python), '应创建 macOS .venv/bin/python3');
@@ -391,8 +412,6 @@ test('P01 macOS 首装隔离 venv、清理旧代码且保留作者数据', { ski
     await mod.prepareManaged(config);
     assert.equal(await readFile(join(workspace, 'integration_data/author_note.txt'), 'utf8'), 'keep-me');
   } finally {
-    if (previousSkip === undefined) delete process.env.CHAPTER_WHALE_SKIP_MAC_PIP;
-    else process.env.CHAPTER_WHALE_SKIP_MAC_PIP = previousSkip;
     await rm(pkg.root, { recursive: true, force: true });
     await rm(workspace, { recursive: true, force: true });
   }
@@ -413,4 +432,20 @@ test('P0 回归：死进程遗留的 .install-lock 被自动回收，环境正�
   assert.ok(existsSync(join(workspace, 'manager', 'app.py')));
   await rm(pkg.root, { recursive: true, force: true });
   await rm(workspace, { recursive: true, force: true });
+});
+
+test('installed package bridge must be present and match its manifest digest', async () => {
+  const pkg = await makePackage();
+  try {
+    const mod = await loadModule(pkg.root);
+    const name = 'packages/host-dsh/dist/index.js';
+    const verify = () => mod.verifyInstalled(pkg.root, pkg.manifest, []);
+    assert.deepEqual((await verify()).mismatched, []);
+    await writeFile(join(pkg.root, name), 'changed');
+    assert.deepEqual((await verify()).mismatched, [name]);
+    await rm(join(pkg.root, name));
+    assert.deepEqual((await verify()).missing, [name]);
+  } finally {
+    await rm(pkg.root, { recursive: true, force: true });
+  }
 });

@@ -91,12 +91,10 @@ def file_lock(path):
             held[key] -= 1
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as stream:
-        stream.seek(0, os.SEEK_END)
-        if stream.tell() == 0:
-            stream.write(b"\0")
-            stream.flush()
-        stream.seek(0)
+    # Windows can lock a byte beyond EOF. Writing a sentinel before locking
+    # races another opener and can raise PermissionError outside acquisition.
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags, 0o666), "r+b") as stream:
         try:
             if os.name == "nt":
                 import msvcrt

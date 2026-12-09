@@ -1123,9 +1123,9 @@ def _harden(path: Path, *, directory: bool = False) -> Tuple[bool, str]:
         except OSError as error:
             return False, f"无法收紧权限：{error}"
     try:
-        import getpass
+        from .credential_codec import windows_acl_principal
 
-        user = getpass.getuser()
+        user = windows_acl_principal()
         grant = f"{user}:(OI)(CI)F" if directory else f"{user}:(F)"
         result = subprocess.run(
             ["icacls", str(path), "/inheritance:r", "/grant:r", grant],

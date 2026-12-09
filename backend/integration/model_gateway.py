@@ -193,12 +193,24 @@ class ModelGateway:
                      override_binding: Optional[Mapping[str, Any]] = None,
                      max_tokens: int = 4096, temperature: float = 0.7,
                      stage: str = "other", directive_guard: Optional[Mapping[str, Any]] = None,
-                     agent_role: Optional[str] = None, **kwargs: Any) -> str:
+                     agent_role: Optional[str] = None, tools: Optional[Sequence[Mapping[str, Any]]] = None,
+                     logical_call_id: str = "", attempt_id: str = "", config_rev: int = 0,
+                     effort: str = "auto", scene: str = "", book_id: Optional[str] = None,
+                     chapter_id: Optional[str] = None, metadata: Optional[Mapping[str, Any]] = None,
+                     return_response: bool = False,
+                     external_ledger_owner: Optional[str] = None, **kwargs: Any) -> Any:
         if role not in model_roles.ROLES:
             raise GatewayError("invalid_role")
-        if not str(op_id or "").strip():
+        op_id = str(op_id or logical_call_id or attempt_id or "").strip()
+        if not op_id:
             raise GatewayError("op_id_required")
         stage = str(stage or "other")
+        if stage == "other" and scene and str(scene) in costs.STAGES:
+            stage = str(scene)
+        identity = {"logicalCallId": str(logical_call_id or op_id), "attemptId": str(attempt_id or ""),
+                    "configRev": int(config_rev or 0), "effort": str(effort or "auto"),
+                    "scene": str(scene or stage), "bookId": book_id, "chapterId": chapter_id,
+                    "metadataKeys": sorted((metadata or {}).keys())}
         if stage not in costs.STAGES:
             raise GatewayError("invalid_stage", detail={"stage": stage})
         if directive_guard is not None and not directive_id:
@@ -242,38 +254,65 @@ class ModelGateway:
             with costs.scope(stage=stage, project=self.project, chapter=chapter, role=role,
                              operation=op_id, directive=directive_id, directive_guard=directive_guard,
                              agent_role=agent_role, budget_owner=token, resource_limits=policy,
+                             external_ledger_owner=external_ledger_owner,
                              db=str(self.db_path) if self.db_path is not None else None):
-                reply = await service.chat(outgoing, max_tokens=max_tokens,
-                                           temperature=temperature, **kwargs)
+                tool_calls: List[Dict[str, Any]] = []
+                if tools is not None:
+                    method = getattr(service, "chat_with_tools", None)
+                    if method is None:
+                        raise GatewayError("tools_unsupported",
+                                           detail={"message": "当前模型服务不支持原生工具调用"})
+                    reply = await method(outgoing, tools=[dict(item) for item in tools],
+                                         max_tokens=max_tokens, temperature=temperature, effort=effort)
+                    if not isinstance(reply, Mapping):
+                        raise GatewayError("invalid_tool_response")
+                    text = str(reply.get("content") or "")
+                    reasoning = str(reply.get("reasoning_content") or "")
+                    tool_calls = [dict(item) for item in (reply.get("tool_calls") or [])
+                                  if isinstance(item, Mapping)]
+                else:
+                    reasoning = ""
+                    reply = await service.chat(outgoing, max_tokens=max_tokens,
+                                               temperature=temperature, **kwargs)
+                    text = str(reply or "")
         except BaseException as error:
             self._settle(token, state="unknown_charge" if dispatched and not isinstance(error, costs.BudgetExceeded)
                          else "released")
             elapsed = (time.perf_counter() - started) * 1000
             self.diagnostics.append(redacted_diagnostics(role, str(getattr(service, "model", "")),
                                                          elapsed_ms=elapsed, tokens=None,
-                                                         stage=stage) | {"error": "call_failed"})
+                                                         stage=stage) | identity | {"error": "call_failed"})
             raise
-        text = str(reply or "")
-        if not text.strip():
-            self._settle(token, state="settled", tokens=0)
-            self.diagnostics.append(redacted_diagnostics(role, str(getattr(service, "model", "")),
-                                                         elapsed_ms=(time.perf_counter() - started) * 1000,
-                                                         tokens=0, stage=stage) | {"error": "empty_output"})
-            raise GatewayError("empty_model_output", detail={"message": "模型返回空内容"})
         # The service does not expose provider usage consistently; store tokens only
         # when the provider reports them, never invent an exact number.
-        usage = getattr(reply, "usage", None) or getattr(service, "last_usage", None)
+        usage = reply.get("usage") if isinstance(reply, Mapping) else getattr(service, "last_usage", None)
         tokens = None
         if isinstance(usage, Mapping):
-            value = usage.get("completion_tokens") or usage.get("output_tokens")
-            tokens = int(value) if isinstance(value, (int, float)) else None
-        self._settle(token, state="settled", tokens=tokens)
+            value = usage.get("completion_tokens", usage.get("output_tokens"))
+            tokens = value if type(value) is int and value >= 0 else None
+        self._settle(token, state="settled" if tokens is not None else "unknown_charge", tokens=tokens)
+        if not text.strip() and not tool_calls:
+            self.diagnostics.append(redacted_diagnostics(role, str(getattr(service, "model", "")),
+                                                         elapsed_ms=(time.perf_counter() - started) * 1000,
+                                                         tokens=tokens, stage=stage) | identity | {"error": "empty_output"})
+            raise GatewayError("empty_model_output", detail={"message": "模型返回空内容"})
         elapsed = (time.perf_counter() - started) * 1000
         self.diagnostics.append(redacted_diagnostics(role, str(getattr(service, "model", "")),
                                                      elapsed_ms=elapsed, tokens=tokens,
                                                      stage=stage,
-                                                     retries=int(getattr(service, "retry_count", 0) or 0)))
+                                                     retries=int(getattr(service, "retry_count", 0) or 0)) | identity)
+        if return_response:
+            return {"content": text, "tool_calls": tool_calls, "reasoning_content": reasoning,
+                    "usage": dict(usage) if isinstance(usage, Mapping) else None}
         return text
+
+    def invoke_with_tools_sync(self, role: str, messages: Sequence[Mapping[str, Any]], *,
+                               tools: Sequence[Mapping[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+        """Return native tool calls while retaining the normal single budget lifecycle."""
+        result = self.invoke_sync(role, messages, tools=tools, return_response=True, **kwargs)
+        if not isinstance(result, dict):  # defensive: return_response is an internal invariant
+            raise GatewayError("invalid_tool_response")
+        return result
 
     def invoke_sync(self, role: str, messages: Sequence[Mapping[str, Any]], **kwargs: Any) -> str:
         try:

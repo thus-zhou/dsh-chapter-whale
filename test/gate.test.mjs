@@ -623,6 +623,20 @@ test('工具：拒绝 %3f 截断绕过、空段与片段标识 #', async () => {
   }
 });
 
+test('工具：模型不能提交审批/控制/授权/配置应用路径', async () => {
+  const { assertToolPath } = __internals;
+  for (const path of [
+    '/api/v1/approvals/apv_1/decision',
+    '/api/v1/runs/run_1/controls',
+    '/api/v1/grants/gr_1/revoke',
+    '/api/v1/books/bk_1/publications/author-approve',
+    '/api/v1/config/proposals/cfg_1/apply',
+    '/api/v1/providers/compat/prices',
+  ]) {
+    assert.throws(() => assertToolPath(path, 'POST'), /作者审批|控制面|agent v1/);
+  }
+});
+
 test('代理透传 204 无响应体状态码且请求体中途断开能及时中止', async (t) => {
   const upstream = createServer((req, res) => {
     req.resume();

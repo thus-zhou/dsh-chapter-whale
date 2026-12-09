@@ -1,0 +1,20 @@
+{
+  "name": "@chapterwhale/host-dsh",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "码章鲸 DSH 宿主适配：Cordis 生命周期、传输与作者审批通道",
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.10.5",
+    "esbuild": "0.25.12",
+    "typescript": "5.7.3"
+  }
+}

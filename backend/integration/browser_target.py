@@ -216,10 +216,9 @@ def _harden_windows_acl(path: Path) -> None:
     """
     import subprocess
 
-    user = os.environ.get("USERNAME") or ""
-    if not user:
-        return
+    from .credential_codec import windows_acl_principal
     try:
+        user = windows_acl_principal()
         subprocess.run(["icacls", str(path), "/inheritance:r",
                         "/grant:r", f"{user}:(OI)(CI)F"],
                        capture_output=True, timeout=10, check=False)

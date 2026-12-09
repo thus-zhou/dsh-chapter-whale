@@ -1344,11 +1344,6 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
                     load_ai(migrate=True)
                 except Exception:
                     pass
-                try:
-                    from integration import ofm_runtime
-                    ofm_runtime.restore_if_enabled()
-                except Exception:
-                    pass
             threading.Thread(target=_restore_ofm, daemon=True).start()
         yield
         for pending in (task, notify_task):
@@ -1361,6 +1356,38 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
         ops.shutdown()
 
     app = FastAPI(title="番茄小说发布助手", lifespan=lifespan)
+    app.state.model_gateway_status = "not_configured"
+    app.state.agent_v1_health = {"status": "disabled", "protocol": "model-gateway-v1"}
+    if os.environ.get("CW_AGENT_V1", "").strip().lower() in ("1", "true", "yes"):
+        app.state.agent_v1_health = {"status": "starting", "protocol": "model-gateway-v1"}
+        try:
+            from manager import agent_v1
+            gateway = None
+            try:
+                from integration.model_gateway import ModelGateway
+                gateway = ModelGateway()
+                app.state.model_gateway_status = "ready"
+            except Exception:  # noqa: BLE001 - degraded mode must be observable
+                app.state.model_gateway_status = "degraded"
+                app.state.agent_v1_health = {"status": "degraded", "protocol": "model-gateway-v1",
+                                             "reason": "model_gateway_unavailable"}
+                logging.getLogger(__name__).warning(
+                    "ModelGateway construction failed; Agent v1 will stay unavailable",
+                    exc_info=True,
+                )
+            if gateway is not None:
+                # A factory, not the startup instance: every agent call reads
+                # the author's current model settings.
+                app.state.agent_v1 = agent_v1.mount(
+                    app, workspace=Path(db_path or DB_PATH).resolve().parent.parent,
+                    gateway=lambda: ModelGateway(),
+                    engine_url=f"http://127.0.0.1:{int(port)}" if port else None,
+                )
+                app.state.agent_v1_health = {"status": "ready", "protocol": "model-gateway-v1"}
+        except Exception:  # noqa: BLE001 - the candidate switch must never break startup
+            app.state.agent_v1_health = {"status": "unavailable", "protocol": "model-gateway-v1",
+                                         "reason": "mount_failed"}
+            logging.getLogger(__name__).warning("CW_AGENT_V1 mount failed", exc_info=True)
     from manager.runtime_health import BodyLimitMiddleware, release_id, STARTUP_ID, STARTED_AT
     loaded_release = release_id()
     app.add_middleware(BodyLimitMiddleware)
@@ -1533,6 +1560,8 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
             'pid':os.getpid(),'startup_id':STARTUP_ID,'started_at':STARTED_AT,
             'root':str(bridge.COMBINED_ROOT.resolve()),'port':_LISTEN_PORT,
             'mode':os.getenv('CHAPTER_WHALE_SERVICE_MODE','standalone'),
+            'model_gateway':getattr(app.state, 'model_gateway_status', 'not_configured'),
+            'agent_v1':getattr(app.state, 'agent_v1_health', {'status': 'disabled'}),
             'schema_version':1, 'upgrade_guard':1,
             'maintenance':maintenance.get('state') == 'maintenance'}
         nonce = request.query_params.get("author_probe", "")
@@ -2366,6 +2395,12 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
         from integration import version_history
         return version_history.history(Path(project(identity)["path"]), chapter, config=load_ai())
 
+    @app.get("/api/projects/{identity}/changes-since")
+    def chapter_changes_since(identity: str, at: str = ""):
+        """Rewind preview: chapters changed after a moment and what undoing them would do."""
+        from integration import version_history
+        return version_history.changes_since(Path(project(identity)["path"]), at)
+
     @app.get("/api/projects/{identity}/chapters/{chapter}/versions/{version}")
     def chapter_version_body(identity: str, chapter: int, version: str):
         if chapter <= 0: raise ValueError("章节号无效")
@@ -2978,6 +3013,13 @@ def create_app(db_path: Path | None = None, start_dispatcher: bool = True, netwo
         if not isinstance(document["jobs"].get(identity), dict):
             raise HTTPException(404, "任务不存在")
         return {"resolved": notification_hooks.resolve(identity)}
+
+    @app.get("/api/operations")
+    def operations_listing(project_id: str = "", active: bool = False, limit: int = 30):
+        rows = store.operations(active_only=active)
+        if project_id:
+            rows = [row for row in rows if str(row.get("project_id") or "") == project_id]
+        return {"operations": rows[:max(1, min(int(limit), 100))]}
 
     @app.get("/api/operations/{identity}")
     def operation(identity: str):

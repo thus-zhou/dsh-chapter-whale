@@ -19,7 +19,7 @@
  * to report state and spawns the manager the user configured.
  */
 import Schema from '@deepseek-ai/schemastery';
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Agent as HttpAgent, request as httpRequest } from 'node:http';
 import { Readable } from 'node:stream';
 import {
@@ -31,6 +31,7 @@ import {
   readSync,
   readdirSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
@@ -81,6 +82,9 @@ export const Config = Schema.object({
   ),
   upstreamTimeoutMs: Schema.natural().min(1_000).max(600_000).default(DEFAULT_UPSTREAM_TIMEOUT_MS),
   maxBodyBytes: Schema.natural().min(1_024).default(DEFAULT_MAX_BODY_BYTES),
+  agentV1: Schema.boolean().default(true).description(
+    '对话式 Agent：在码章鲸面板里直接和 AI 对话，由 AI 建书、写章、排日更。关闭后回退旧版按钮式工具。',
+  ),
 });
 
 /* ------------------------------------------------------------------ config */
@@ -146,6 +150,7 @@ export function resolveConfig(config = {}) {
     stopOnDispose: config.stopOnDispose === true,
     upstreamTimeoutMs: Number(config.upstreamTimeoutMs) || DEFAULT_UPSTREAM_TIMEOUT_MS,
     maxBodyBytes: Number(config.maxBodyBytes) || DEFAULT_MAX_BODY_BYTES,
+    agentV1: config.agentV1 !== false,
   };
 }
 
@@ -394,6 +399,11 @@ const WRITE_ROUTES = [
   'PUT /api/ai/bindings',
   'POST /api/ai/providers/migrate',
   'POST /api/ai/providers/dsh/import',
+  'POST /api/ai/chatgpt/login',
+  'PUT /api/ai/limits',
+  'DELETE /api/ai/chatgpt',
+  'POST /api/ai/openrouter/login',
+  'DELETE /api/ai/openrouter',
   'POST /api/ai/free-channels/scan',
   'POST /api/ai/free-channels/import',
   'PUT /api/settings',
@@ -435,6 +445,9 @@ const AUTHOR_ROUTES = [
  * @returns whether `method path` is a whitelisted mutation of the manager.
  */
 export function allowsMutation(method, segments) {
+  // v1 writes are authenticated by the author bearer token in the sub-app;
+  // the proxy only decides whether the method+path shape may pass through.
+  if (segments[0] === 'api' && segments[1] === 'v1') return !SAFE_METHODS.has(String(method).toUpperCase());
   return WRITE_ROUTES.some((route) => routeMatches(route, method, segments));
 }
 
@@ -581,7 +594,10 @@ async function probe(config, signal) {
         }
       }
     }
-    if (running && config.managed && body.release_id !== expectedManagerRelease()) {
+    // A manager started without the agent switch (older plugin build, or the
+    // switch was off) must be restarted once, or every agent call 404s.
+    const agentMissing = config.agentV1 && body?.agent_v1?.status === 'disabled';
+    if (running && config.managed && (body.release_id !== expectedManagerRelease() || agentMissing)) {
       return { running: false, backendAlive: true, upgradeRequired: true, health: body, hint,
         error: '旧版后端仍在运行；将核验活动任务后安全升级，尚未就绪。' };
     }
@@ -705,12 +721,15 @@ async function ensureStarted(config, signal) {
     try {
       fdOut = openSync(outPath, 'a');
       fdErr = openSync(errPath, 'a');
+      const childEnv = managedEnvironment(config);
+      if (config.agentV1) childEnv.CW_AGENT_V1 = '1';
+      if (config.agentAuthorToken) childEnv.CW_AUTHOR_TOKEN = config.agentAuthorToken;
       child = spawn(config.python, args, {
         cwd: config.rootDir,
         detached: true,
         windowsHide: true,
         stdio: ['ignore', fdOut, fdErr],
-        env: managedEnvironment(config),
+        env: childEnv,
       });
       // A missing interpreter emits 'error' asynchronously; without a listener the
       // whole Host process would see an unhandled 'error' event (audit F23).
@@ -1019,6 +1038,19 @@ async function forward(request, response, config, context, targetPath, search) {
   // SSE reconnects carry Last-Event-ID; the manager replays events after it.
   const lastEventId = request.headers['last-event-id'];
   if (typeof lastEventId === 'string' && lastEventId) headers['last-event-id'] = lastEventId;
+  // v1 author routes authenticate with the caller's bearer token; dropping it
+  // at the proxy made every proxied workbench request look anonymous.
+  const authorization = request.headers.authorization;
+  if (typeof authorization === 'string' && authorization) headers.authorization = authorization;
+  // The panel itself is the author's UI (it already proved the plugin token at
+  // gate 3), so its agent calls carry the author token without ever exposing
+  // it to page script.  Model tools never reach this path: assertToolPath
+  // refuses /api/v1 for them.
+  const isAgentPath = context.segments[0] === 'api' && context.segments[1] === 'v1';
+  const agentToken = process.env.CW_AUTHOR_TOKEN || config.agentAuthorToken;
+  if (isAgentPath && agentToken && !headers.authorization) headers.authorization = `Bearer ${agentToken}`;
+  const authorChannel = request.headers['x-author-channel'];
+  if (typeof authorChannel === 'string' && authorChannel) headers['x-author-channel'] = authorChannel;
   // The manager refuses writes without its own marker. The marker is not a
   // credential: gate 4 already decided this exact method+path may mutate, and
   // gate 3 authenticated the caller. Only mutations carry it upstream.
@@ -1354,12 +1386,23 @@ async function requestUpstream(config, method, path, body, signal) {
       headers['x-novel-helper'] = '1';
       payload = JSON.stringify(body ?? {});
     }
-    const response = await fetch(`${baseUrl(config)}${path}`, {
+    if (path.startsWith('/api/v1/')) {
+      const token = process.env.CW_AUTHOR_TOKEN || config.agentAuthorToken || cachedAuthorToken;
+      if (token) headers.authorization = `Bearer ${token}`;
+    }
+    const configuredToken = process.env.CW_AUTHOR_TOKEN || config.agentAuthorToken;
+    const doFetch = async (extraHeaders = {}) => fetch(`${baseUrl(config)}${path}`, {
       method,
-      headers,
+      headers: { ...headers, ...extraHeaders },
       body: payload,
       signal: controller.signal,
     });
+    let response = await doFetch();
+    if (response.status === 403 && path.startsWith('/api/v1/') && !configuredToken) {
+      cachedAuthorToken = null;
+      const token = await authorToken(config);
+      if (token) response = await doFetch({ authorization: `Bearer ${token}` });
+    }
     const text = await response.text();
     let parsed;
     try {
@@ -1372,6 +1415,26 @@ async function requestUpstream(config, method, path, body, signal) {
     clearTimeout(timer);
     signal?.removeEventListener('abort', forwardAbort);
   }
+}
+
+let cachedAuthorToken = null;
+async function authorToken(config) {
+  if (process.env.CW_AUTHOR_TOKEN || config.agentAuthorToken) {
+    return process.env.CW_AUTHOR_TOKEN || config.agentAuthorToken;
+  }
+  if (cachedAuthorToken) return cachedAuthorToken;
+  try {
+    const response = await fetch(`${baseUrl(config)}/api/v1/auth/session`, {
+      headers: { accept: 'application/json', 'x-novel-helper': '1' },
+    });
+    if (response.ok) {
+      const body = await response.json();
+      if (body && typeof body.token === 'string') cachedAuthorToken = body.token;
+    }
+  } catch {
+    // Leave the token empty; the server will return a clear 403.
+  }
+  return cachedAuthorToken;
 }
 
 function assertToolPath(path, method) {
@@ -1392,6 +1455,13 @@ function assertToolPath(path, method) {
   if (decoded.includes('\\') || decoded.includes('\0')) {
     throw new Error('path 不允许包含反斜杠或空字节');
   }
+  // The legacy free-form tool is not an agent-v1 client.  v1 access goes only
+  // through chapter_whale_run, whose fixed session/turn methods are checked by
+  // the Python author-channel boundary.  In particular, never let a model turn
+  // auth/session into a token oracle or mint arbitrary v1 writes.
+  if (decoded === '/api/v1' || decoded.startsWith('/api/v1/')) {
+    throw new Error('agent v1 路径禁止经通用工具访问，请使用 chapter_whale_run 语义工具');
+  }
   if (!decoded.startsWith('/')) {
     throw new Error('path 必须以 /api/ 开头');
   }
@@ -1402,6 +1472,16 @@ function assertToolPath(path, method) {
   if (segments.some((part) => part.includes('%') || part.includes('?') || part.includes('#'))) {
     throw new Error('path 不允许包含二次编码或查询分隔符');
   }
+  // The model must never be able to cast an approval, control a run, revoke a
+  // grant or apply a config proposal, even when the host approved the wrapper
+  // tool.  Those are author decisions, not ordinary API writes.
+  const authorOnly = /^\/api\/v1\/(approvals\/|runs\/[^/]+\/controls$|sessions\/[^/]+\/(?:rewind|activate)$|grants\/|config\/|queue\/|plans\/|questions\/)/.test(decoded)
+    || /^\/api\/v1\/providers\/[^/]+\/prices$/.test(decoded)
+    || /^\/api\/v1\/books\/[^/]+\/publications\/author-approve$/.test(decoded)
+    || /^\/api\/v1\/config\/proposals\/[^/]+\/apply$/.test(decoded);
+  if (authorOnly) {
+    throw new Error('该路径属于作者审批/控制面，模型工具不可提交');
+  }
   if (method === 'GET') {
     if (!allowsRead(segments)) throw new Error(`不支持的读取路径：${path}`);
   } else if (!allowsMutation(method, segments)) {
@@ -1410,6 +1490,114 @@ function assertToolPath(path, method) {
     );
   }
   return segments;
+}
+
+/**
+ * P3/P5 candidate entry: a semantic tool that speaks the v1 turn protocol.
+ * It never invents paths; the backend decides what the turn may do, and every
+ * side effect still goes through the Python policy engine.
+ */
+export function makeAgentTool(ctx, config) {
+  const sessions = new Map();
+  const postJson = async (path, body, signal) => {
+    const { response, parsed } = await requestUpstream(config, 'POST', path, body, signal);
+    if (!response.ok) {
+      const detail = parsed && typeof parsed === 'object'
+        ? (parsed.detail || parsed.message || parsed.code || '')
+        : '';
+      throw new Error(`${response.status} ${detail || '请求失败'}`);
+    }
+    return parsed;
+  };
+  const getJson = async (path, signal) => {
+    const { response, parsed } = await requestUpstream(config, 'GET', path, undefined, signal);
+    if (!response.ok) throw new Error(`${response.status} ${parsed?.message || parsed?.code || '请求失败'}`);
+    return parsed;
+  };
+  const waitForTurn = async (sessionId, accepted, signal) => {
+    let turn = accepted;
+    const deadline = Date.now() + Math.max(1000, config.upstreamTimeoutMs || 120_000);
+    while (turn.state === 'queued' || turn.state === 'running') {
+      if (Date.now() >= deadline) return turn;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (signal?.aborted) throw signal.reason || new Error('aborted');
+      const snapshot = await getJson(`/api/v1/sessions/${encodeURIComponent(sessionId)}/snapshot`, signal);
+      const status = snapshot?.run?.status;
+      if (typeof status === 'string') turn = { ...turn, state: status };
+      if (Array.isArray(snapshot?.approvals) && snapshot.approvals.length > 0) {
+        turn.approval = snapshot.approvals[0];
+      }
+      if (['completed', 'failed', 'cancelled', 'needs_reconciliation'].includes(turn.state)) {
+        const message = [...(snapshot?.messages || [])].reverse().find((item) => item?.role === 'assistant');
+        turn.finalText = typeof message?.text === 'string' ? message.text : (turn.finalText || '');
+      }
+    }
+    return turn;
+  };
+  return {
+    name: 'chapter_whale_run',
+    description:
+      '码章鲸对话式 Agent：用一句自然语言让 Agent 读写当前作品。首次修改需要作者在面板授权；'
+      + '结果不确定的对外发布必须先对账。',
+    parameters: {
+      type: 'object',
+      properties: {
+        bookId: { type: 'string', description: '作品 ID；缺省使用最近一次会话的作品' },
+        text: { type: 'string', description: '作者原话' },
+        sessionId: { type: 'string', description: '已有会话 ID（可选）' },
+        clientMessageId: {
+          type: 'string',
+          description: '调用方生成的回合幂等键；网络或宿主重试必须复用同一值（可选）',
+        },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'object', additionalProperties: true }, render: textRender },
+    async execute(args, exec) {
+      const signal = exec?.signal;
+      let sessionId = args?.sessionId || (args?.bookId ? sessions.get(args.bookId) : undefined);
+      if (!sessionId) {
+        const created = await postJson('/api/v1/sessions', { bookId: args?.bookId || '' }, signal);
+        sessionId = created.sessionId;
+        if (created.bookId || args?.bookId) sessions.set(created.bookId || args.bookId, sessionId);
+      }
+      const text = String(args?.text || '');
+      let clientMessageId = args?.clientMessageId;
+      if (clientMessageId !== undefined
+          && (typeof clientMessageId !== 'string' || !clientMessageId.trim() || clientMessageId.length > 200)) {
+        throw new Error('clientMessageId 必须是 1–200 字符的非空字符串');
+      }
+      if (!clientMessageId) {
+        const hostCallId = exec?.toolCallId || exec?.callId || exec?.id || '';
+        const digest = createHash('sha256').update(JSON.stringify({
+          sessionId, bookId: args?.bookId || '', text, hostCallId,
+        })).digest('hex').slice(0, 40);
+        clientMessageId = `dsh-${digest}`;
+      }
+      const accepted = await postJson(`/api/v1/sessions/${encodeURIComponent(sessionId)}/turns`, {
+        clientMessageId,
+        text,
+      }, signal);
+      const turn = await waitForTurn(sessionId, accepted, signal);
+      const pending = turn.approval || null;
+      return {
+        ok: true,
+        sessionId,
+        runId: turn.runId,
+        state: turn.state,
+        finalText: turn.finalText || '',
+        // The model may see that an approval exists, never the decision token.
+        approval: pending ? {
+          approvalId: pending.approvalId,
+          toolId: pending.toolId,
+          operation: pending.operation,
+          risk: pending.risk,
+          expiresAt: pending.expiresAt,
+        } : null,
+      };
+    },
+  };
 }
 
 function makeTool(ctx, config) {
@@ -1563,6 +1751,25 @@ async function requestApproval(ctx, exec, path) {
   }
 }
 
+/** Read or create the workspace's agent author token (owner-only file). */
+export function persistentAgentToken(rootDir) {
+  const file = join(rootDir, 'integration_data', '.agent-author-token');
+  try {
+    const value = readFileSync(file, 'utf8').trim();
+    if (/^[A-Za-z0-9_-]{32,128}$/.test(value)) return value;
+  } catch {
+    /* first run */
+  }
+  const value = randomBytes(32).toString('base64url');
+  try {
+    mkdirSync(join(rootDir, 'integration_data'), { recursive: true });
+    writeFileSync(file, `${value}\n`, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    /* read-only workspace: fall back to a per-process token */
+  }
+  return value;
+}
+
 /* -------------------------------------------------------------------- apply */
 
 export function apply(ctx, config = {}) {
@@ -1577,10 +1784,26 @@ export function apply(ctx, config = {}) {
     }, 'chapter-whale: host models');
   });
   installRoutes(ctx, resolved, token);
-  ctx.effect(() => {
-    const dispose = ctx.tools.register(makeTool(ctx, resolved));
-    return typeof dispose === 'function' ? dispose : () => {};
-  }, 'novel-helper: tool');
+  if (resolved.agentV1 && !process.env.CW_AUTHOR_TOKEN) {
+    // The host and its spawned manager share this high-entropy value through
+    // the child environment.  It is never registered as a model-visible tool
+    // argument or returned by an anonymous auth/session endpoint.  It is kept
+    // in the workspace so a manager that outlives a DSH restart (it is
+    // detached on purpose) still accepts the next host's calls.
+    resolved.agentAuthorToken = persistentAgentToken(resolved.rootDir);
+  }
+  if (!resolved.agentV1) {
+    ctx.effect(() => {
+      const dispose = ctx.tools.register(makeTool(ctx, resolved));
+      return typeof dispose === 'function' ? dispose : () => {};
+    }, 'novel-helper: tool');
+  }
+  if (resolved.agentV1) {
+    ctx.effect(() => {
+      const dispose = ctx.tools.register(makeAgentTool(ctx, resolved));
+      return typeof dispose === 'function' ? dispose : () => {};
+    }, 'novel-helper: agent v1 tool');
+  }
   if (resolved.stopOnDispose) {
     // Opt-in: a plugin reload during a publish run must not SIGTERM the worker.
     ctx.effect(
@@ -1606,6 +1829,7 @@ export const __internals = {
   allowsRead,
   assertToolPath,
   makeTool,
+  makeAgentTool,
   parseTarget,
   originProblem,
   isLoopbackAuthority,

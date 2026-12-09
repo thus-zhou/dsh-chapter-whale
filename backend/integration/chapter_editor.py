@@ -1211,8 +1211,57 @@ def _delete_chapter_locked(project, chapter: int, *, expected_version_id: str,
             pass
         if isinstance(manifest.get("draft"), dict):
             _drop_draft_doc(project, chapter, manifest["draft"].get("draft_id"))
+        # The engine must not resume a removed tail: its progress counter would
+        # skip a chapter number and its draft checkpoints would bring the
+        # removed prose back the next time the same chapter is written.
+        try:
+            _rewind_engine_progress(project, chapter, archive)
+        except Exception as exc:
+            warnings.append(f"progress:{type(exc).__name__}")
+        # Facts, character knowledge and foreshadowing learned from this
+        # chapter must not keep steering later chapters once its text is gone
+        # (a conversation rewind moves new tail chapters here).  They are only
+        # marked for review, never deleted, so a restore from the bin keeps them.
+        invalidated: Dict[str, Any] = {}
+        try:
+            from integration import invalidation
+            invalidated = invalidation.invalidate(project, chapters=[chapter], reason="chapter_deleted",
+                                                  source=f"trash:{archive.name}"[:120], op_id=op)
+        except Exception as exc:
+            warnings.append(f"invalidation:{type(exc).__name__}")
         return {"status": "deleted", "chapter_id": chapter, "trash_entry": archive.name,
-                "archived_to": str(archive), "warnings": warnings}
+                "archived_to": str(archive), "warnings": warnings,
+                "invalidated": list(invalidated.get("marked") or [])}
+
+
+def _rewind_engine_progress(project, chapter: int, archive: Path) -> None:
+    root = Path(project)
+    folder = root / ".webnovel" / "draft_checkpoints"
+    if folder.is_dir() and not folder.is_symlink():
+        moved = archive / "draft_checkpoints"
+        for item in sorted(folder.glob(f"{int(chapter):04d}-*.json")):
+            if item.is_file() and not item.is_symlink():
+                moved.mkdir(exist_ok=True)
+                os.replace(item, moved / item.name)
+    path = root / ".webnovel" / "state.json"
+    if not path.is_file():
+        return
+    remaining = [number for number in versions.chapter_map(project) if number != int(chapter)]
+    floor = max(remaining, default=0)
+    state = safety.read_json_strict(path)
+    if not isinstance(state, dict):
+        return
+    changed = False
+    progress = state.get("progress")
+    for holder in (state, progress if isinstance(progress, dict) else None):
+        if holder is None:
+            continue
+        value = holder.get("current_chapter")
+        if type(value) is int and value >= int(chapter) and value > floor:
+            holder["current_chapter"] = floor
+            changed = True
+    if changed:
+        safety.atomic_json(path, state)
 
 
 def _trash_entries(project) -> List[Dict[str, Any]]:

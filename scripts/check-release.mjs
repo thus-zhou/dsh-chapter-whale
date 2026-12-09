@@ -5,7 +5,8 @@
 //           backend/ 的每一项都必须存在且哈希一致，绝不静默跳过。
 //           非 --local 面向完整发行包：缺 runtime/ 或 runtime/python/python.exe 直接失败。
 // --root    校验指定目录（打包暂存目录、干净检出或完整包解包目录）。
-import { readFileSync, existsSync, statSync } from 'node:fs';
+import { readFileSync, existsSync, statSync, readdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -306,10 +307,62 @@ for (const name of ['accounts', 'books', 'integration_data', 'playwright-browser
 }
 
 const residue = [/\/__pycache__\//, /\.py[co]$/, /(^|\/)\.webnovel\//, /(^|\/)正文\//,
-  /integration_data\//, /(^|\/)accounts\//, /(^|\/)books\//, /\.dpapi(\.bak)?$/, /\.publish\.json$/,
+  /integration_data\//, /(^|\/)accounts\//, /^backend\/books\//, /\.dpapi(\.bak)?$/, /\.publish\.json$/,
   /scheduler\.json/, /(^|\/)\.install-lock\//, /(^|\/)\.chapter-whale-release\.json$/,
+  /(^|\/)\.chapterwhale\//, /(^|\/)secrets\.key$/, /(^|\/)workspace\.sqlite3$/, /(^|\/)book\.sqlite3$/,
   /(^|\/)test_[^/]*\.py$/];
+const FORBIDDEN_OFM_PATTERNS = [
+  /(^|\/)our-free-model-source(\/|$)/,
+  /(^|\/)ofm-source-lock\.json$/,
+  /(^|\/)ofm-channel-card\.(js|css)$/,
+  /(^|\/)ofm_service\.mjs$/,
+  /(^|\/)qoder-auth-wasm\.wasm$/,
+];
+const SECRET_PATTERNS = [
+  /\baccessKeySecret\s*[:=]\s*['"][A-Za-z0-9/+=_-]{16,}['"]/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bLTAI[A-Za-z0-9]{12,}\b/,
+  new RegExp('2thryby66' + 'wxi53sk'),
+  new RegExp('zsak6eadr' + 'bawz683wf5r3m2snrwj868r'),
+];
+for (const rel of ['backend/vendor/our-free-model-source', 'backend/vendor/ofm-source-lock.json',
+  'backend/integration/ofm_service.mjs', 'backend/manager/static/ofm-channel-card.js']) {
+  if (existsSync(join(root, rel))) errors.push(`禁止分发的已退役 OFM 产物仍存在于源码树：${rel}`);
+}
+
+const scanSecretsWalk = (dirRel) => {
+  const full = join(root, dirRel);
+  if (!existsSync(full)) return;
+  let entries;
+  try {
+    entries = readdirSync(full, { withFileTypes: true });
+  } catch (error) {
+    notes.push(`跳过无法读取的目录：${dirRel}（${error.code || error.message}）`);
+    return;
+  }
+  for (const entry of entries) {
+    const rel = `${dirRel}/${entry.name}`;
+    if (entry.isDirectory()) {
+      if (entry.name === '__pycache__' || entry.name === 'node_modules' || entry.name === '.git') continue;
+      scanSecretsWalk(rel);
+    } else if (/\.(js|mjs|cjs|ts|py|json)$/.test(entry.name) && !/(^|\/)test_[^/]*\.py$/.test(rel)) {
+      try {
+        const text = readFileSync(join(root, rel), 'utf8');
+        if (SECRET_PATTERNS.some((pattern) => pattern.test(text))) {
+          errors.push(`源码树包含疑似硬编码第三方云凭据：${rel}`);
+        }
+      } catch {
+        // Ignore unreadable file; manifest checks cover tracked files.
+      }
+    }
+  }
+};
+scanSecretsWalk('backend');
+
 for (const name of Object.keys(manifest.files || {})) {
+  if (FORBIDDEN_OFM_PATTERNS.some((pattern) => pattern.test(name))) {
+    errors.push(`发行清单包含已退役的 OFM 产物：${name}`);
+  }
   if (residue.some((pattern) => pattern.test(name))) errors.push(`发行清单包含不应分发的文件：${name}`);
   if (/^runtime\/python\/Lib\/site-packages\/(manager|integration|fanqie_auto_publish|services|routers)(\/|$)/.test(name)) {
     errors.push(`运行时内置了后端源码，可能覆盖新版本：${name}`);
@@ -319,12 +372,47 @@ for (const name of Object.keys(manifest.files || {})) {
   }
 }
 
+// npm's tarball is the actual distribution surface; a manifest that only
+// checks the source tree can still ship __pycache__/pyc files pulled in by a
+// broad negation in .gitignore/.npmignore.  Fail on bytecode explicitly.
+try {
+  const packed = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json'], {
+    cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  }));
+  const entry = Object.values(packed)[0] || {};
+  for (const file of Array.isArray(entry.files) ? entry.files : []) {
+    const name = String(file.path || '');
+    if (FORBIDDEN_OFM_PATTERNS.some((pattern) => pattern.test(name))) {
+      errors.push(`实际打包清单包含已退役的 OFM 产物：${name}`);
+    }
+    if (/\/__pycache__\//.test(name) || /\.py[co]$/.test(name)) {
+      errors.push(`实际打包清单包含字节码缓存：${name}`);
+    }
+    if (/(^|\/)\.chapterwhale\//.test(name) || /(^|\/)(secrets\.key|workspace\.sqlite3|book\.sqlite3)$/.test(name)) {
+      errors.push(`实际打包清单包含本地状态/凭据：${name}`);
+    }
+    if (/\.(js|mjs|cjs|ts|py|json)$/.test(name) && !/^(test|tests|docs)\//.test(name)) {
+      try {
+        const text = readFileSync(join(root, name), 'utf8');
+        if (SECRET_PATTERNS.some((pattern) => pattern.test(text))) {
+          errors.push(`实际打包文件包含疑似硬编码第三方云凭据：${name}`);
+        }
+      } catch {
+        // Ignore unreadable file; manifest hash checks cover missing/corrupt tracked assets.
+      }
+    }
+  }
+} catch (error) {
+  notes.push('无法枚举 npm pack 清单：' + error.message);
+}
+
 for (const required of ['backend/manager/app.py', 'backend/integration/writer_runner.py',
-  'backend/fanqie_auto_publish/publication_safety.py', 'runtime/python/python.exe']) {
+  'backend/fanqie_auto_publish/publication_safety.py', 'packages/host-dsh/dist/index.js', 'runtime/python/python.exe']) {
   if (!Object.hasOwn(manifest.files || {}, required)) errors.push(`发行清单缺少关键文件：${required}`);
 }
 // 代码永远来自本包 backend：清单里必须同时有五棵子树，避免某次构建把其中一棵漏掉。
-for (const tree of ['manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish', 'vendor']) {
+for (const tree of ['manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish',
+  'cw_core', 'cw_app', 'cw_domain', 'cw_adapters', 'cw_migrate']) {
   if (!Object.keys(manifest.files || {}).some((name) => name.startsWith(`backend/${tree}/`))) {
     errors.push(`发行清单缺少后端目录：backend/${tree}/`);
   }
@@ -360,6 +448,13 @@ if (Array.isArray(pkg?.dsh?.bundle?.platforms) && pkg.dsh.bundle.platforms.inclu
     errors.push('缺少 macOS 运行环境依赖清单：deploy/macos/requirements-macos.txt');
   } else {
     const macReqRaw = readFileSync(macReqPath);
+    if (!Object.hasOwn(manifest.files || {}, 'deploy/macos/requirements-macos.txt')) {
+      errors.push('发行清单缺少 macOS 依赖锁。');
+    }
+    const pins = macReqRaw.toString('utf8').split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+    if (!pins.length || pins.some(line => !/^[A-Za-z0-9_.-]+==[A-Za-z0-9_.+!-]+(?: --hash=sha256:[0-9a-f]{64})+$/.test(line))) {
+      errors.push('macOS 依赖必须锁定版本及 wheel SHA-256。');
+    }
     if (macReqRaw.includes(0x0d) && macReqRaw.includes(0x0a) && macReqRaw.toString('utf8').includes('\r\n')) {
       errors.push('文本文件含 CRLF，分发字节必须是 LF：deploy/macos/requirements-macos.txt');
     }

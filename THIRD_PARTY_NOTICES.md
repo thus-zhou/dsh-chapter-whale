@@ -4,7 +4,7 @@
 
 本发行版（`dsh-chapter-whale`）内嵌了上游写作器 **webnovel-writer**，其许可证为 **GNU General Public License, Version 3（GPL-3.0-only）**：上游 `backend/webnovel-writer/README.md:3` 与 `:508-510` 只声明 “GPL v3”，未声明 “or later”。该写作器由后端在同一进程内导入并调用（`backend/integration/writer_runner.py:27-29`、`:41-42`），因此**后端与写作器组成的整体按 GPLv3 组合分发**。
 
-- 完整许可证文本位于 [`LICENSES/`](LICENSES/)：GPLv3 全文见 `LICENSES/GPL-3.0.txt`（35,149 字节 / 674 行），本项目自有代码的 MIT 文本见 `LICENSES/MIT-chapter-whale.txt`，vendor 的 MIT 文本见 `LICENSES/MIT-our-free-model.txt`。
+- 完整许可证文本位于 [`LICENSES/`](LICENSES/)：GPLv3 全文见 `LICENSES/GPL-3.0.txt`（35,149 字节 / 674 行），本项目自有代码的 MIT 文本见 `LICENSES/MIT-chapter-whale.txt`。原内嵌的 `dsh-our-free-model`（及 `channel-pack` / `dsh-std`）已于 2026-12-08 彻底移出发行包。
 - 对应源码、上游基线提交、构建脚本（`scripts/build-runtime.py`、`scripts/pack-bundle.py`）、依赖锁定文件与可直接复制的重建命令，见 [`docs/license-decision.md`](docs/license-decision.md) 第 6 节；修改说明见同文件第 7 节。
 - 本项目自有代码仍以 MIT 授权；插件外壳、字体、Python/Node 运行时与浏览器属于独立程序或独立资源，按各自许可证分发，不因组合分发而改变。
 - 逐组件的版本、来源 URL、许可证文本位置与证据行号见 [`docs/license-inventory.md`](docs/license-inventory.md)。
@@ -17,9 +17,7 @@
 | --- | --- | --- | --- | --- | --- |
 | A1 | dsh-chapter-whale 插件本体（插件外壳、`backend/manager`、`backend/integration`） | 0.7.0 | MIT（自有源码）；整体发行 `GPL-3.0-only` | https://github.com/thus-zhou/dsh-chapter-whale | 根 `LICENSE`；`LICENSES/MIT-chapter-whale.txt`；`LICENSES/GPL-3.0.txt` |
 | B1 | webnovel-writer 写作器 | 上游提交 `2dc4359e162bb2d165e6f4458dac8bab41475be9` | GPL-3.0-only | https://github.com/981029l/webnovel-writer | `backend/webnovel-writer/LICENSE`；`LICENSES/GPL-3.0.txt` |
-| C1 | Our Free Model（含 OFM 本地补丁） | 2.5.5（standalone 2.5.4），修订 `25151bab43ff28bfc0eef5a3dbec4443ecc6d2f2` | MIT | https://github.com/Ebony-Vinyl/dsh-our-free-model | `backend/vendor/our-free-model-source/LICENSE`；`LICENSES/MIT-our-free-model.txt` |
-| C2 | channel-pack（OFM 内嵌） | 随 C1 | MIT（Copyright (c) 2026 Jet） | 随 C1 | `backend/vendor/our-free-model-source/vendor/channel-pack/LICENSE` |
-| C3 | dsh-std（OFM 内嵌） | 随 C1 | MIT（Copyright (c) 2026 DSH Standard contributors） | 随 C1 | `backend/vendor/our-free-model-source/vendor/dsh-std/LICENSE` |
+| C1–C3 | Our Free Model（含 `channel-pack` / `dsh-std`） | **已移除** | MIT | https://github.com/Ebony-Vinyl/dsh-our-free-model | 已于 2026-12-08 从发行包与源码树彻底移除（关闭 F19/F101/F102） |
 | D1 | 番茄发布适配（`backend/fanqie_auto_publish`） | 无版本字段 | 未声明（待核验） | 维护者确认的来源说明，AI 辅助开发 | 目录内无 LICENSE；见 `docs/license-inventory.md` §2.4 |
 | E1 | Manrope（子集，界面名 Whale Geometric） | 无版本号 | OFL-1.1 | https://github.com/google/fonts/tree/main/ofl/manrope | `assets/fonts/manrope-OFL.txt` |
 | E2 | Noto Sans SC（子集，界面名 Whale Text） | 无版本号 | OFL-1.1 | https://github.com/google/fonts/tree/main/ofl/notosanssc | `assets/fonts/notosanssc-OFL.txt` |

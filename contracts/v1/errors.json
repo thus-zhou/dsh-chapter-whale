@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "errors": {
+    "invalid_request": {
+      "status": 422,
+      "retryable": false
+    },
+    "not_found": {
+      "status": 404,
+      "retryable": false
+    },
+    "forbidden": {
+      "status": 403,
+      "retryable": false
+    },
+    "approval_required": {
+      "status": 403,
+      "retryable": false
+    },
+    "scope_unenforceable": {
+      "status": 403,
+      "retryable": false
+    },
+    "stale_approval": {
+      "status": 409,
+      "retryable": false
+    },
+    "conflict": {
+      "status": 409,
+      "retryable": false
+    },
+    "revision_conflict": {
+      "status": 409,
+      "retryable": false
+    },
+    "idempotency_conflict": {
+      "status": 409,
+      "retryable": false
+    },
+    "resync_required": {
+      "status": 409,
+      "retryable": false
+    },
+    "needs_reconciliation": {
+      "status": 409,
+      "retryable": false
+    },
+    "budget_exceeded": {
+      "status": 402,
+      "retryable": false
+    },
+    "needs_login": {
+      "status": 401,
+      "retryable": false
+    },
+    "capability_unavailable": {
+      "status": 503,
+      "retryable": true
+    },
+    "rate_limited": {
+      "status": 429,
+      "retryable": true
+    },
+    "internal_error": {
+      "status": 500,
+      "retryable": true
+    },
+    "plugin_rejected": {
+      "status": 500,
+      "retryable": false
+    }
+  }
+}

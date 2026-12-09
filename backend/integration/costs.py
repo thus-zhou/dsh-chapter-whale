@@ -36,7 +36,7 @@ UNRECORDED_GAPS = {}
 _INITIALIZED_DBS = {}
 _INIT_GUARD = Lock()
 _CAP_FIELDS = ("requests_per_day", "request_tokens", "chapter_tokens",
-               "project_tokens", "chapter_cost_cny", "project_cost_cny")
+               "project_tokens", "chapter_cost_cny", "project_cost_cny", "daily_cost_cny")
 
 
 @contextmanager
@@ -329,6 +329,13 @@ def _enforce_resource_limits(db, project, day, chapter, policy, tokens, amount, 
         ("chapter_cost_cny", cost_of(chapter_rows), amount, "本章费用已到上限"),
         ("project_cost_cny", cost_of(active), amount, "本书费用已到上限"),
     )
+    if policy.get("daily_cost_cny") is not None:
+        # The author's daily spend cap covers every book, not only this one.
+        today_rows = db.execute("SELECT cost_cny,state FROM request_budget WHERE day=?"
+                                + (" AND id<>?" if exclude else ""),
+                                (day, exclude) if exclude else (day,)).fetchall()
+        checks = checks + (("daily_cost_cny", cost_of([row for row in today_rows if row["state"] != "released"]),
+                            amount, "今天的模型花费已到你设置的上限"),)
     for key, used, delta, message in checks:
         limit = policy.get(key)
         if limit is not None and Decimal(used) + Decimal(delta) > Decimal(limit):
@@ -370,7 +377,7 @@ def reserve_request(db_path, project, chapter, stage, *, tokens=0, cost_cny=None
     amount = None if cost_cny is None else Decimal(str(cost_cny))
     if count_only and amount is None:
         if (guard.get('budget_cap_cny') is not None
-                or any(policy.get(key) is not None for key in ("chapter_cost_cny", "project_cost_cny"))):
+                or any(policy.get(key) is not None for key in ("chapter_cost_cny", "project_cost_cny", "daily_cost_cny"))):
             conservative = reserve_cost if reserve_cost is not None else policy['unknown_reserve_cny']
             reserve_amount = Decimal(str(conservative))
             unknown_cost = 1 if reserve_amount > 0 else 0
@@ -598,7 +605,7 @@ def adopt_reservation(db_path, identity: str, *, tokens=None, cost_cny=None, lim
         directive_cap = (directive_guard or {}).get("budget_cap_cny")
         amount = Decimal(str(cost_cny if cost_cny is not None else row["cost_cny"] or "0"))
         if unpriced and (directive_cap is not None or any(
-                (limits or {}).get(key) is not None for key in ("chapter_cost_cny", "project_cost_cny"))):
+                (limits or {}).get(key) is not None for key in ("chapter_cost_cny", "project_cost_cny", "daily_cost_cny"))):
             amount = max(amount, Decimal(str((limits or {}).get("unknown_reserve_cny", "1"))))
             cost_cny = amount
         if limits is not None and any(limits.get(key) is not None for key in _CAP_FIELDS):
@@ -698,11 +705,11 @@ def budget_status(db_path, project=None, config=None, limits=None):
     day = _today()
     result = {'day': day, 'limits': {key: policy[key] for key in
                                      ('requests_per_day', 'request_tokens', 'chapter_tokens', 'chapter_cost_cny',
-                                      'project_tokens', 'project_cost_cny')},
+                                      'project_tokens', 'project_cost_cny', 'daily_cost_cny')},
               'unknown_reserve_cny': policy['unknown_reserve_cny'],
               'unlimited': not any(policy[key] is not None for key in
                                    ('requests_per_day', 'request_tokens', 'chapter_tokens',
-                                    'chapter_cost_cny', 'project_tokens', 'project_cost_cny'))}
+                                    'chapter_cost_cny', 'project_tokens', 'project_cost_cny', 'daily_cost_cny'))}
     if not db_path:
         return result
     db = connection(db_path)
@@ -970,6 +977,12 @@ class Attempt:
         self.event=None
         self.reservation=None
         if not self.db_path: return
+        meta = META.get()
+        if str(meta.get("external_ledger_owner") or "").strip() and meta.get("directive_guard") is None:
+            # An external UsageLedger already owns reservation and settlement for
+            # this call; skip legacy costs.db double-accounting while still
+            # collecting token usage via observe().
+            return
         capped = True  # A policy-read failure must not disable the budget.
         try:
             policy = META.get().get("resource_limits") or budget_limits()

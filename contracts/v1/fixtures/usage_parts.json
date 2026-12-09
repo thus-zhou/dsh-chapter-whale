@@ -1,0 +1,11 @@
+{
+  "attemptId": "at_01",
+  "uncachedInput": 800,
+  "cacheRead": 100,
+  "cacheWrite": 100,
+  "outputTotal": 200,
+  "reasoning": 50,
+  "reasoningIncludedInOutput": true,
+  "protocol": "openai-chat",
+  "source": "reported"
+}

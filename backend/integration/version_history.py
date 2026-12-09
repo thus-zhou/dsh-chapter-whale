@@ -264,3 +264,114 @@ def workbench(project, chapter: int, *, config=None) -> Dict[str, Any]:
         "preview": revision_plan.public(project, chapter).get("preview"),
         "best": best(project, chapter, config=config),
     }
+
+
+# Sources that mean "the author changed this by hand" (as opposed to the
+# writing engine or the agent).  Rolling such a chapter back would throw away
+# the author's own work, so a rewind preview calls it a conflict.
+AUTHOR_SOURCES = frozenset({"author_edit", "manual", "author_new", "author_confirmed", "client",
+                            "chapter_editor", "imported"})
+
+
+def _instant(value: Any):
+    from datetime import datetime, timezone
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def changes_since(project, at: str) -> Dict[str, Any]:
+    """Which chapters changed after ``at`` and what rolling each back would do.
+
+    Read only.  For every chapter whose current text differs from the text it
+    had at ``at`` this reports one row:
+
+    * ``action`` ``restore`` (go back to ``to_version``) or ``trash`` (the
+      chapter did not exist yet, so rolling back moves it to the recycle bin);
+    * ``blocked`` with a reason when it must not be touched: it has been
+      published or staged for publishing, or (for ``trash``) it is not the
+      last chapter;
+    * ``conflict`` ``author_edit`` when the author edited it by hand after
+      ``at``.
+
+    Chapters with no saved history at all are listed under ``unknown``: their
+    past cannot be reconstructed, so they are never rolled back.
+    """
+    from . import chapter_editor
+
+    moment = _instant(at)
+    if moment is None:
+        raise ValueError("时间点无效")
+    index = chapter_versions.load_index(project)
+    entries = index.get("chapters") or {}
+    on_disk = chapter_versions.chapter_map(project)
+    numbers = sorted({int(key) for key in entries if str(key).isdigit()} | set(on_disk))
+    rows: List[Dict[str, Any]] = []
+    unknown: List[int] = []
+    last = max(on_disk) if on_disk else 0
+    for number in numbers:
+        entry = entries.get(str(number)) or {}
+        versions = [meta for meta in (entry.get("versions") or []) if isinstance(meta, dict)]
+        if not versions:
+            if number in on_disk:
+                unknown.append(number)
+            continue
+        current = chapter_versions.current_version(project, number, index=index)
+        if number not in on_disk:
+            continue  # already gone (deleted or moved to the recycle bin)
+        before = [meta for meta in versions if (_instant(meta.get("created_at")) or moment) <= moment]
+        after = [meta for meta in versions if (_instant(meta.get("created_at")) or moment) > moment]
+        if not after:
+            continue
+        target = before[-1] if before else None
+        if target is not None and current is not None and target.get("sha256") == current.get("sha256") \
+                and (target.get("title") or "") == (current.get("title") or ""):
+            continue
+        if target is None and any(meta.get("source") in ("legacy-adopted", "originals-legacy") for meta in versions):
+            unknown.append(number)
+            continue
+        title = (current or {}).get("title") or chapter_versions.parse_chapter_name(on_disk[number].name)[1]
+        row: Dict[str, Any] = {
+            "chapter": number,
+            "title": title,
+            "action": "restore" if target is not None else "trash",
+            "from_version": (current or {}).get("version_id") or (current or {}).get("sha256"),
+            "from_sha256": (current or {}).get("sha256"),
+            "to_version": (target or {}).get("version_id") or (target or {}).get("sha256"),
+            "to_sha256": (target or {}).get("sha256"),
+            "to_created_at": (target or {}).get("created_at"),
+            "changes": len(after),
+            "sources": sorted({str(meta.get("source") or "") for meta in after} - {""}),
+            "conflict": "author_edit" if any(meta.get("source") in AUTHOR_SOURCES for meta in after) else None,
+            "blocked": None,
+        }
+        try:
+            published = chapter_editor._published_state(project, number, fail_closed=True)["status"]
+        except Exception:  # noqa: BLE001 - unreadable receipts must fail closed
+            published = "unknown_receipts_corrupt"
+        if published in ("published", "staged", "unknown_receipts_corrupt"):
+            row["blocked"] = {"published": "published", "staged": "staged"}.get(published, "receipts_unreadable")
+        rows.append(row)
+    # New chapters go to the recycle bin from the end backwards, so only a
+    # run of them at the very end of the book can go; a new chapter with an
+    # older chapter after it stays.
+    trashable = {row["chapter"] for row in rows if row["action"] == "trash" and not row["blocked"]}
+    tail = set()
+    number = last
+    while number in trashable:
+        tail.add(number)
+        number -= 1
+    for row in rows:
+        if row["action"] == "trash" and not row["blocked"] and row["chapter"] not in tail:
+            row["blocked"] = "not_last_chapter"
+    return {"schema_version": SCHEMA_VERSION, "at": at, "chapters": rows, "unknown": unknown}

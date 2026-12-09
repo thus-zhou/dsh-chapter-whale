@@ -82,9 +82,13 @@ test('installed files are compared against the manifest', async () => {
     await mkdir(join(root, 'manager'), { recursive: true });
     const body = 'print("ok")\n';
     await writeFile(join(root, 'manager', 'app.py'), body);
-    const manifest = { files: { 'backend/manager/app.py': createHash('sha256').update(body).digest('hex') } };
+    const bridge = 'packages/host-dsh/dist/index.js';
+    const manifest = { files: {
+      'backend/manager/app.py': createHash('sha256').update(body).digest('hex'),
+      [bridge]: createHash('sha256').update(await readFile(new URL('../' + bridge, import.meta.url))).digest('hex'),
+    } };
     const good = await verifyInstalled(root, manifest, ['manager']);
-    assert.equal(good.checked, 1);
+    assert.equal(good.checked, 2);
     assert.deepEqual(good.mismatched, []);
     assert.deepEqual(good.missing, []);
 

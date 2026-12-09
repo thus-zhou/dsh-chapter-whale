@@ -29,22 +29,8 @@ class ReleaseRegression(unittest.TestCase):
             self.assertEqual(result['entities']['status'], 'failed')
 
     def test_free_pool_forwards_and_restores_thinking_scope(self):
-        states=[]
-        class Client:
-            @contextmanager
-            def without_thinking(self):
-                states.append('enter')
-                try: yield
-                finally: states.append('exit')
-            async def chat(self, messages, **kwargs):
-                states.append('request')
-                return 'test'
-        pool = free_pool.FreePoolClient('E', {'providers': {'free-pool': {'base_url': 'http://127.0.0.1:1'}}}, lambda row: Client())
-        with patch.object(pool, '_choices', return_value=('project', [{'model_id': 'test/model'}])), patch.object(pool, '_client', return_value=Client()), patch.object(free_pool, 'recovered'):
-            with pool.without_thinking():
-                self.assertEqual(asyncio.run(pool.chat([])), 'test')
-            self.assertFalse(pool._thinking_disabled.get())
-        self.assertEqual(states, ['enter', 'request', 'exit'])
+        with self.assertRaises(ValueError):
+            free_pool.FreePoolClient('E', {'providers': {'free-pool': {'base_url': 'http://127.0.0.1:1'}}}, lambda row: None)
 
     def test_legacy_confirmation_is_not_unattended(self):
         from integration import scheduler

@@ -76,6 +76,8 @@ tools: Read, Grep, Bash
     ]
   },
   "rag": {
+    "source": "rag_recall",
+    "trust": "untrusted_reference",
     "related_scenes": [
       {"chapter": 45, "scene": 2, "summary": "相关场景摘要", "relevance": 0.85}
     ]

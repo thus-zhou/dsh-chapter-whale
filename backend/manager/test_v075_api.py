@@ -468,12 +468,10 @@ class V075ManagerApiTests(unittest.TestCase):
                         "set_default": True,
                     },
                 )
-                self.assertEqual(r_pool.status_code, 200, r_pool.text)
-                clear_rec.assert_called_once()
-                saved = json.loads(cfg_path.read_text(encoding="utf-8"))
-                self.assertEqual(saved["default_binding"]["provider_id"], "free-pool")
-                self.assertIn(str(proj.resolve()),
-                              [str(Path(p).resolve()) for p in saved["providers"]["free-pool"]["allowed_projects"]])
+                self.assertEqual(r_pool.status_code, 410, r_pool.text)
+                r_status = client.get("/api/free-model/status", headers=HEADERS)
+                self.assertEqual(r_status.status_code, 200, r_status.text)
+                self.assertTrue(r_status.json()["removed"])
 
 
 if __name__ == "__main__":

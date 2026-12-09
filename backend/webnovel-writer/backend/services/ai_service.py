@@ -105,11 +105,21 @@ class AIHTTPError(RuntimeError):
                             'invalid_api_key','account_deactivated','rate_limit_exceeded'})
     HARD_CODES = SAFE_CODES - {'rate_limit_exceeded'}
 
-    def __init__(self,status,error_code=None):
+    def __init__(self,status,error_code=None,detail=None):
         self.http_status=status
         self.error_code=error_code if error_code in self.SAFE_CODES else None
         self.retryable=False if self.error_code in self.HARD_CODES else status==429 or status>=500
-        super().__init__(f'AI API returned HTTP {status}')
+        self.detail=self.safe_detail(detail)
+        super().__init__(f'AI API returned HTTP {status}'+(f': {self.detail}' if self.detail else ''))
+
+    @staticmethod
+    def safe_detail(text):
+        """The provider's own error message, short and with anything key-like masked."""
+        if not isinstance(text,str) or not text.strip():
+            return ''
+        text=re.sub(r'(sk|rk|pk|ak|key|token|bearer)[-_ ]?[A-Za-z0-9._-]{8,}','***',text.strip(),flags=re.I)
+        text=re.sub(r'[A-Za-z0-9_-]{32,}','***',text)
+        return ' '.join(text.split())[:200]
 
 
 class AIOutputError(ValueError):
@@ -199,15 +209,62 @@ class AIService:
             return False
         return host in {'127.0.0.1', 'localhost', '::1'}
 
-    def _reasoning_options(self):
-        # User settings take precedence over automatic stage recommendations.
+    # Thinking models count their chain of thought against max_tokens, so a
+    # caller's budget for the visible answer would be spent on reasoning and
+    # come back empty. Add headroom for the requested level on top.
+    _THINKING_HEADROOM={'minimal':1024,'low':4096,'medium':8192,'high':16384,'xhigh':24576,'max':32768}
+    _THINKING_CEILING=65536
+
+    @classmethod
+    def _thinking_level(cls, options):
+        if not isinstance(options, dict) or not options:
+            return None
+        thinking=options.get('thinking')
+        if isinstance(thinking, dict) and thinking.get('type')=='disabled':
+            return None
+        if options.get('enable_thinking') is False:
+            return None
+        reasoning=options.get('reasoning')
+        if isinstance(reasoning, dict):
+            if reasoning.get('enabled') is False:
+                return None
+            level=reasoning.get('effort')
+        else:
+            level=options.get('reasoning_effort')
+        if level in (None, '') and isinstance(thinking, dict) and thinking.get('type')=='enabled':
+            level='medium'
+        if level in (None, '', 'none', 'off'):
+            return 'medium' if options.get('enable_thinking') is True else None
+        return str(level)
+
+    @classmethod
+    def _with_thinking_headroom(cls, max_tokens, options):
+        level=cls._thinking_level(options)
+        if level is None or not isinstance(max_tokens, int) or max_tokens <= 0:
+            return max_tokens
+        extra=cls._THINKING_HEADROOM.get(level, 8192)
+        return max(max_tokens, min(max_tokens + extra, cls._THINKING_CEILING))
+
+    def _reasoning_options(self, effort=None):
+        # User settings take precedence over automatic stage recommendations;
+        # an explicit Agent request effort is scoped to this invocation only.
+        if effort is not None and effort not in {'auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}:
+            raise ValueError('Unsupported reasoning effort')
+        setting = self.reasoning_setting if effort is None else effort
         # Gateways accept OpenAI effort names and map their native levels.
-        if self.reasoning_setting!='auto':
+        if setting!='auto':
+            try:
+                from integration import reasoning as _profiles
+            except ImportError:  # standalone writer without the integration package
+                _profiles = None
+            if _profiles is not None and _profiles.profile(self.model, self.base_url)[1]:
+                # Provider-native fields for the nearest level this model honours.
+                return _profiles.native_options(self.model, self.base_url, setting)
             native=self.model.casefold().split('/')[-1]
             local=urlsplit(self.base_url).hostname in {'127.0.0.1','localhost','::1'}
             if not local and (native.startswith('deepseek-') or native.startswith('glm-')):
-                return {'thinking':{'type':'disabled'}} if self.reasoning_setting=='off' else {'thinking':{'type':'enabled'},'reasoning_effort':self.reasoning_setting}
-            return {'reasoning_effort':'none' if self.reasoning_setting=='off' else self.reasoning_setting}
+                return {'thinking':{'type':'disabled'}} if setting=='off' else {'thinking':{'type':'enabled'},'reasoning_effort':setting}
+            return {'reasoning_effort':'none' if setting=='off' else setting}
         if self.provider_managed_tokens:
             # Auto means the provider's default, not an implicit per-stage
             # low effort or a hidden without_thinking override.
@@ -263,6 +320,8 @@ class AIService:
             "stream": False
         }
         payload.update(self._reasoning_options())
+        if "max_tokens" in payload:
+            payload["max_tokens"] = self._with_thinking_headroom(payload["max_tokens"], payload)
 
         # 添加 response_format 参数（强制 JSON 输出）
         if response_format in {"json", "json_object"}:
@@ -340,12 +399,34 @@ class AIService:
                 meter.finish()
 
 
+    def _reasoning_echo(self, messages: List[Dict]) -> List[Dict]:
+        """Echo reasoning on assistant tool-call turns the way each vendor wants.
+
+        DeepSeek's thinking mode answers HTTP 400 unless every assistant turn
+        with tool calls carries ``reasoning_content``, even an empty one.
+        Other vendors get the field only when it has text."""
+        try:
+            host = (urlsplit(self.base_url or "").hostname or "").lower()
+        except ValueError:
+            host = ""
+        deepseek = host.endswith("deepseek.com")
+        out = []
+        for message in messages:
+            if isinstance(message, dict) and message.get("role") == "assistant" and "reasoning_content" in message:
+                if message.get("tool_calls") and deepseek:
+                    message = {**message, "reasoning_content": str(message.get("reasoning_content") or "")}
+                elif not message.get("reasoning_content"):
+                    message = {k: v for k, v in message.items() if k != "reasoning_content"}
+            out.append(message)
+        return out
+
     async def chat_with_tools(
         self,
         messages: List[Dict],
         tools: List[Dict],
         temperature: float = 0.3,
         max_tokens: int = 2000,
+        effort=None,
     ) -> Dict[str, Any]:
         """带 function calling 的单轮请求（agent 侦查阶段专用）。
 
@@ -366,14 +447,16 @@ class AIService:
 
         payload = {
             "model": self.model,
-            "messages": messages,
+            "messages": self._reasoning_echo(messages),
             "temperature": temperature,
             **({} if self.provider_managed_tokens else {"max_tokens": max_tokens}),
             "stream": False,
             "tools": tools,
             "tool_choice": "auto",
         }
-        payload.update(self._reasoning_options())
+        payload.update(self._reasoning_options(effort))
+        if "max_tokens" in payload:
+            payload["max_tokens"] = self._with_thinking_headroom(payload["max_tokens"], payload)
 
         self._debug(f"AI Tools Request (Model: {self.model}, tools={len(tools)})")
 
@@ -397,17 +480,19 @@ class AIService:
                                     f"Provider rejected tools (HTTP {response.status})"
                                 )
                             code = None
+                            detail = None
                             try:
                                 error_data = json.loads(error_text)
                                 error = error_data.get("error") if isinstance(error_data, dict) else None
                                 if isinstance(error, dict):
+                                    detail = error.get("message")
                                     for candidate in (error.get("code"), error.get("type")):
                                         if isinstance(candidate, str) and candidate in AIHTTPError.SAFE_CODES:
                                             code = candidate
                                             break
                             except (ValueError, TypeError):
                                 pass
-                            raise AIHTTPError(response.status, code)
+                            raise AIHTTPError(response.status, code, detail)
 
                         data = await response.json()
                         meter.observe(data)
@@ -436,9 +521,13 @@ class AIService:
                                 "name": fn.get("name", ""),
                                 "arguments": args,
                             })
+                        # Thinking models (DeepSeek, Kimi, Qwen...) require the
+                        # reasoning to be sent back with the tool-call turn.
                         return {
                             "content": message.get("content") or "",
                             "tool_calls": tool_calls,
+                            "reasoning_content": message.get("reasoning_content") or "",
+                            "usage": data.get("usage"),
                         }
             except ToolsUnsupportedError:
                 raise
@@ -510,6 +599,8 @@ class AIService:
                 "stream": True
             }
             payload.update(self._reasoning_options())
+            if "max_tokens" in payload:
+                payload["max_tokens"] = self._with_thinking_headroom(payload["max_tokens"], payload)
             if request_usage:
                 payload["stream_options"] = {"include_usage":True}
             meter = costs.Attempt(self.base_url,self.model,payload,attempt+1,secret=self.api_key)

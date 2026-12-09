@@ -25,9 +25,7 @@
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | A1 | dsh-chapter-whale 插件本体（`index.js`、`client.js`、`managed-runtime.mjs`、`locale/`、`backend/manager`、`backend/integration`） | 0.5.0（`package.json:3`） | https://github.com/thus-zhou/dsh-chapter-whale（`package.json:12-19`） | MIT | `LICENSE:1-21`（1082 B）；`LICENSES/MIT-chapter-whale.txt` | 自有代码 | 源码 |
 | B1 | webnovel-writer 写作器（内嵌） | 上游提交 `2dc4359e162bb2d165e6f4458dac8bab41475be9`（2026-07-25，上游无版本号字段） | https://github.com/981029l/webnovel-writer | GPL-3.0-only | `backend/webnovel-writer/README.md:3`、`:508-510`；`backend/webnovel-writer/LICENSE:1-2`（35149 B / 674 行） | 是（29 个文件，见 §2.2） | 源码 |
-| C1 | Our Free Model（`backend/vendor/our-free-model-source`） | 元包 2.5.5（`package.json:3`）；standalone 2.5.4（`packages/standalone/package.json:3`）；锁定修订 `25151bab43ff28bfc0eef5a3dbec4443ecc6d2f2` | https://github.com/Ebony-Vinyl/dsh-our-free-model（`backend/vendor/ofm-source-lock.json:2-3`） | MIT | `backend/vendor/our-free-model-source/LICENSE:1-3`；`package.json:66` | 是（4 项本地补丁，见 §2.3） | 源码 |
-| C2 | channel-pack（OFM 内嵌） | 随 C1 锁定修订 | 随 C1 | MIT | `backend/vendor/our-free-model-source/vendor/channel-pack/LICENSE:1-3`（Copyright (c) 2026 Jet） | 随 C1 | 源码 |
-| C3 | dsh-std（OFM 内嵌） | 随 C1 锁定修订 | 随 C1 | MIT | `backend/vendor/our-free-model-source/vendor/dsh-std/LICENSE:1-3`（Copyright (c) 2026 DSH Standard contributors） | 随 C1 | 源码 |
+| C1–C3 | Our Free Model（含 `channel-pack` / `dsh-std`） | **已移除（2026-12-08）** | https://github.com/Ebony-Vinyl/dsh-our-free-model | MIT | 已从仓库与发行包彻底移除（含 `ofm-source-lock.json`），关闭 F19/F101/F102 | 是（已移除） | 已移除 |
 | D1 | 番茄发布适配（`backend/fanqie_auto_publish`） | 无版本字段 | 仓库内组件；`THIRD_PARTY_NOTICES.md` 记为“AI 辅助开发，依据维护者确认的来源说明” | **未声明 → 待核验** | `backend/fanqie_auto_publish/README.md` 无许可章节；目录内无 LICENSE 文件 | 自有/来源待核 | 源码 |
 | E1 | Manrope（子集，`Whale Geometric`） | 无版本号；来源仓库当前版本 | https://github.com/google/fonts/tree/main/ofl/manrope（`assets/fonts/README.md:7`） | OFL-1.1 | `assets/fonts/manrope-OFL.txt:1`、`:3`、`:9` | 是（子集化、改名、转 WOFF2，`assets/fonts/README.md:11`） | 二进制（woff2） |
 | E2 | Noto Sans SC（子集，`Whale Text`） | 无版本号 | https://github.com/google/fonts/tree/main/ofl/notosanssc（`assets/fonts/README.md:8`） | OFL-1.1 | `assets/fonts/notosanssc-OFL.txt:1`、`:3`、`:9` | 同上 | 二进制（woff2） |
@@ -99,7 +97,7 @@
 | 版本：元包 2.5.5 / standalone 2.5.4 | `backend/vendor/our-free-model-source/package.json:3`；`packages/standalone/package.json:3` |
 | 内嵌 channel-pack：MIT，`Copyright (c) 2026 Jet` | `backend/vendor/our-free-model-source/vendor/channel-pack/LICENSE:1-3` |
 | 内嵌 dsh-std：MIT，`Copyright (c) 2026 DSH Standard contributors` | `backend/vendor/our-free-model-source/vendor/dsh-std/LICENSE:1-3` |
-| 文件级完整性清单（92 个文件 sha256） | `backend/vendor/ofm-source-lock.json` 的 `files` 字段 |
+| 文件级完整性清单（96 项 sha256，含三份 LICENSE） | `backend/vendor/ofm-source-lock.json` 的 `files` 字段 |
 
 ### 2.4 发布适配（D1）
 

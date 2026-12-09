@@ -16,15 +16,16 @@ export const PACKAGE_ROOT = dirname(fileURLToPath(import.meta.url));
 let expectedRelease;
 export function expectedManagerRelease() {
   if (expectedRelease) return expectedRelease;
-  const files = Object.keys(JSON.parse(readFileSync(join(PACKAGE_ROOT, 'runtime-manifest.json'), 'utf8')).files);
+  const files = Object.keys(JSON.parse(readFileSync(join(PACKAGE_ROOT, 'runtime-manifest.json'), 'utf8')).files)
+    .filter((n) => existsSync(join(PACKAGE_ROOT, n)));
   const groups = [
     files.filter(n => /^backend\/integration\/[^/]+\.py$/.test(n)).sort(),
     files.filter(n => /^backend\/manager\/[^/]+\.py$/.test(n)).sort(),
     files.filter(n => /^backend\/manager\/static\/[^/]+\.[^/]+$/.test(n)).sort(),
     ['backend/fanqie_auto_publish/publish.py', 'backend/fanqie_auto_publish/publication_safety.py'],
     files.filter(n => /^backend\/integration\/[^/]+\.mjs$/.test(n)).sort(),
-    ['backend/vendor/ofm-source-lock.json'],
     ['ai_service.py', 'skill_executor.py'].map(n => `backend/webnovel-writer/backend/services/${n}`),
+    files.filter(n => /^backend\/cw_[^/]+\/.*\.py$/.test(n)).sort(),
   ];
   const digest = createHash('sha256');
   for (const name of groups.flat()) {
@@ -85,12 +86,12 @@ export function macPythonCandidates(homeDir = process.env.HOME || homedir()) {
     candidates.push(`/Library/Frameworks/Python.framework/Versions/${minor}/bin/python3`);
   }
   candidates.push(posix.join(homeDir, '.pyenv', 'shims', 'python3'));
-  candidates.push('python3');
+  candidates.push('python3.13', 'python3.12', 'python3.11', 'python3');
   return [...new Set(candidates.filter(Boolean))];
 }
 
 export function findMacPython(candidates = macPythonCandidates()) {
-  const probe = 'import sys, venv; assert sys.version_info >= (3, 11); print(sys.executable)';
+  const probe = 'import sys, venv; assert (3, 11) <= sys.version_info[:2] <= (3, 13); print(sys.executable)';
   for (const candidate of candidates) {
     if (candidate.startsWith('/') && !existsSync(candidate)) continue;
     try {
@@ -101,10 +102,10 @@ export function findMacPython(candidates = macPythonCandidates()) {
       }).trim();
       if (resolved) return resolved;
     } catch {
-      /* continue searching Python 3.11+ candidates */
+      /* continue searching Python 3.11-3.13 candidates */
     }
   }
-  throw new Error('未检测到 macOS 所需的 Python 3.11+ 环境。请先执行 brew install python@3.13 或从 https://www.python.org/downloads/macos/ 安装 Python 3.11+ 后重启 DSH（或在插件配置中填写 python 路径）。');
+  throw new Error('未检测到 macOS 所需的 Python 3.11–3.13 环境。请先执行 brew install python@3.13 或从 https://www.python.org/downloads/macos/ 安装 Python 3.13 后重启 DSH（或在插件配置中填写 python 路径）。');
 }
 
 // 没有签名清单与可信公钥，自动跟随新版本的能力保持关闭。
@@ -159,6 +160,15 @@ export async function extractPackage(archive, destination) {
 export async function verifyInstalled(rootDir, manifest, names) {
   const { readFile: read } = await import('node:fs/promises');
   const result = { checked: 0, missing: [], mismatched: [] };
+  // The host imports the bridge from the installed npm package.
+  const bridge = 'packages/host-dsh/dist/index.js';
+  try {
+    const actual = createHash('sha256').update(await read(join(PACKAGE_ROOT, bridge))).digest('hex');
+    result.checked += 1;
+    if (actual !== manifest.files?.[bridge]) result.mismatched.push(bridge);
+  } catch {
+    result.missing.push(bridge);
+  }
   for (const [name, hash] of Object.entries(manifest.files || {})) {
     if (!names.some((prefix) => name.startsWith(`backend/${prefix}/`))) continue;
     const path = join(rootDir, name.slice('backend/'.length));
@@ -234,7 +244,8 @@ export async function downloadRuntime(workspace, manifest) {
 //   runtimeSource —— 内置 runtime，或按发行清单下载并逐一校验过的 runtime 包。
 // 下载包即使夹带 backend 目录也不会被复制或执行，否则一次降级下载就能悄悄把
 // 新版本代码换成旧后端。
-const CODE_TREES = ['manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish', 'vendor'];
+const CODE_TREES = ['manager', 'integration', 'webnovel-writer', 'fanqie_auto_publish',
+  'cw_core', 'cw_domain', 'cw_adapters', 'cw_migrate', 'cw_app'];
 // 作者数据与登录态：升级清理永远不碰。
 const AUTHOR_DATA_TREES = ['accounts', 'books', 'integration_data', 'playwright-browsers', '.venv'];
 const PROTECTED_NAMES = new Set(['.env', '.chapter-whale-release.json', 'scheduler.json', '.publish.json',
@@ -352,6 +363,9 @@ async function prepareDarwinManaged(config, manifest, codeRoot, codeFiles) {
   }
   const reqPath = join(PACKAGE_ROOT, 'deploy', 'macos', 'requirements-macos.txt');
   const reqSha = createHash('sha256').update(await readFile(reqPath)).digest('hex');
+  if (manifest.files?.['deploy/macos/requirements-macos.txt'] !== reqSha) {
+    throw new Error('macOS 依赖锁与发行清单不一致。');
+  }
   await mkdir(config.rootDir, { recursive: true });
   if ((await lstat(config.rootDir)).isSymbolicLink()) throw new Error('工作目录不能是符号链接。');
   const marker = join(config.rootDir, '.chapter-whale-release.json');
@@ -364,7 +378,7 @@ async function prepareDarwinManaged(config, manifest, codeRoot, codeFiles) {
     && existsSync(config.python)
     && existsSync(config.entry);
   if (sameCandidate) {
-    const spot = await verifyInstalled(config.rootDir, manifest, ['manager', 'integration']);
+    const spot = await verifyInstalled(config.rootDir, manifest, ['manager', 'integration', ...CODE_TREES.filter(n => n.startsWith('cw_'))]);
     if (spot.missing.length || spot.mismatched.length) {
       config.entryExists = false;
       throw new Error('已安装的后端与发行清单不一致，请重新安装完整发行包。');
@@ -386,15 +400,11 @@ async function prepareDarwinManaged(config, manifest, codeRoot, codeFiles) {
     const venvDir = join(config.rootDir, '.venv');
     let depsReady = false;
     if (existsSync(venvPy) && installed?.requirementsSha256 === reqSha) {
-      if (process.env.CHAPTER_WHALE_SKIP_MAC_PIP === '1') {
+      try {
+        await execFileAsync(venvPy, ['-c', 'import fastapi, uvicorn, pydantic, httpx, aiohttp, filelock, tzdata, multipart, aiofiles, PIL, requests, playwright'], { timeout: 10_000 });
         depsReady = true;
-      } else {
-        try {
-          await execFileAsync(venvPy, ['-c', 'import fastapi, uvicorn, pydantic, httpx, aiohttp, filelock, tzdata, multipart, aiofiles, PIL, requests, playwright'], { timeout: 10_000 });
-          depsReady = true;
-        } catch {
-          depsReady = false;
-        }
+      } catch {
+        depsReady = false;
       }
     }
     if (!depsReady) {
@@ -402,12 +412,11 @@ async function prepareDarwinManaged(config, manifest, codeRoot, codeFiles) {
         const basePython = findMacPython();
         await execFileAsync(basePython, ['-m', 'venv', venvDir], { timeout: 120_000 });
       }
-      if (process.env.CHAPTER_WHALE_SKIP_MAC_PIP !== '1') {
-        await execFileAsync(venvPy, ['-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '-r', reqPath], {
-          timeout: 10 * 60 * 1000,
-          env: { ...process.env, PIP_DISABLE_PIP_VERSION_CHECK: '1', PIP_REQUIRE_VIRTUALENV: '0' },
-        });
-      }
+      await execFileAsync(venvPy, ['-m', 'pip', 'install', '--disable-pip-version-check', '--no-input',
+        '--require-hashes', '--only-binary=:all:', '--force-reinstall', '-r', reqPath], {
+        timeout: 10 * 60 * 1000,
+        env: { ...process.env, PIP_DISABLE_PIP_VERSION_CHECK: '1', PIP_REQUIRE_VIRTUALENV: '1' },
+      });
     }
     await mkdir(join(config.rootDir, 'integration_data'), { recursive: true, mode: 0o700 });
     const verification = await verifyInstalled(config.rootDir, manifest, CODE_TREES);
@@ -457,7 +466,7 @@ export async function prepareManaged(config) {
     const sameCandidate = installed?.buildId === manifest.buildId
       && (installed?.runtimeBuildId ?? installed?.buildId) === expectedRuntimeBuildId;
     if (sameCandidate && existsSync(config.python) && existsSync(config.entry)) {
-      const spot = await verifyInstalled(config.rootDir, manifest, ['manager', 'integration']);
+      const spot = await verifyInstalled(config.rootDir, manifest, ['manager', 'integration', ...CODE_TREES.filter(n => n.startsWith('cw_'))]);
       if (spot.missing.length || spot.mismatched.length) {
         config.entryExists = false;
         throw new Error('已安装的后端与发行清单不一致，请重新安装完整发行包。');

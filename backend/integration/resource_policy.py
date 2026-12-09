@@ -3,12 +3,13 @@ from . import context_budget
 
 DEFAULTS = {'requests_per_day': None, 'request_tokens': None, 'chapter_tokens': None,
             'chapter_cost_cny': None, 'project_tokens': None, 'project_cost_cny': None,
+            'daily_cost_cny': None,
             'unknown_reserve_cny': '1', 'revision_rounds': 1, 'network_attempts': 2,
             'context_profile': context_budget.DEFAULT_PROFILE,
             'model_window': None, 'output_tokens': 4096, 'safety_tokens': 1024}
 _INT_KEYS = ('requests_per_day', 'request_tokens', 'chapter_tokens',
              'project_tokens', 'model_window', 'output_tokens', 'safety_tokens')
-_COST_KEYS = ('chapter_cost_cny', 'project_cost_cny')
+_COST_KEYS = ('chapter_cost_cny', 'project_cost_cny', 'daily_cost_cny')
 
 
 def _optional_int(value, label, low, high):

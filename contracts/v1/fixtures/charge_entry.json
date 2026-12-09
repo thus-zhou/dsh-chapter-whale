@@ -1,0 +1,10 @@
+{
+  "entryId": "ce_01",
+  "attemptId": "at_01",
+  "chargeKind": "rated",
+  "currency": "CNY",
+  "amount": "0.00365",
+  "adjustment": "charge",
+  "sourceRef": "price:pr_01",
+  "rev": 1
+}

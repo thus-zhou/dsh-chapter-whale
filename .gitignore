@@ -1,5 +1,5 @@
 node_modules/
-runtime/
+/runtime/
 *.tgz
 .tmp/
 verification/
@@ -9,7 +9,11 @@ backend/accounts/
 backend/books/
 backend/integration_data/
 backend/playwright-browsers/
+.chapterwhale/
+**/.chapterwhale/
 .env
 .v0*/
 test/release-cache/
 test/ws-*/
+# 源码包目录（与用户数据 backend/books/ 不同），不得被 npm 打包忽略
+!backend/cw_domain/books/
