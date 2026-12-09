@@ -914,6 +914,8 @@ class SkillExecutor:
     # ==================== 风格范文（scene demos） ====================
 
     # 反 AI 腔硬约束：所有题材通用，随正文写作 prompt 注入
+    REVIEW_TOKEN_BUDGETS = (12000, 24000)
+
     ANTI_AI_STYLE_INSTRUCTION = (
         "【反AI腔硬约束（必须遵守）】\n"
         '1. 禁止用单字或两字成段制造情绪（如"痛。""他一震。""冷。"），全章此类段落不得超过2处，且不得用于开篇前3段。\n'
@@ -926,7 +928,8 @@ class SkillExecutor:
         "8. 旁白不替读者总结意义：禁止“这句话像一把刀挑开了死局”“那是……”“谁写，谁死。”这类点评和格言，意义交给人物反应与后果。\n"
         "9. 强度副词和套路身体反应全章合计不超过5处（死死、狠狠、疯狂、冰冷、精准、彻底、惨白、瞳孔骤缩、指节发白、后背发凉），换成这个人此刻才会有的具体反应。\n"
         "10. 不用工程术语替人物思考：少用程序、逻辑、闭环、机制、物理、锚定、参数；人物用自己的行话和土比方说话。精确到秒、度、毫米的读数只在推动情节时出现。\n"
-        "11. 对话要有人味：各人口吻不同，允许口头语和语气词（吧、呢、啊、嘛）、打断、答非所问和玩笑，不要每句都像汇报（错：“收到。三号位不动。”连写十句）。\n"
+        "11. 对话要有人味：各人口吻不同；全章至少四分之一的对白带口语成分（语气词吧/呢/啊/嘛/哎、口头禅、说半截的话、反问、打岔），允许答非所问和玩笑，不要每句都像汇报。"
+        "错：“不能去。”“我没说去。”“等也不能去。”对：“去？你疯了吧。”“我又没说要去……你急什么。”“我急？上回是谁嘴一快把自己搭进去的？”\n"
         "12. 给主角内心和生活：写他的判断、犹豫、吐槽和私心；紧张段落之间留一点日常、幽默或疲惫的喘息。\n"
         "13. 同一句式全章不超过2次：“不是A，是B”的翻转、“没有X，没有Y”的否定排比、“那不是……”的揭底句。\n"
         "14. 不写会议纪要：签字、复述、表决、登记这类程序只写关键的一次动作，其余一句带过，篇幅留给冲突和人物。"
@@ -1722,7 +1725,9 @@ class SkillExecutor:
         from services.ai_service import AIOutputError
         # Retry only unusable model output here; HTTP/authentication failures
         # propagate immediately. Both calls are metered, and no partial edit is applied.
-        for budget in (4000, 12000):
+        # Thinking models (DeepSeek V4.1 Flash) spend thousands of tokens before
+        # the JSON; 4000 came back empty in real runs.
+        for budget in (8000, 16000):
             raw = await self.ai_service.chat(
                 [{"role": "user", "content": prompt}],
                 temperature=0.1, max_tokens=budget, response_format="json_object",
@@ -1740,7 +1745,7 @@ class SkillExecutor:
                     raise AIOutputError('定点修补必须返回明确的edits数组，未把无效结果当作修订完成')
                 break
             except AIOutputError:
-                if budget == 12000:
+                if budget == 16000:
                     raise
                 prompt += '\n上次输出截断或格式无效。直接输出完整 JSON 对象及 edits 数组；精简理由和修改范围，不重复整章。'
         edits = data['edits']
@@ -5062,20 +5067,28 @@ class SkillExecutor:
             system_prompt+="\n【D 专项审查】检查人物成长是否符合弧线，伏笔是否按计划埋设/回收。只根据已有正文和当前章节细纲判断，不把未来计划当成已发生事实；若矛盾或到期未回收，判需修改。\n"+json.dumps(references,ensure_ascii=False)[:8000]
         # 4. 调用 AI
         try:
-             result_chunks = []
-             async for chunk in self.ai_service.chat_stream(
-                [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}],
-                temperature=0.3,
-                max_tokens=6000
-             ):
-                 if chunk and chunk.startswith("[ERROR]"):
-                     return {"success": False, "error": chunk, "review_decision": "unknown", "needs_revision": None}
-                 if chunk:
-                     result_chunks.append(chunk)
-             if getattr(self.ai_service, 'last_finish_reason', None) == 'length':
-                 return {'success':False,'error':'审查输出预算耗尽，未得到完整审查','review_decision':'unknown','needs_revision':None}
-             result_str = "".join(result_chunks).strip()
-             if not result_str:
+             # Thinking models spend most of a 6000-token cap on reasoning and
+             # return an empty or truncated review (seen on DeepSeek V4.1 Flash).
+             # Start larger and retry once with more room before giving up.
+             for review_budget in self.REVIEW_TOKEN_BUDGETS:
+                 result_chunks = []
+                 async for chunk in self.ai_service.chat_stream(
+                    [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}],
+                    temperature=0.3,
+                    max_tokens=review_budget
+                 ):
+                     if chunk and chunk.startswith("[ERROR]"):
+                         return {"success": False, "error": chunk, "review_decision": "unknown", "needs_revision": None}
+                     if chunk:
+                         result_chunks.append(chunk)
+                 truncated = getattr(self.ai_service, 'last_finish_reason', None) == 'length'
+                 result_str = "".join(result_chunks).strip()
+                 if result_str and not truncated:
+                     break
+                 if review_budget != self.REVIEW_TOKEN_BUDGETS[-1]:
+                     continue
+                 if truncated:
+                     return {'success':False,'error':'审查输出预算耗尽，未得到完整审查','review_decision':'unknown','needs_revision':None}
                  return {"success": False, "error": "AI 审查未返回内容", "review_decision": "unknown", "needs_revision": None}
              
              # 清理可能的Markdown代码块标记

@@ -54,6 +54,27 @@ META = re.compile(
     r'|(?:上一章|下一章|前一章|上章|下章|本章)(?!程|节)'
 )
 
+END_MARK = re.compile(
+    r'\s*[（(【\[]?\s*(?:全书完|全文完|全剧终|本书完|全书终|大结局|完结|本章完|未完待续|第' + _NUM + r'章\s*完|完|END|THE END)\s*[）)】\]]?\s*$',
+    re.IGNORECASE)
+
+
+def strip_end_marks(text):
+    """Drop trailing 全书完/（本章完）/END lines a polisher appended.
+
+    They are never story text, and the engine (not the model) decides whether a
+    chapter ends the book, so removing them is safe and cheaper than a rewrite.
+    """
+    if not isinstance(text, str):
+        return text
+    lines = text.rstrip().split('\n')
+    changed = False
+    while lines and (not lines[-1].strip() or END_MARK.fullmatch(lines[-1])):
+        lines.pop()
+        changed = True
+    return '\n'.join(lines) + '\n' if changed and lines else text
+
+
 TITLE_LINE = re.compile(r'\s*第' + _NUM + r'章(?:[\s:：·.、]|$)')
 DOCUMENT_TAIL = set('则册法书》典程例本卷规令约纲录志')
 

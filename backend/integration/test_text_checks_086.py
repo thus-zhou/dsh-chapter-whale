@@ -26,6 +26,17 @@ class MetaNarrationTests(unittest.TestCase):
         self.assertEqual("上一章", text[row["start"]:row["end"]])
 
 
+class EndMarkTests(unittest.TestCase):
+    def test_trailing_end_marks_are_stripped(self):
+        body = "他推开门。\n\n门外没人。\n"
+        for tail in ("全书完", "（全书完）", "【本章完】", "END", "（完）", "第3章完"):
+            self.assertEqual(body, text_checks.strip_end_marks(body + "\n" + tail + "\n\n"))
+
+    def test_story_text_is_left_alone(self):
+        for text in ("他说：“完了。”\n", "全书完成了一半。\n", "门外没人。"):
+            self.assertEqual(text, text_checks.strip_end_marks(text))
+
+
 class DensityRuleTests(unittest.TestCase):
     def ids(self, text):
         return {row["rule_id"] for row in style_rules.check(text, record=False)["findings"]}
@@ -53,3 +64,21 @@ class DensityRuleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlanCheckpointHashTests(unittest.TestCase):
+    def test_other_chapters_and_bookkeeping_do_not_change_the_key(self):
+        import json, tempfile
+        from pathlib import Path
+        from integration import writer_runner
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "story_plan.json"
+            plan.write_text(json.dumps({"chapters": [{"id": 3, "title": "答话", "outline": "老周 拦人"},
+                                                     {"id": 4, "title": "四", "outline": "旧"}]}, ensure_ascii=False), encoding="utf-8")
+            first = writer_runner._plan_checkpoint_hash(plan, 3)
+            plan.write_text(json.dumps({"updated_at": "x", "chapters": {
+                "3": {"id": 3, "title": "答话", "outline": "老周拦人", "outline_sha256": "abc", "legacy": True},
+                "4": {"id": 4, "title": "四", "outline": "改过"}}}, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(first, writer_runner._plan_checkpoint_hash(plan, 3))
+            plan.write_text(json.dumps({"chapters": [{"id": 3, "title": "答话", "outline": "老周放人"}]}, ensure_ascii=False), encoding="utf-8")
+            self.assertNotEqual(first, writer_runner._plan_checkpoint_hash(plan, 3))
