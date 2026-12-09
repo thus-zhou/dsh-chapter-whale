@@ -3,6 +3,7 @@ import re
 import unicodedata
 
 NUMBERS = {'一':1, '二':2, '两':2, '三':3, '四':4, '五':5, '六':6, '七':7, '八':8, '九':9, '十':10}
+IDIOM_NEXT = set('一不句顿漏落差')
 LITERAL = re.compile(r'''[“「『'\"]([^“”「」『』'\"\n]{1,40})[”」』'\"]\s*([一二两三四五六七八九十]|\d{1,2})个?字''')
 
 
@@ -14,6 +15,10 @@ def literal_issues(text):
     result=[]
     for match in LITERAL.finditer(text):
         literal, written = match.groups()
+        # 『……』一字一顿地说 / 一字不差 / 一字一句: an idiom right after the
+        # quote, not a count (0.8.6 A/B false positive that blocked a chapter).
+        if '个' not in match.group(0) and text[match.end():match.end() + 1] in IDIOM_NEXT:
+            continue
         stated = NUMBERS[written] if written in NUMBERS else int(written)
         actual = count(literal)
         if stated != actual:

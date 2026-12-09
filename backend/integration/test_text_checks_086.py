@@ -82,3 +82,16 @@ class PlanCheckpointHashTests(unittest.TestCase):
             self.assertEqual(first, writer_runner._plan_checkpoint_hash(plan, 3))
             plan.write_text(json.dumps({"chapters": [{"id": 3, "title": "答话", "outline": "老周放人"}]}, ensure_ascii=False), encoding="utf-8")
             self.assertNotEqual(first, writer_runner._plan_checkpoint_hash(plan, 3))
+
+
+class LiteralIdiomTests(unittest.TestCase):
+    def test_idiom_after_quote_is_not_a_count(self):
+        from integration.text_checks import literal_issues
+        for text in ("她念出『用什么换，换回谁。』一字一顿。", "“别回头”一字不差地写在墙上。", "「走」一字一句都清楚。"):
+            self.assertEqual(literal_issues(text), [], text)
+
+    def test_real_count_still_checked(self):
+        from integration.text_checks import literal_issues
+        self.assertEqual(len(literal_issues("门上写着“别接第三次”四个字。")), 1)
+        self.assertEqual(len(literal_issues("“别接”一字。")), 1)
+        self.assertEqual(literal_issues("“别接第三次”五个字一出口，他就愣了。"), [])

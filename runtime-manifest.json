@@ -5,7 +5,7 @@
   "pythonSha256": "0ba1ee4bfcbdc3a559d27e2e9ce76d04a7839947a23f46375872c755c0d463b8",
   "distributionStatus": "tested-without-live-publish",
   "version": "0.7.0",
-  "buildId": "4cab9fb10adf7f3a73aa565a9ef19b12517ac679ac4e186365686eb6c5ed87dc",
+  "buildId": "6d5cfbae90e135dfb9f48822c51c0ec40aae56c04463820d45c8aaa82fba9c5a",
   "files": {
     "deploy/macos/requirements-macos.txt": "655a22b6fe1a34b88ef8c18b1e42834b66c651691fc720999133bb82c379c568",
     "backend/manager/__init__.py": "25bf932079fe1bfd101f94cec4ee47c279847dce466f19d01b9d407122945697",
@@ -123,7 +123,7 @@
     "backend/integration/style_rules.py": "ba7aec2505fc6aff26d47fdb152318852be5462e3b3d0e1db1238c7b64194a3b",
     "backend/integration/style_stats.py": "0d4b712c09c95fa7145c90d87a12b1341f4a29341759058c96704358c3fcc0e5",
     "backend/integration/ten_chapter_delivery.py": "081d9db1cf5ee830795ef0c2e36ce89b2e18c4b275813622288d1e52dd6307a5",
-    "backend/integration/text_checks.py": "da98bdade3328a9edb839d872ec252f4c070746d97ff19f7d75e19f748b60edd",
+    "backend/integration/text_checks.py": "bf2993c9f7ee7f41f6b0236ff87dbf474b5658da6e7fe5a317d8b61e08594744",
     "backend/integration/text_merge.py": "8582c0a0a2bcf7946a23de3d19c08926ff50588cb06b7f6e06b13b49fff01ed5",
     "backend/integration/transaction_journal.py": "b57d04c6c612c4f359fc7e769a4d50b0e283ed957c7155de7fa763f67888c7c2",
     "backend/integration/version_history.py": "12c4dfdc3d974392fc1ff5dab7875c9de44587d513079284233f02f5f3f733d7",
