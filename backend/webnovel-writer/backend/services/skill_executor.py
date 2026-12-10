@@ -6519,7 +6519,14 @@ class SkillExecutor:
                 meta = getattr(self.ai_service, "last_response_meta", {})
                 if isinstance(meta, dict) and meta.get("finish_reason") == "length" and budget == 6000:
                     continue
-                return self._truncate_text(self._safe_text(text).strip(), 1200, keep_tail=False)
+                plan = self._safe_text(text).strip()
+                # A plan that ignored the format (real run: 4407 chars of prose)
+                # must not be injected as "checked facts"; truncating it mid-
+                # sentence once carried a wrong debt amount into the chapter.
+                if "【节拍】" not in plan or "【必守事实】" not in plan or len(plan) > 1500:
+                    self._debug(f"[LEAN-BEATS] 节拍规划格式不符（{len(plan)} 字），不注入")
+                    return ""
+                return plan
         except Exception as exc:  # noqa: BLE001 - planning is an aid, never a blocker
             self._debug(f"[LEAN-BEATS] 节拍规划失败，直接写作: {exc}")
         return ""
