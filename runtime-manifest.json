@@ -5,7 +5,7 @@
   "pythonSha256": "0ba1ee4bfcbdc3a559d27e2e9ce76d04a7839947a23f46375872c755c0d463b8",
   "distributionStatus": "tested-without-live-publish",
   "version": "0.7.0",
-  "buildId": "3b1d16d35cbb0fb959ec8d811ff12e11027a56be3c7a28b3b6943ea754674c3d",
+  "buildId": "2788b45f433cf00dedd018a430670824ffce047a2c2e19c1f1a2886eb1a08204",
   "files": {
     "deploy/macos/requirements-macos.txt": "655a22b6fe1a34b88ef8c18b1e42834b66c651691fc720999133bb82c379c568",
     "backend/manager/__init__.py": "25bf932079fe1bfd101f94cec4ee47c279847dce466f19d01b9d407122945697",
@@ -1091,7 +1091,7 @@
     "backend/webnovel-writer/backend/services/projects_manager.py": "93f97d576c05fc5efe2495b4c721c9eb29c61dee062f182dd7c3b1af91ab40ef",
     "backend/webnovel-writer/backend/services/prompt_fallbacks.py": "ff212caa6aef48ad4fa39abf71e38cbf2126643238e1f67eea1555ffb9504df3",
     "backend/webnovel-writer/backend/services/reset_derived_data.py": "223a32d97229065f8fa4c96f6807a969932a4515c796b329a43041102bbecb98",
-    "backend/webnovel-writer/backend/services/skill_executor.py": "91c87056a91d8e8ef9b76e19ed753f7cc81a518fd3b480798b660da8e573b496",
+    "backend/webnovel-writer/backend/services/skill_executor.py": "53f31f86f53f56b3a07b1cf61a30e4332f28f833778c6a97a994894fca957560",
     "backend/webnovel-writer/backend/services/usage_meter.py": "dc95bb973b36b61fc0f552619aa02bdb4953e0571e897e018973a2dc53c41677",
     "backend/webnovel-writer/backend/services/writer_tools.py": "0e4999cdad50ef101b3dc835ac54045f35c6beac5b0af55478e430fc1ffab33c",
     "backend/webnovel-writer/backend/utils.py": "acd9c3e728ae0f71f424ec3c79e6f26fe59eaf8e781fa562215f4c385aa022a3",

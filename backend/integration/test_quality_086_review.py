@@ -253,3 +253,22 @@ class LeanBeatPlanFormatTests(unittest.TestCase):
         executor._debug = lambda *a, **k: None
         executor.ai_service = Prose()
         self.assertEqual(asyncio.run(executor._lean_beat_plan("sys", "ctx")), "")
+
+
+class LeanBeatPlanHeadingTests(unittest.TestCase):
+    def test_markdown_headings_are_accepted(self):
+        import asyncio
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "webnovel-writer" / "backend"))
+        from services import skill_executor as se
+
+        class Md:
+            last_response_meta = {"finish_reason": "stop"}
+
+            async def chat(self, *args, **kwargs):
+                return "## 节拍\n1. 想拿钥匙\n## 必守事实\n1. 钥匙在门卫手里"
+
+        executor = se.SkillExecutor.__new__(se.SkillExecutor)
+        executor._debug = lambda *a, **k: None
+        executor.ai_service = Md()
+        self.assertIn("钥匙", asyncio.run(executor._lean_beat_plan("sys", "ctx")))

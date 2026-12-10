@@ -6484,7 +6484,7 @@ class SkillExecutor:
             # first; the prose call then writes from them without thinking.
             beats = await self._lean_beat_plan(system_prompt, context)
             if beats:
-                context += "\n\n【本章节拍与必守事实（已核对，照此写；事实不得偏离）】\n" + beats
+                context += ("\n\n【本章节拍与必守事实（按节拍写；事实与上方设定、人物资料冲突时以设定为准）】\n" + beats)
             if hasattr(self.ai_service, "without_thinking"):
                 thinking_scope = self.ai_service.without_thinking()
         with thinking_scope:
@@ -6523,7 +6523,9 @@ class SkillExecutor:
                 # A plan that ignored the format (real run: 4407 chars of prose)
                 # must not be injected as "checked facts"; truncating it mid-
                 # sentence once carried a wrong debt amount into the chapter.
-                if "【节拍】" not in plan or "【必守事实】" not in plan or len(plan) > 1500:
+                # Headings may come as 【节拍】, ## 节拍 or **节拍** (pro model used Markdown).
+                has = lambda name: re.search(r"(?:【\s*" + name + r"\s*】|^#{1,4}\s*" + name + r"|\*\*\s*" + name + r"\s*\*\*)", plan, re.M)
+                if not has("节拍") or not has("必守事实") or len(plan) > 1500:
                     self._debug(f"[LEAN-BEATS] 节拍规划格式不符（{len(plan)} 字），不注入")
                     return ""
                 return plan
