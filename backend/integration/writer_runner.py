@@ -468,6 +468,15 @@ def review_passed(review: Any) -> bool:
 MAX_AUTO_REVIEWS = 2
 
 
+def _lean_mode(executor: Any) -> bool:
+    """0.8.6 round 2 lean writing mode (see SkillExecutor.writing_mode)."""
+    probe = getattr(executor, "writing_mode", None)
+    try:
+        return callable(probe) and probe() == "lean"
+    except Exception:  # noqa: BLE001 - a mode probe never stops writing
+        return False
+
+
 def _gate_override(review: Any) -> Any:
     """D said pass but the program's quality gate did not: revise, don't crash.
 
@@ -1084,8 +1093,10 @@ async def _generate_and_review_inner(
         if not minimum_words or body_chars(text,chapter_id)>=minimum_words:
             return text
         for _ in range(2):
+            how=("在本章细纲范围内补一到两个完整节拍（有人想要什么、被挡住、局面变化），用行动和对话写，不加环境描写和流程细节"
+                 if _lean_mode(executor) else "只深化本章已有行动、对话、细节和因果")
             result=await executor.execute_polish(chapter_id,text,
-                f"本章正文实际{body_chars(text,chapter_id)}字，作者要求不含标题和空白至少{minimum_words}字，目标约{max(word_count,minimum_words)}字。只深化本章已有行动、对话、细节和因果，不写下一章，不重复灌水，输出完整正文。",mode='rewrite')
+                f"本章正文实际{body_chars(text,chapter_id)}字，作者要求不含标题和空白至少{minimum_words}字，目标约{max(word_count,minimum_words)}字。{how}，不写下一章，不重复灌水，输出完整正文。",mode='rewrite')
             text=require_polish(result,'模型 C 字数补写未完成；中间稿保留')
             if body_chars(text,chapter_id)>=minimum_words:return text
         raise RuntimeError('本章字数补写后仍不足，禁止保存与发布')
@@ -1278,10 +1289,17 @@ async def _generate_and_review_inner(
         return {'content':content,'review':review,'reviews':[review],
             'revision_rounds':checkpoint.get('revision_attempts',0),'executor':executor,
             'world_state':world_context}
-    if multi and (config.get("polish_mode","key") == "all" or config.get("polish_mode","key") == "key" and studio.is_key_scene(project_root,chapter_id)):
+    lean = _lean_mode(executor)
+    if lean or multi and (config.get("polish_mode","key") == "all" or config.get("polish_mode","key") == "key" and studio.is_key_scene(project_root,chapter_id)):
         if 'polished' in checkpoint:
             content=checkpoint['polished']
             print(f'恢复第{chapter_id}章 C 润色中间稿',flush=True)
+        elif lean:
+            # Lean mode: C cuts idle paragraphs on every chapter instead of polishing.
+            emit_progress('C', f'模型 C 删改第{chapter_id}章', 50)
+            polished=await executor.execute_polish(chapter_id,content,"",mode="cut")
+            content=require_polish(polished,'模型 C 删改未完成；B 中间稿已保留，可继续原批次')
+            preserve('polished',content)
         else:
             emit_progress('C', f'模型 C 润色第{chapter_id}章', 50)
             print(f'模型 C 正在润色第{chapter_id}章；B 中间稿已保留',flush=True)

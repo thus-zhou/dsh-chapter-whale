@@ -948,6 +948,33 @@ class SkillExecutor:
         "3. 细纲与前文已发生的事实冲突时，以前文为准，并在正文里自然交代差异。\n"
         "4. 动笔前核对上一章结尾：物件在谁手里、在什么位置、人物能做什么不能做什么，开头必须接得上。"
     )
+    # 0.8.6 round 2 ("lean" writing mode). The author read both A/B versions and
+    # found them stiff and padded. Rule lists made the writer cautious; thin
+    # outlines were filled with procedure and scenery. Lean mode gives the
+    # writer a few positive craft rules and more story, and turns C into a cut.
+    LEAN_CRAFT_INSTRUCTION = (
+        "【写法（只有这五条，照着写）】\n"
+        "1. 一章一件明确的事：开头三段内让读者知道主角这一章要干什么、难在哪。\n"
+        "2. 段段干活：每一段至少做一件事——推进事件、露出人物、给出信息或埋钩子。只为气氛的段落全章不超过两段。\n"
+        "3. 主角有声音：叙述贴着主角，可以口语、吐槽、心里打算盘；不用上帝视角点评，不写道理。\n"
+        "4. 描写跟着动作走：只写主角马上要用到、或挡住主角的东西，一次不超过两句，写完立刻回到人在做什么。"
+        "不写流程清单、不连着算账、不罗列物件细节。\n"
+        "5. 对话就是交锋：每段对话都有人想要点什么，说完之后关系或局面变了；不要你问我答的汇报。"
+    )
+    LEAN_BEAT_INSTRUCTION = (
+        "【动笔前先排节拍（在心里完成，不要输出）】\n"
+        "把本章细纲排成 4–6 个节拍，每个节拍写清：谁想要什么、被什么挡住、结果怎么变。"
+        "细纲太薄时可以补小阻碍、小冲突、人物之间的摩擦，但不新增规矩、设定和新身份；与前文冲突时以前文为准。"
+        "篇幅不够时加节拍，不加描写。最后一个节拍留一个让人想看下一章的问题。"
+        "开头接上一章结尾：物件在谁手里、人物能做什么不能做什么。"
+    )
+    LEAN_CUT_PROMPT = (
+        "你是网文责编，任务是删改，不是润色。逐段看这一章：\n"
+        "1. 这段在干什么？推进事件、露出人物、给信息、埋钩子，至少占一样才留下。\n"
+        "2. 什么都不干的段落直接删；环境、物件、流程、算账的描写压到两句以内，同类细节全章只留最有用的一处。\n"
+        "3. 不改剧情、人名、设定、伏笔和对白的意思；可以把啰嗦的对白说短。不加新内容，不写总结和道理。\n"
+        "4. 保留标题行。输出删改后的完整正文，不要解释。"
+    )
     OUTLINE_REVIEW_INSTRUCTION = (
         "【细纲逐条核对】把本章细纲拆成动作、程序、冲突、代价，逐条核对正文是否写到；漏写的指出是哪一条。"
         "正文新增了细纲和前文都没有的规矩或设定，也要列出。核对上一章结尾的物件位置、持有人和人物能力限制是否接上。"
@@ -1465,6 +1492,17 @@ class SkillExecutor:
             return raw, {"original": raw_len, "final": raw_len, "trimmed": 0}
         return clipped, {"original": raw_len, "final": final_len, "trimmed": int(final_len < raw_len)}
 
+    def writing_mode(self) -> str:
+        """"lean" or "classic". Env CW_WRITING_MODE wins (bench), else .webnovel/writing_mode.json."""
+        value = os.environ.get("CW_WRITING_MODE", "").strip().lower()
+        if not value:
+            try:
+                data = json.loads((self.webnovel_dir / "writing_mode.json").read_text(encoding="utf-8"))
+                value = str(data.get("mode") or "").strip().lower() if isinstance(data, dict) else ""
+            except (OSError, ValueError):
+                value = ""
+        return "lean" if value == "lean" else "classic"
+
     def _author_sample_excerpt(self) -> str:
         try:
             from services.creative_brief import sample_excerpt
@@ -1474,6 +1512,16 @@ class SkillExecutor:
 
     def _build_polish_prompt(self, chapter_id: int, content: str, suggestions: str, mode: str = "rewrite") -> str:
         world_state_block = self._world_state_prompt_block()
+        if mode == "cut":
+            outline = self._truncate_text(self._find_chapter_outline(chapter_id), 1800, keep_tail=False)
+            return (self.LEAN_CUT_PROMPT + "\n\n【本章细纲（删改后这些事件必须都还在）】\n" + (outline or "（无）")
+                    + "\n\n【第" + str(chapter_id) + "章正文】\n" + self._safe_text(content))
+        if self.writing_mode() == "lean" and mode == "rewrite":
+            # Length fixes and full revisions follow the same five rules, not the anti-AI list.
+            return (self.creative_guidance + self._shared_memory("C",chapter_id,content[:4000]) + "\n"
+                    + (world_state_block + "\n" if world_state_block else "")
+                    + self.LEAN_CRAFT_INSTRUCTION + "\n\n"
+                    + self._build_polish_prompt_body(chapter_id, content, suggestions, mode))
         # 0.8.6：润色同样受反AI腔约束——第 0 步对照发现润色会把单句格言段推高约四成。
         return (self.creative_guidance + self._shared_memory("C",chapter_id,content[:4000]) + "\n"
                 + (world_state_block + "\n" if world_state_block else "")
@@ -4640,9 +4688,18 @@ class SkillExecutor:
         try:
              from services.ai_service import AIOutputError
              budget = min(32000, max(12000, int(getattr(self, 'polish_token_budget', 12000))))
+             cut_scope = (self.ai_service.without_thinking()
+                          if mode == "cut" and hasattr(self.ai_service, "without_thinking") else nullcontext())
              for output_budget in dict.fromkeys((budget, 32000)):
-                 polished_content = await self.ai_service.chat(
-                    [{"role": "user", "content": prompt}], temperature=0.7, max_tokens=output_budget)
+                 try:
+                     with cut_scope if output_budget == budget else nullcontext():
+                         polished_content = await self.ai_service.chat(
+                            [{"role": "user", "content": prompt}], temperature=0.7, max_tokens=output_budget)
+                 except AIOutputError:
+                     # Empty content (thinking spent the budget) gets the larger budget too.
+                     if output_budget < 32000:
+                         continue
+                     raise
                  meta = getattr(self.ai_service, 'last_response_meta', {})
                  if (isinstance(meta, dict) and meta.get('finish_reason') == 'length') or not str(polished_content or '').strip():
                      if output_budget < 32000:
@@ -6156,9 +6213,10 @@ class SkillExecutor:
         )
 
         prompt_layers: List[str] = []
+        lean = self.writing_mode() == "lean"
         if base_writer_prompt:
             prompt_layers.append(base_writer_prompt)
-        if independent_stage_prompt:
+        if independent_stage_prompt and not lean:
             prompt_layers.append(independent_stage_prompt)
 
         # 注入题材风格锚定（genre_guard + positive_style + substyle_instruction）
@@ -6166,7 +6224,7 @@ class SkillExecutor:
         positive_style_instruction = self._build_genre_positive_style_instruction(genre, stage="章节写作")
         substyle_instruction = self._build_substyle_instruction(genre, substyle, stage="章节写作")
         style_anchor_parts = [p for p in [genre_guard, positive_style_instruction, substyle_instruction] if p]
-        if style_anchor_parts:
+        if style_anchor_parts and not lean:
             prompt_layers.append("\n".join(style_anchor_parts))
 
         # 注入反 AI 腔硬约束 + 按需选择的子风格范文（修复"有规则没范文"导致的跑腔）
@@ -6178,7 +6236,10 @@ class SkillExecutor:
             max_chars=write_budget.get("style_demos", 1800),
         )
         author_sample = self._author_sample_excerpt()
-        if author_sample:
+        if lean:
+            prompt_layers.append(self.LEAN_CRAFT_INSTRUCTION + (
+                "\n\n【作者样本范段（学语感，不抄内容）】\n" + author_sample if author_sample else ""))
+        elif author_sample:
             # 作者样本优先于题材范文：正向示例用作者自己的文字。
             prompt_layers.append(self.ANTI_AI_STYLE_INSTRUCTION + "\n" + self.AUTHOR_SAMPLE_NOTE
                                  + "\n\n【作者样本范段】\n" + author_sample)
@@ -6186,18 +6247,19 @@ class SkillExecutor:
             prompt_layers.append(self.ANTI_AI_STYLE_INSTRUCTION + "\n" + self.STYLE_DEMO_NOTE + "\n\n" + style_demo)
         else:
             prompt_layers.append(self.ANTI_AI_STYLE_INSTRUCTION)
-        prompt_layers.append(self.RULE_PRIORITY_INSTRUCTION)
+        if not lean:
+            prompt_layers.append(self.RULE_PRIORITY_INSTRUCTION)
 
         # 场景技巧指南：按本章大纲关键词条件加载（战斗/情绪/场面/对话，最多 2 个、各限 ~900 字）
         scene_techniques = self._load_scene_technique_bundle(
             chapter_outline,
             per_file_chars=write_budget.get("scene_techniques", 900),
         )
-        if scene_techniques:
+        if scene_techniques and not lean:
             prompt_layers.append(scene_techniques)
 
         prompt_layers.append(hard_constraints_prompt)
-        prompt_layers.append(self.OUTLINE_BEAT_INSTRUCTION)
+        prompt_layers.append(self.LEAN_BEAT_INSTRUCTION if lean else self.OUTLINE_BEAT_INSTRUCTION)
         system_prompt = "\n\n".join(part for part in prompt_layers if part) + "\n" + self.creative_guidance + "\n" + self._shared_memory("B",chapter,chapter_outline)
         # C3-01：世界状态在真实生成 prompt 中生效，而不是只存在于仪表盘。
         world_state_block = self._world_state_prompt_block()
@@ -6415,17 +6477,52 @@ class SkillExecutor:
         context = requested_length(context)
         system_prompt += f'\n本次作者指定目标约{target_words}字，范围{word_low}-{word_high}字。模型思考不算正文，不以输出Token预算决定篇幅；风格模板与已采纳创作约定冲突时，以创作约定和本书共享记忆为准。'
 
-        async for chunk in self.ai_service.chat_stream(
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": context}
-            ],
-            temperature=0.8,
-            max_tokens=completion_budget
-        ):
-            if not chunk:
-                continue
-            yield chunk
+        thinking_scope = nullcontext()
+        if self.writing_mode() == "lean":
+            # The author's observation: prose written without thinking reads better
+            # but drifts on facts. A thinking call pins the beats and the facts
+            # first; the prose call then writes from them without thinking.
+            beats = await self._lean_beat_plan(system_prompt, context)
+            if beats:
+                context += "\n\n【本章节拍与必守事实（已核对，照此写；事实不得偏离）】\n" + beats
+            if hasattr(self.ai_service, "without_thinking"):
+                thinking_scope = self.ai_service.without_thinking()
+        with thinking_scope:
+            async for chunk in self.ai_service.chat_stream(
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": context}
+                ],
+                temperature=0.8,
+                max_tokens=completion_budget
+            ):
+                if not chunk:
+                    continue
+                yield chunk
+
+    async def _lean_beat_plan(self, system_prompt: str, context: str) -> str:
+        """Thinking-on planning call for lean mode; '' on any failure (writing goes on)."""
+        ask = (context + "\n\n---\n现在先不要写正文。只输出两部分，总共不超过 700 字：\n"
+               "【节拍】4–6 条，每条一行：谁想要什么 / 被什么挡住 / 结果怎么变。\n"
+               "【必守事实】从上一章结尾、遗留状态、设定和细纲里列出本章必须一致的事实"
+               "（物件在谁手里、人物伤势和位置、时间、已定规矩、人名称呼），每条一行，最多 10 条。")
+        try:
+            for budget in (6000, 12000):
+                try:
+                    text = await self.ai_service.chat(
+                        [{"role": "system", "content": system_prompt}, {"role": "user", "content": ask}],
+                        temperature=0.3, max_tokens=budget)
+                except Exception as exc:  # noqa: BLE001
+                    if type(exc).__name__ == "AIOutputError" and budget == 6000:
+                        continue
+                    raise
+                meta = getattr(self.ai_service, "last_response_meta", {})
+                if isinstance(meta, dict) and meta.get("finish_reason") == "length" and budget == 6000:
+                    continue
+                return self._truncate_text(self._safe_text(text).strip(), 1200, keep_tail=False)
+        except Exception as exc:  # noqa: BLE001 - planning is an aid, never a blocker
+            self._debug(f"[LEAN-BEATS] 节拍规划失败，直接写作: {exc}")
+        return ""
 
 
     async def _generate_chapter_content(

@@ -177,3 +177,60 @@ class TargetedFixEmptyRetryTests(unittest.TestCase):
         updated, report = asyncio.run(executor._run_targeted_fix_edit_pass(1, "正文", "意见"))
         self.assertEqual(updated, "正文")
         self.assertEqual(budgets, list(se.TARGETED_FIX_BUDGETS))
+
+
+class LeanWritingModeTests(unittest.TestCase):
+    def _executor(self, root):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "webnovel-writer" / "backend"))
+        from services import skill_executor as se
+        executor = se.SkillExecutor.__new__(se.SkillExecutor)
+        executor.webnovel_dir = Path(root) / ".webnovel"
+        executor.webnovel_dir.mkdir(parents=True, exist_ok=True)
+        executor._find_chapter_outline = lambda chapter: "主角拿到钥匙"
+        return executor
+
+    def test_mode_defaults_to_classic_and_reads_project_file(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict("os.environ", {"CW_WRITING_MODE": ""}):
+            executor = self._executor(tmp)
+            self.assertEqual(executor.writing_mode(), "classic")
+            (executor.webnovel_dir / "writing_mode.json").write_text('{"mode": "lean"}', encoding="utf-8")
+            self.assertEqual(executor.writing_mode(), "lean")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict("os.environ", {"CW_WRITING_MODE": "lean"}):
+            self.assertEqual(self._executor(tmp).writing_mode(), "lean")
+
+    def test_cut_prompt_keeps_outline_and_body(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            executor = self._executor(tmp)
+            executor._world_state_prompt_block = lambda: ""
+            prompt = executor._build_polish_prompt(3, "# 第3章 钥匙\n正文", "", mode="cut")
+            self.assertIn("删改", prompt)
+            self.assertIn("主角拿到钥匙", prompt)
+            self.assertIn("正文", prompt)
+
+
+class LeanBeatPlanTests(unittest.TestCase):
+    def test_plan_failure_returns_empty_and_success_is_truncated(self):
+        import asyncio
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "webnovel-writer" / "backend"))
+        from services import skill_executor as se
+
+        class Broken:
+            last_response_meta = {}
+
+            async def chat(self, *args, **kwargs):
+                raise RuntimeError("network")
+
+        class Good:
+            last_response_meta = {"finish_reason": "stop"}
+
+            async def chat(self, *args, **kwargs):
+                return "【节拍】\n1. 主角想拿钥匙"
+
+        executor = se.SkillExecutor.__new__(se.SkillExecutor)
+        executor._debug = lambda *a, **k: None
+        executor.ai_service = Broken()
+        self.assertEqual(asyncio.run(executor._lean_beat_plan("sys", "ctx")), "")
+        executor.ai_service = Good()
+        self.assertIn("钥匙", asyncio.run(executor._lean_beat_plan("sys", "ctx")))
