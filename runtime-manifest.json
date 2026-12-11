@@ -5,7 +5,7 @@
   "pythonSha256": "0ba1ee4bfcbdc3a559d27e2e9ce76d04a7839947a23f46375872c755c0d463b8",
   "distributionStatus": "tested-without-live-publish",
   "version": "0.7.0",
-  "buildId": "2788b45f433cf00dedd018a430670824ffce047a2c2e19c1f1a2886eb1a08204",
+  "buildId": "5d5aaa3903e48c0db32532384d5b8ae014f80dfd3bcf88a4ffa037b8c99617dc",
   "files": {
     "deploy/macos/requirements-macos.txt": "655a22b6fe1a34b88ef8c18b1e42834b66c651691fc720999133bb82c379c568",
     "backend/manager/__init__.py": "25bf932079fe1bfd101f94cec4ee47c279847dce466f19d01b9d407122945697",
@@ -1165,7 +1165,7 @@
     "backend/cw_adapters/models/profiles.py": "3f7592a93094243f5c50266a19206e740fbf1cfe79ee353dd308357841a548fc",
     "backend/cw_adapters/models/tools.py": "0230944e2020b480ef00b14149625376d1854d44b876cfc43fd4a61aca8fa5b6",
     "backend/cw_adapters/models/usage_normalize.py": "9892cd2a32f9c43decbbcbe152f0ce578718f7c3ef474b8657e1ddb261a5417d",
-    "backend/cw_adapters/novel_engine.py": "9d70732aadeacce78146b987f727c297b458e7b8efff95f23e73fceda5127d95",
+    "backend/cw_adapters/novel_engine.py": "ad66b31d8f9dc33fe986053c6a133cde237c36bb8bb67732c266559026bab6f1",
     "backend/cw_adapters/os_tools/__init__.py": "9b1d9f4e8164b441bd02462e08260f2c7233eb852a1fa1d2422dd4c208ad919e",
     "backend/cw_adapters/os_tools/args.py": "e37dc391043bfaee414508811e455929c76c27dd87e39990b085f4dc8618d402",
     "backend/cw_adapters/os_tools/fs.py": "dd729f97894c09b1bf6643ac24e20c863fcd345b3f1c703abeda5faca0a6b619",

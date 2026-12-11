@@ -255,3 +255,11 @@ class EffectiveEffortLedgerTests(unittest.TestCase):
         self.assertEqual("high", loop._effective_effort(Binding("p", "m"), "medium"))
         loop.effort_resolver = lambda binding, effort: 1 / 0
         self.assertEqual("medium", loop._effective_effort(Binding("p", "m"), "medium"))
+
+
+class AskVersusDoPromptTests(unittest.TestCase):
+    def test_engine_prompt_keeps_questions_from_starting_paid_jobs(self):
+        from cw_adapters.novel_engine import ENGINE_SYSTEM_PROMPT
+
+        self.assertIn("分清「问」和「办」", ENGINE_SYSTEM_PROMPT)
+        self.assertIn("不要自行派发", ENGINE_SYSTEM_PROMPT)
