@@ -2280,12 +2280,12 @@
 .nh-root[data-ui="atelier"] .cw-backdrop-layer::before {
   content: ""; position: absolute; inset: -18%;
   background:
-    radial-gradient(38% 46% at 14% 18%, rgba(165, 170, 255, 0.55), transparent 70%),
-    radial-gradient(34% 40% at 86% 14%, rgba(246, 182, 224, 0.55), transparent 70%),
-    radial-gradient(40% 42% at 18% 88%, rgba(170, 236, 210, 0.55), transparent 70%),
-    radial-gradient(36% 40% at 86% 86%, rgba(252, 236, 170, 0.6), transparent 70%),
-    radial-gradient(30% 34% at 52% 50%, rgba(214, 206, 255, 0.35), transparent 70%);
-  filter: saturate(1.08);
+    radial-gradient(46% 54% at 14% 18%, rgba(150, 158, 255, 0.72), transparent 72%),
+    radial-gradient(42% 50% at 88% 14%, rgba(248, 170, 220, 0.7), transparent 72%),
+    radial-gradient(46% 50% at 22% 92%, rgba(150, 236, 200, 0.72), transparent 72%),
+    radial-gradient(44% 50% at 86% 90%, rgba(253, 230, 150, 0.78), transparent 72%),
+    radial-gradient(36% 40% at 52% 52%, rgba(206, 198, 255, 0.45), transparent 72%);
+  filter: saturate(1.15);
   animation: cw-aurora 38s ease-in-out infinite alternate;
 }
 .nh-root[data-ui="atelier"] .cw-backdrop-layer::after {
@@ -2375,7 +2375,7 @@
   border: 1px solid var(--cw-pane-line); background: rgba(255, 255, 255, 0.86);
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.9) inset, 0 24px 60px -28px rgba(60, 56, 140, 0.45), 0 2px 6px rgba(30, 30, 60, 0.05);
 }
-.nh-root[data-ui="atelier"][data-theme="dark"] .cw-agent-chat .cw-chat-composer { background: rgba(30, 32, 48, 0.82); }
+.nh-root[data-ui="atelier"][data-theme="dark"] .cw-agent-chat .cw-chat-composer, .nh-root[data-ui="atelier"][data-theme="dark"] .cw-agent-chat .cw-chat-composer[data-working="true"] { background: rgba(30, 32, 48, 0.82); }
 .nh-root[data-ui="atelier"] .cw-agent-chat .cw-chat-composer:focus-within { border-color: transparent; box-shadow: 0 1px 0 rgba(255, 255, 255, 0.9) inset, 0 28px 70px -26px rgba(120, 90, 240, 0.5); }
 .nh-root[data-ui="atelier"] .cw-agent-chat .cw-chat-input { font-size: 15px; min-height: 48px; }
 .nh-root[data-ui="atelier"] .cw-agent-chat .cw-chat-composer-foot { align-items: center; gap: 8px; }
@@ -2540,11 +2540,12 @@
 .nh-root[data-ui="atelier"] .cw-agent-chat .cw-chat-composer::after {
   inset: 0; z-index: -1;
   background:
-    radial-gradient(60% 90% at calc(20% + var(--cw-wash, 0%)) 100%, rgba(236, 72, 153, 0.16), transparent 70%),
-    radial-gradient(50% 80% at calc(80% - var(--cw-wash, 0%)) 0%, rgba(99, 102, 241, 0.16), transparent 70%),
-    radial-gradient(40% 70% at 55% 110%, rgba(34, 211, 238, 0.14), transparent 70%);
+    radial-gradient(60% 95% at calc(18% + var(--cw-wash, 0%)) 100%, rgba(251, 146, 60, 0.34), transparent 70%),
+    radial-gradient(55% 90% at calc(82% - var(--cw-wash, 0%)) 0%, rgba(129, 140, 248, 0.38), transparent 70%),
+    radial-gradient(45% 80% at 60% 105%, rgba(52, 211, 153, 0.3), transparent 70%),
+    radial-gradient(40% 70% at 35% 10%, rgba(236, 72, 153, 0.2), transparent 70%);
 }
-.nh-root[data-ui="atelier"] .cw-agent-chat .cw-chat-composer[data-working="true"] { border-color: transparent; box-shadow: 0 1px 0 rgba(255, 255, 255, 0.9) inset, 0 30px 80px -30px rgba(139, 92, 246, 0.55), 0 0 0 6px rgba(139, 92, 246, 0.06); }
+.nh-root[data-ui="atelier"] .cw-agent-chat .cw-chat-composer[data-working="true"] { background: rgba(255, 255, 255, 0.72); border-color: transparent; box-shadow: 0 1px 0 rgba(255, 255, 255, 0.9) inset, 0 30px 80px -30px rgba(139, 92, 246, 0.55), 0 0 0 6px rgba(139, 92, 246, 0.06); }
 .nh-root[data-ui="atelier"] .cw-agent-chat .cw-chat-composer[data-working="true"]::before { opacity: 1; animation: cw-orbit 4.5s linear infinite; }
 .nh-root[data-ui="atelier"] .cw-agent-chat .cw-chat-composer[data-working="true"]::after { opacity: 1; animation: cw-wash 7s ease-in-out infinite alternate; }
 @property --cw-wash { syntax: "<percentage>"; initial-value: 0%; inherits: false; }
