@@ -62,7 +62,7 @@ class WriterRunnerTest(unittest.TestCase):
         self.generator.side_effect = self.generated
 
     async def generated(self, project, chapter, words, revisions, scenes=0):
-        return {"content": f"第{chapter}章的正文，因果与时间线完整。",
+        return {"content": f"正文{chapter}，因果与时间线完整。",
                 "review": dict(PASS), "revision_rounds": 0, "executor": self.executor}
 
     def generate(self, **kwargs):
@@ -176,7 +176,7 @@ class WriterRunnerTest(unittest.TestCase):
 
         self.generator.side_effect = [
             TimeoutError("provider unavailable"),
-            {"content": "第1章的正文。", "review": dict(PASS),
+            {"content": "正文1。", "review": dict(PASS),
                                  "revision_rounds": 0, "executor": self.executor},
         ]
         task = concurrent_engine.submit(self.project, {"action": "generate"})
@@ -1270,7 +1270,7 @@ class WriterRunnerTest(unittest.TestCase):
         """主链路：正文落盘后立即提交 D 候选，并且不再额外调一次共享记忆抽取。"""
         from integration import memory_library
 
-        body = "第1章的正文，因果与时间线完整。"
+        body = "正文1，因果与时间线完整。"
         from integration import character_state
         character_state.upsert_person(self.project, name="阿岚")
         scored = dict(PASS, quality={"scores": {name: 90 for name in

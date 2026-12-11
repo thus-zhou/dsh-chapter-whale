@@ -26,6 +26,47 @@ const HEARTBEAT_MS = 10_000;
 /** After the terminal frame, how long trailing usage chunks are still honoured (ms). */
 const TRAILING_USAGE_MS = 2_000;
 
+/**
+ * Generic effort ladder used by 码章鲸 (OpenAI names). DSH reasoning efforts are
+ * opaque, model-owned ids (DeepSeek: off/low/high/max) and DSH rejects any id the
+ * exact model does not advertise ("no clamping or aliasing is performed"), so a
+ * request for e.g. `medium` must be mapped to the nearest id the model lists.
+ */
+const EFFORT_LADDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const EFFORT_PREFERENCE = {
+  minimal: ['minimal', 'low'], low: ['low', 'minimal', 'medium'], medium: ['medium', 'high', 'low'],
+  high: ['high', 'xhigh', 'medium'], xhigh: ['xhigh', 'high', 'max'], max: ['max', 'xhigh', 'high'],
+};
+const EFFORT_INFO_MS = 60_000;
+
+/** Map a requested generic effort onto one of `supported` (ids in least→greatest order). */
+export function mapEffort(requested, supported) {
+  if (!requested || requested === 'auto') return undefined;
+  const wanted = requested === 'none' ? 'off' : requested;
+  if (!Array.isArray(supported)) return wanted; // older hosts: pass through unchanged
+  if (!supported.length) return undefined;
+  if (supported.includes(wanted)) return wanted;
+  if (!EFFORT_LADDER.includes(wanted)) return undefined;
+  if (wanted === 'off') return undefined; // cannot switch thinking off here: use the model default
+  // Same preference order as the backend (integration/reasoning.py), so the
+  // level the settings page shows is the level that runs. Never silently off.
+  for (const id of EFFORT_PREFERENCE[wanted] || []) {
+    if (id !== 'off' && supported.includes(id)) return id;
+  }
+  const rank = EFFORT_LADDER.indexOf(wanted);
+  let best;
+  let distance = Infinity;
+  for (const id of supported) {
+    const at = EFFORT_LADDER.indexOf(id);
+    if (at <= 0) continue; // unknown ids, and never silently turn thinking off
+    const gap = Math.abs(at - rank);
+    if (gap < distance || (gap === distance && at > EFFORT_LADDER.indexOf(best))) { best = id; distance = gap; }
+  }
+  return best;
+}
+
+const safeCode = (value) => (typeof value === 'string' && /^[A-Z][A-Z0-9_]{1,47}$/.test(value) ? value : undefined);
+
 const positive = (value, fallback) => (Number.isFinite(value) && value > 0 ? Math.trunc(value) : fallback);
 
 /**
@@ -78,6 +119,8 @@ export class DshModelBridge {
     };
     /** Live heartbeat handles; getter keeps backwards compatibility for single-stream checks. */
     this.heartbeats = new Set();
+    /** route id -> { at, efforts } from llm.resolveModelInfo (null efforts = unknown). */
+    this.effortInfo = new Map();
     this.server = createServer((req, res) => this.handle(req, res));
     this.ready = new Promise((resolve, reject) => {
       this.server.once('error', reject);
@@ -126,6 +169,24 @@ export class DshModelBridge {
     this.reasoningEffort = catalog.has(selected) ? selection.reasoningEffort : undefined;
     this.checkedAt = catalog.size > 0 ? Date.now() : 0;
     return this.status();
+  }
+
+  /** Effort ids the exact model advertises, or undefined when the host cannot say. */
+  async supportedEfforts(route, signal) {
+    const cached = this.effortInfo.get(route.id);
+    if (cached && Date.now() - cached.at < EFFORT_INFO_MS) return cached.efforts;
+    let efforts;
+    if (typeof this.ctx.llm.resolveModelInfo === 'function') {
+      try {
+        const info = await this.ctx.llm.resolveModelInfo(route.provider, route.model, signal);
+        const list = info?.reasoning?.efforts;
+        efforts = Array.isArray(list) ? list.map((item) => String(item?.id ?? item)).filter(Boolean) : [];
+      } catch {
+        efforts = undefined;
+      }
+    }
+    this.effortInfo.set(route.id, { at: Date.now(), efforts });
+    return efforts;
   }
 
   status() {
@@ -238,6 +299,9 @@ export class DshModelBridge {
           ...(m.role === 'assistant' ? { source: { kind: 'model', provider: route.provider, model: route.model } } : {}),
           ...(m.role === 'tool' ? { toolCallId: m.tool_call_id } : {}),
           content: [
+            // Thinking models want the reasoning of a tool-call turn replayed with it.
+            ...(m.role === 'assistant' && typeof m.reasoning_content === 'string' && m.reasoning_content
+              ? [{ type: 'reasoning', text: m.reasoning_content }] : []),
             ...(m.content ? [{ type: 'text', text: m.content }] : []),
             ...(m.role === 'assistant' ? (m.tool_calls || []).map((t) => ({ type: 'tool-call', id: t.id, name: t.function.name, arguments: t.function.arguments })) : []),
           ],
@@ -246,20 +310,36 @@ export class DshModelBridge {
         purpose: 'chapter-whale', signal: controller.signal,
         ...(body.temperature === undefined ? {} : { temperature: body.temperature }),
         ...(body.max_tokens === undefined ? {} : { maxTokens: body.max_tokens }),
-        ...(body.reasoning_effort && body.reasoning_effort !== 'auto' ? { reasoningEffort: body.reasoning_effort === 'none' ? 'off' : body.reasoning_effort }
-          : body.thinking?.type === 'disabled' ? { reasoningEffort: 'off' }
-          : body.model === this.defaultModel && this.reasoningEffort ? { reasoningEffort: this.reasoningEffort } : {}),
       };
-      const { provider, model, temperature, maxTokens, reasoningEffort } = options;
+      const requestedEffort = body.reasoning_effort && body.reasoning_effort !== 'auto' ? body.reasoning_effort
+        : body.thinking?.type === 'disabled' ? 'off' : undefined;
+      if (requestedEffort) {
+        const supported = await this.supportedEfforts(route, controller.signal);
+        const effort = mapEffort(requestedEffort, supported);
+        if (effort) options.reasoningEffort = effort;
+      } else if (body.model === this.defaultModel && this.reasoningEffort) {
+        options.reasoningEffort = this.reasoningEffort;
+      }
+      const { provider, model, temperature, maxTokens } = options;
       // The wall clock starts before prepareCall: a wedged provider handshake must not hang the tool.
       deadline = setTimeout(() => stop('generation_timeout'), limits.totalMs);
       deadline.unref?.();
-      const prepared = await this.ctx.llm.prepareCall({ provider, model,
+      const prepare = () => this.ctx.llm.prepareCall({ provider, model,
         ...(temperature === undefined ? {} : { temperature }),
         ...(maxTokens === undefined ? {} : { maxTokens }),
-        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+        ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
       }, controller.signal);
-      let content = '', reasoning = '', finish, usage, finishedAt = 0;
+      let prepared;
+      try {
+        prepared = await prepare();
+      } catch (error) {
+        // An effort this model does not accept must not cost the author the turn:
+        // fall back once to the model's own default effort.
+        if (options.reasoningEffort === undefined || controller.signal.aborted) throw error;
+        delete options.reasoningEffort;
+        prepared = await prepare();
+      }
+      let content = '', reasoning = '', finish, usage, finishedAt = 0, streamedReasoning = false;
       /** Single counter over every retained string; see MAX_RESPONSE_CHARS for unit and semantics. */
       let buffered = 0;
       let sawChunk = false;
@@ -298,7 +378,17 @@ export class DshModelBridge {
           firstChunk = null;
         }
         if (chunk.type === 'text-delta') { retain(chunk.text); content += chunk.text; }
-        else if (chunk.type === 'reasoning-delta') { retain(chunk.text); reasoning += chunk.text; }
+        else if (chunk.type === 'reasoning-delta') {
+          retain(chunk.text);
+          reasoning += chunk.text;
+          // Thinking is shown live; the reply itself stays buffered until the
+          // terminal frame so a failed call can never leave half a chapter.
+          if (body.stream && chunk.text && !res.writableEnded && !res.destroyed) {
+            streamedReasoning = true;
+            res.write(`data: ${JSON.stringify({ model: body.model,
+              choices: [{ index: 0, delta: { reasoning_content: chunk.text }, finish_reason: null }] })}\n\n`);
+          }
+        }
         else if (chunk.type === 'usage') usage = chunk.usage || usage;
         else if (chunk.type === 'finish') { finish = chunk.reason; finishedAt = Date.now(); }
         else if (chunk.type === 'tool-call-delta') {
@@ -312,6 +402,10 @@ export class DshModelBridge {
       }
       // An abort the provider swallowed must still fail instead of committing a stub.
       if (stopReason) throw new Error(stopReason);
+      if (finish?.kind === 'max-tokens' && !content.trim() && !toolCalls.size) {
+        // Thinking models can spend the whole output budget before writing a word.
+        throw Object.assign(new Error('model-failed'), { thinkingExhausted: Boolean(reasoning) });
+      }
       if (!finish || !['stop', 'max-tokens', 'tool-calls'].includes(finish.kind) || (!content.trim() && !toolCalls.size)) {
         throw Object.assign(new Error('model-failed'), { failure: finish?.failure });
       }
@@ -324,7 +418,7 @@ export class DshModelBridge {
       const diagnostic = { truncated, finish: finish.kind, buffered_chars: buffered };
       if (body.stream) {
         terminate({ model: body.model,
-          choices: [{ ...choice, delta: { content, reasoning_content: reasoning, tool_calls } }],
+          choices: [{ ...choice, delta: { content, reasoning_content: streamedReasoning ? '' : reasoning, tool_calls } }],
           ...(usageFrame ? { usage: usageFrame } : {}), x_chapter_whale: diagnostic });
       } else {
         json(res, 200, { model: body.model,
@@ -339,7 +433,9 @@ export class DshModelBridge {
         return json(res, 400, { error: { message: '请求 JSON 格式无效', status: 400, code: 'DSH_MODEL_BAD_REQUEST' } });
       }
       const reason = stopReason;
-      const code = reason === 'first_chunk_timeout' ? 'DSH_MODEL_FIRST_CHUNK_TIMEOUT'
+      const exhausted = !reason && error?.thinkingExhausted !== undefined;
+      const code = exhausted ? 'DSH_MODEL_OUTPUT_EXHAUSTED'
+        : reason === 'first_chunk_timeout' ? 'DSH_MODEL_FIRST_CHUNK_TIMEOUT'
         : reason === 'generation_timeout' ? 'DSH_MODEL_TIMEOUT'
         : reason === 'response_too_large' ? 'DSH_MODEL_TOO_LARGE'
         : reason === 'client_closed' ? 'DSH_MODEL_ABORTED'
@@ -348,7 +444,10 @@ export class DshModelBridge {
         : reason === 'response_too_large' ? 413
         : reason === 'client_closed' ? 499
         : Number.isInteger(error.failure?.status) && error.failure.status >= 400 && error.failure.status <= 599 ? error.failure.status : 502;
-      const message = reason === 'first_chunk_timeout' ? `DSH 模型首块响应超时（${limits.firstChunkMs} 毫秒）`
+      const message = exhausted ? (error.thinkingExhausted
+          ? '模型把这次的输出额度都用在了思考上，没来得及写出回复；请调低思考强度或调大输出上限后重试'
+          : '模型输出额度用完了，没有写出回复；请调大输出上限后重试')
+        : reason === 'first_chunk_timeout' ? `DSH 模型首块响应超时（${limits.firstChunkMs} 毫秒）`
         : reason === 'generation_timeout' ? `DSH 模型生成超时（${limits.totalMs} 毫秒）`
         : reason === 'response_too_large' ? `DSH 模型响应超过缓冲上限（${limits.maxChars} 字符）`
         : reason === 'client_closed' ? '客户端已断开，本次生成已中止'
@@ -357,7 +456,9 @@ export class DshModelBridge {
         : 'DSH 模型调用失败，请检查宿主中的登录状态、网络代理和模型设置';
       // A disconnected client cannot receive a frame; never fake a success either.
       if (reason === 'client_closed' || res.destroyed) return;
-      const failure = { error: { message, status, code } };
+      const hostCode = safeCode(error?.failure?.code) || safeCode(error?.code);
+      const failure = { error: { message: hostCode && code === 'DSH_MODEL_FAILED' ? `${message}（宿主错误码 ${hostCode}）` : message,
+        status, code, ...(hostCode ? { host_code: hostCode } : {}) } };
       if (!res.headersSent) json(res, status, failure);
       else terminate(failure);
     } finally {

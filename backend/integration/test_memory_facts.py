@@ -199,3 +199,60 @@ class FactsCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FocusContextCase(unittest.TestCase):
+    """0.8.6：写手/润色/审稿的记忆先给最近两章与仍生效的规矩，再按重合度排。"""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / ".webnovel").mkdir()
+        items = []
+        for chapter in range(1, 9):
+            # Old chapters talk about the outline's subject; recent ones do not.
+            items.append(_legacy_item("a" * 64, title=f"码头黄昏{chapter}", content="林舟在码头等到黄昏，码头黄昏。" * 3,
+                                      source={"kind": "chapter", "chapter": chapter, "sha256": "a" * 64, "quote": "q"}))
+        items.append(_legacy_item("a" * 64, title="钥匙归属", content="钥匙改由陆沉保管，开盒须两人签字。",
+                                  source={"kind": "chapter", "chapter": 3, "sha256": "a" * 64, "quote": "q"}))
+        items.append(_legacy_item("a" * 64, title="上一章收尾", content="怀表留在值班室抽屉里。",
+                                  source={"kind": "chapter", "chapter": 9, "sha256": "a" * 64, "quote": "q"}))
+        doc = mem.empty()
+        doc["items"] = items
+        bridge.write_json_atomic(mem._path(self.root), doc)
+        self.patches = [mock.patch.object(mem, "freshness", return_value="fresh"),
+                        mock.patch.object(mem, "entity_block", return_value=""),
+                        mock.patch.object(mem, "reader_advice_block", return_value="")]
+        for patch in self.patches:
+            patch.start()
+
+    def tearDown(self):
+        for patch in self.patches:
+            patch.stop()
+        self.tmp.cleanup()
+
+    def test_plain_ranking_is_unchanged_without_focus(self):
+        result = mem.context(self.root, "B", 10, "码头黄昏", budget=400, names=[])
+        self.assertNotIn(mem.FOCUS_HEADING, result["text"])
+        self.assertNotIn("钥匙改由陆沉保管", result["text"])
+
+    def test_focus_keeps_last_chapter_and_standing_rule(self):
+        result = mem.context(self.root, "B", 10, "码头黄昏", budget=400, names=[], focus=True)
+        self.assertIn("怀表留在值班室抽屉里", result["text"])
+        self.assertIn("钥匙改由陆沉保管", result["text"])
+        self.assertIn(mem.FOCUS_HEADING, result["text"])
+        self.assertLessEqual(len(result["text"]), 400)
+
+    def test_cast_outranks_absent_people_when_budget_is_tight(self):
+        doc = mem.read(self.root)
+        doc["items"].append(_legacy_item("a" * 64, title="何苗的习惯", content="何苗说话前总先咳一声。",
+                                         source={"kind": "chapter", "chapter": 4, "sha256": "a" * 64, "quote": "q"}))
+        bridge.write_json_atomic(mem._path(self.root), doc)
+        without = mem.context(self.root, "B", 10, "码头黄昏", budget=400, names=[])
+        self.assertNotIn("何苗说话前总先咳一声", without["text"])
+        with_cast = mem.context(self.root, "B", 10, "码头黄昏", budget=400, names=["何苗"])
+        self.assertIn("何苗说话前总先咳一声", with_cast["text"])
+
+    def test_focus_never_reads_the_current_chapter(self):
+        result = mem.context(self.root, "B", 9, "码头黄昏", budget=400, names=[], focus=True)
+        self.assertNotIn("怀表留在值班室抽屉里", result["text"])

@@ -10,6 +10,9 @@ def details(exc):
         current=current.__cause__ or current.__context__
     for item in chain:
         if getattr(item,'failure_kind',None)=='executor_stop':return {'failure_kind':'executor_stop','retryable':False}
+        if getattr(item,'failure_kind',None)=='continuity_hold':
+            hold=getattr(item,'hold',None) or {}
+            return {'failure_kind':'continuity_hold','retryable':False,'held_chapter':hold.get('chapter')}
     for item in chain:
         if getattr(item,'failure_kind',None) in {'free_pool_wait','recovery_cooldown'}:
             result={'failure_kind':item.failure_kind,'retryable':True}

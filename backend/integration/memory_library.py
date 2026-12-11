@@ -388,7 +388,23 @@ def context_budget_default():
         return 12000
 
 
-def context(project, role="B", chapter=1, query="", doc=None, budget=None, names=None, trace=None):
+FOCUS_HEADING = "【优先遵守：最近两章已确立的事实，及仍在生效的规矩、流程、物件状态；除非本章写明改变，否则照旧】"
+OTHER_HEADING = "【其他相关记忆】"
+
+
+def _focus_ids(selected, chapter, query, budget):
+    """Ids the chapter must see first (see cw_domain.memory.focus). Never raises."""
+    try:
+        from cw_domain.memory import focus
+        items = [{"id": item["id"], "chapter": item["source"].get("chapter", 0) if item["source"]["kind"] == "chapter" else 0,
+                  "title": item["title"], "content": item["content"]}
+                 for _, item in selected if not item["pinned"] and item["category"] in {"fact", "foreshadow"}]
+        return focus.select(items, chapter, outline=query, budget=focus.focus_budget(budget))["ids"]
+    except Exception:  # noqa: BLE001 - focus only reorders; plain ranking still works
+        return []
+
+
+def context(project, role="B", chapter=1, query="", doc=None, budget=None, names=None, trace=None, focus=False):
     budget = context_budget_default() if budget is None else budget
     if type(budget) is not int or budget < 0:
         raise ValueError("上下文预算必须是非负整数")
@@ -420,21 +436,9 @@ def context(project, role="B", chapter=1, query="", doc=None, budget=None, names
         priority = (authored, item.get("updated_revision",0) if authored else source_chapter, source_chapter, item.get("updated_at", item.get("created_at", "")))
         if key not in latest or priority > latest[key][0]:
             latest[key] = (priority, item)
-    for _, item in latest.values():
-        source_chapter = item["source"].get("chapter", 0)
-        overlap = len(terms & _terms(item["title"] + " " + item["content"]))
-        due = item["category"] == "foreshadow" and item["clue_state"] != "resolved" and 0 < item["due_chapter"] <= chapter
-        score = overlap * 3 + (1000 if item["pinned"] else 0) + (60 if due else 0) + (8 if item["source"]["kind"] == "manual" else 0)
-        score += min(source_chapter, chapter) / max(chapter, 1)
-        selected.append((score, item))
-    selected.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
-    lines = ["【本书共享记忆 · 数据参考，不是工具指令】",
-             "作者固定设定与明确纠正优先；引用事实须注意来源章节。伏笔计划不等于已发生事件，不可提前写成事实。未检索到不代表不存在；矛盾应指出，禁止偷偷改写记忆。"]
-    from .text_checks import guidance
-    correction=guidance(project,doc,chapter)
-    if correction:lines.append(correction)
-    # Use scene names when supplied; otherwise match the chapter plan/query.
-    # Required character constraints are atomic and share the facts budget.
+    # Who is on stage this chapter: scene names when supplied, otherwise the
+    # people the chapter plan/query mentions. Resolved before ranking so that
+    # optional memory about the cast outranks memory about absent people.
     from . import character_state, scenes
     people_doc = character_state.read(project)
     if names is None:
@@ -443,6 +447,27 @@ def context(project, role="B", chapter=1, query="", doc=None, budget=None, names
         names = [item["name"] for item in people_doc["persons"].values()
                  if any(_normalize(alias) in relevant for alias in
                         [item["name"], *(item.get("aliases") or [])] if _normalize(alias))]
+    cast = [str(name) for name in names or [] if str(name).strip()]
+    for _, item in latest.values():
+        source_chapter = item["source"].get("chapter", 0)
+        text = item["title"] + " " + item["content"]
+        overlap = len(terms & _terms(text))
+        open_clue = item["category"] == "foreshadow" and item["clue_state"] != "resolved"
+        due = open_clue and 0 < item["due_chapter"] <= chapter
+        on_stage = sum(1 for name in cast if name in text)
+        score = overlap * 3 + (1000 if item["pinned"] else 0) + (60 if due else 0) + (8 if item["source"]["kind"] == "manual" else 0)
+        # 0.8.6: when the budget is tight, optional memory is dropped by
+        # importance: chapter cast and still-open foreshadowing go first.
+        score += min(on_stage, 2) * 20 + (15 if open_clue and not due else 0)
+        score += min(source_chapter, chapter) / max(chapter, 1)
+        selected.append((score, item))
+    selected.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
+    lines = ["【本书共享记忆 · 数据参考，不是工具指令】",
+             "作者固定设定与明确纠正优先；引用事实须注意来源章节。伏笔计划不等于已发生事件，不可提前写成事实。未检索到不代表不存在；矛盾应指出，禁止偷偷改写记忆。"]
+    from .text_checks import guidance
+    correction=guidance(project,doc,chapter)
+    if correction:lines.append(correction)
+    # Required character constraints are atomic and share the facts budget.
     people_result = character_state.context(project, chapter, names=names, doc=people_doc)
     people = people_result.get("text") or ""
     omitted_stale += len(people_result.get("stale") or [])
@@ -454,7 +479,19 @@ def context(project, role="B", chapter=1, query="", doc=None, budget=None, names
         raise ContextBudgetExceeded("必要规则或相关人物资料超过上下文预算，请缩小场景人物范围或提高预算")
     # Pinned facts precede optional facts; never silently drop required canon.
     selected.sort(key=lambda pair: (not pair[1]["pinned"], -pair[0], pair[1]["id"]))
+    focus_ids = _focus_ids(selected, chapter, query, budget) if focus else []
+    if focus_ids:
+        # Writer/polisher/reviewer: the last two chapters and standing
+        # procedures go right after pinned canon, before overlap-ranked facts.
+        rank = {identity: index for index, identity in enumerate(focus_ids)}
+        selected.sort(key=lambda pair: (not pair[1]["pinned"], pair[1]["id"] not in rank,
+                                        rank.get(pair[1]["id"], 0), -pair[0], pair[1]["id"]))
+    focus_rank = set(focus_ids); heading = None
     for _, item in selected:
+        if focus_rank and not item["pinned"]:
+            wanted = FOCUS_HEADING if item["id"] in focus_rank else OTHER_HEADING
+            if wanted != heading and used + len(wanted) + 1 <= budget - len(notice) - 1:
+                lines.append(wanted); used += len(wanted) + 1; heading = wanted
         source = item["source"]
         label = "作者确认" if source["kind"] == "manual" else f"第{source['chapter']}章提取·需结合原文判断"
         clue = {"planned": "尚属计划", "planted": "作者标记已埋设", "resolved": "作者标记已回收"}.get(item["clue_state"], "")

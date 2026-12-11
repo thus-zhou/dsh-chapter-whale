@@ -162,6 +162,7 @@ async def revise(project,chapter,content,source_sha,contract,executor,config,min
             # later explicit retry rechecks D, but never overwrites its source.
             state.pop('review',None);state.pop('authorization',None);save()
             raise ValueError('润色稿未通过最终审查，原文未改变')
+        review=writer._gate_override(review)
         if review.get('review_decision')!='needs_revision':raise ReviewIncomplete(review,'修订审查结论不明确；补写稿保留')
         # E's 'revise' is an instruction to edit, not a terminal failure.
         need_edit=True;state['phase']='needs_revision';save()

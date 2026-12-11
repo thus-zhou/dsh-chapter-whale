@@ -260,10 +260,15 @@ test('P04 SSE：真换行分帧、心跳可识别、重复终态只提交一次�
   assert.equal(response.headers.get('content-type'), 'text/event-stream');
   assert.ok(list.filter((f) => f.startsWith(':')).length >= 1, '心跳必须以注释行出现');
   assert.equal(list.filter((f) => f === 'data: [DONE]').length, 1, '终态只能出现一次');
-  assert.equal(payloads(text).length, 1, '只提交一个终态帧');
-  const [body] = payloads(text);
+  // 0.8.6: thinking streams live as its own frames; the reply stays in one terminal frame.
+  const all = payloads(text);
+  const terminals = all.filter((p) => p.choices?.[0]?.finish_reason);
+  assert.equal(terminals.length, 1, '只提交一个终态帧');
+  const live = all.filter((p) => !p.choices?.[0]?.finish_reason);
+  assert.deepEqual(live.map((p) => p.choices[0].delta), [{ reasoning_content: '推理' }], '思考过程实时推送，正文不提前推送');
+  const body = terminals[0];
   assert.equal(body.choices[0].delta.content, '第一段');
-  assert.equal(body.choices[0].delta.reasoning_content, '推理');
+  assert.equal(body.choices[0].delta.reasoning_content, '', '已实时推送的思考不在终态帧里重复');
   assert.equal(body.choices[0].finish_reason, 'stop');
   assert.equal(body.usage.prompt_tokens, 15, 'inputTokens 不含 cache，此处必须加回且只加一次');
   assert.equal(body.usage.completion_tokens, 5);

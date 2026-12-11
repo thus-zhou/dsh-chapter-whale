@@ -16,12 +16,31 @@ def selected(config,role,binding=None):
     return validate(own.get('reasoning_effort',source.get('reasoning_effort','auto')))
 
 
+AUTO_THINKING_MODELS={'deepseek-flash','glm-5.3','glm-5.3-flash','glm-5.3-flashx'}
+
+
+def auto_level(role,model):
+    """Safe "auto" thinking level for a role on a model, or None (provider default).
+
+    Planning (A) thinks hard everywhere. Review (D) thinks hard on full models
+    but only lightly on flash models: in the 0.8.6 real run deepseek-flash at
+    high spent the whole review budget on thinking and returned nothing.
+    Writing, polishing and arbitration stay light.
+    """
+    name=str(model or '').casefold().split('/')[-1]
+    if not (name.startswith('deepseek-v4') or name in AUTO_THINKING_MODELS):
+        return None
+    flash='flash' in name
+    if role=='A':return 'high'
+    if role=='D':return 'low' if flash else 'high'
+    return 'low'
+
+
 def apply(client,role,setting):
     setting=validate(setting)
     client.reasoning_setting=setting
-    name=client.model.casefold().split('/')[-1]
     if setting=='auto':
-        client.reasoning_effort=('high' if role in {'A','D'} else 'low') if name.startswith('deepseek-v4') or name in {'deepseek-flash','glm-5.3','glm-5.3-flash','glm-5.3-flashx'} else None
+        client.reasoning_effort=auto_level(role,client.model)
     else:client.reasoning_effort=None if setting=='off' else setting
     return client
 

@@ -643,7 +643,7 @@ class WritingDepthTests(unittest.TestCase):
         self.assertEqual((body["scenes"], body["max_revisions"]), (1, 1))  # auto: one chapter → standard
         tools.write_chapters({"projectId": "p1", "count": 8}, _ctx("op-key-111111"))
         body = [c for c in engine.calls if c[1] == "/api/projects/p1/generate"][-1][2]
-        self.assertEqual((body["scenes"], body["max_revisions"]), (0, 1))  # auto: big batch → light
+        self.assertEqual((body["scenes"], body["max_revisions"]), (1, 1))  # auto: a batch stays standard
         tools.workflow_setting = lambda: "full"
         tools.write_chapters({"projectId": "p1", "count": 1}, _ctx("op-key-222222"))
         body = [c for c in engine.calls if c[1] == "/api/projects/p1/generate"][-1][2]
@@ -652,6 +652,19 @@ class WritingDepthTests(unittest.TestCase):
                              _ctx("op-key-333333"))
         body = [c for c in engine.calls if c[1] == "/api/projects/p1/generate"][-1][2]
         self.assertEqual((body["scenes"], body["max_revisions"]), (0, 1))
+
+
+class BatchCostEstimateTests(unittest.TestCase):
+    def test_estimate_uses_recent_chapter_average(self):
+        from cw_adapters.novel_engine import estimate_batch_cost
+        report = {"chapters": [{"key": ["/b", 0], "cost_cny": "9"},
+                               {"key": ["/b", 1], "cost_cny": "1.0"},
+                               {"key": ["/b", 2], "cost_cny": "3.0"},
+                               {"key": ["/b", 3], "cost_cny": "0"}]}
+        self.assertEqual({"perChapterCny": 2.0, "totalCny": 10.0, "basisChapters": 2},
+                         estimate_batch_cost(report, 5))
+        self.assertIsNone(estimate_batch_cost({"chapters": []}, 5))
+        self.assertIsNone(estimate_batch_cost(None, 5))
 
 
 class ChapterHistoryTests(unittest.TestCase):
