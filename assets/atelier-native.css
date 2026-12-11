@@ -2634,6 +2634,12 @@
 .nh-root[data-ui="atelier"] .cw-agent-stream > .cw-agent-error { align-self: flex-start; max-width: 720px; border-radius: 14px; border: 1px solid rgba(239, 68, 68, 0.22); background: rgba(254, 242, 242, 0.72); color: #b91c1c; padding: 10px 14px; font-size: 13px; }
 .nh-root[data-ui="atelier"][data-theme="dark"] .cw-agent-stream > .cw-agent-error { background: rgba(127, 29, 29, 0.25); color: #fca5a5; border-color: rgba(248, 113, 113, 0.25); }
 
+/* real-PC review fixes */
+.nh-root[data-ui="atelier"] .cw-agent-stream { -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 28px, #000 calc(100% - 12px), transparent 100%); mask-image: linear-gradient(180deg, transparent 0, #000 28px, #000 calc(100% - 12px), transparent 100%); }
+.nh-root[data-ui="atelier"] .cw-agent-chat > .cw-pane-head { position: relative; z-index: 2; }
+.nh-root[data-ui="atelier"] .cw-task-trigger { min-width: 92px; justify-content: center; font-variant-numeric: tabular-nums; }
+.nh-root[data-ui="atelier"] .cw-agent-chat .cw-chat-composer-foot button.cw-send[type="submit"]:disabled { opacity: 1; background: rgba(15, 18, 30, 0.1); color: rgba(15, 18, 30, 0.42); box-shadow: none; }
+.nh-root[data-ui="atelier"][data-theme="dark"] .cw-agent-chat .cw-chat-composer-foot button.cw-send[type="submit"]:disabled { background: rgba(255, 255, 255, 0.12); color: rgba(255, 255, 255, 0.5); }
 /* ---------- responsive + reduced motion ---------- */
 @media (max-width: 900px) {
   .nh-root[data-ui="atelier"] .cw-agent-settings-page { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); height: calc(100vh - 32px); }
