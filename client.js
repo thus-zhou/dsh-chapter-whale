@@ -5227,6 +5227,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const [helpersBusy, setHelpersBusy] = React.useState(() => window.__cwRosterBusy || 0);
           React.useEffect(() => {
             const on = (event) => setHelpersBusy(Number(event.detail) || 0);
+            if (!window.addEventListener) return undefined;
             window.addEventListener('cw-roster-busy', on);
             return () => window.removeEventListener('cw-roster-busy', on);
           }, []);
@@ -5469,7 +5470,7 @@ body:not([data-ds-dark-theme]) .nh-modal{box-shadow:0 26px 70px -30px rgba(9,20,
           const busyCount = cards.filter((c) => c.task && AGENT_ACTIVE_TASK.includes(c.task.status) && !['queued', 'pending'].includes(c.task.status)).length;
           React.useEffect(() => {
             window.__cwRosterBusy = busyCount;
-            window.dispatchEvent(new CustomEvent('cw-roster-busy', { detail: busyCount }));
+            if (typeof CustomEvent === 'function' && window.dispatchEvent) window.dispatchEvent(new CustomEvent('cw-roster-busy', { detail: busyCount }));
           }, [busyCount]);
           return e('section', { className: 'cw-pane cw-agent-tasks', 'aria-label': '子任务进度' },
             e('div', { className: 'cw-pane-head' },
