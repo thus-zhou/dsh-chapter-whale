@@ -1,6 +1,13 @@
 # 码章鲸验证与发布记录
 
-## 0.8.6 发布前验证（2026-12-18）
+## 0.8.6 已发布版本（2026-12-18）
+
+[PR #11](https://github.com/thus-zhou/dsh-chapter-whale/pull/11) 已合并至 `main`（`17446f3`）并发布为 [v0.8.6](https://github.com/thus-zhou/dsh-chapter-whale/releases/tag/v0.8.6)，npm `latest` = `0.8.6`。
+
+- **发行包**：`dsh-chapter-whale-0.8.6.tgz`，`11,008,784` 字节，SHA-256 `03002d85bb086b6a776aa1976b2cfca0569d259133e2dfd5829ba60d482ab8fb`；npm 公开包与 Release 附件逐字节一致；运行时清单 `buildId` `5d5aaa3903e48c0db32532384d5b8ae014f80dfd3bcf88a4ffa037b8c99617dc`（与 `runtime-download.json` 一致），`node scripts/check-release.mjs --local` 校验 1210 个文件。
+- **CI**：[Source checks](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/50210744568)、[Distribution first start](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/50212802150)（Windows / macOS 安装首启）、[npm 发布](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/50213805922) 全部通过；Windows 真机 `verify-package.mjs` 隔离首启通过。
+
+### 发布前验证
 
 - **源码门禁**：发布提交前 PR #9 最新提交 `da2cb45` 的 24 项 CI 检查全部通过（Ubuntu / Windows / macOS 源码检查、Agent candidate、`macos-first-start`）；运行时清单 `buildId` 不变（`5d5aaa39…`，与 `runtime-download.json` 一致），仍复用 v0.7.0 固定运行时。
 - **DSH 账号模型与思考过程（Windows 真机隔离环境，DeepSeek V4.1 Flash 官方渠道）**：「跟随 DSH」+ DeepSeek 不支持的「适中」强度两轮对话成功（0.8.5 下同组合整次失败）；思考内容实时增长、步骤实时显示，结束后折叠为「已思考 N 秒 · N 步」并可展开；复测分隔符与短思考显示修复，4 项全部通过。
