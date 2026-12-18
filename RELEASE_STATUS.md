@@ -1,12 +1,19 @@
 # 码章鲸验证与发布记录
 
-## 0.8.5 发布前真机验收（2026-12-09）
+## 0.8.5 已发布版本（2026-12-09）
+
+[PR #7](https://github.com/thus-zhou/dsh-chapter-whale/pull/7) 已合并至 `main`（`0156ec6`）并发布为 [v0.8.5](https://github.com/thus-zhou/dsh-chapter-whale/releases/tag/v0.8.5)。源码清单共 `3460` 项，`node scripts/check-release.mjs --local` 校验 1207 个文件（跳过 `2253` 个缺席 runtime 项），`buildId` 为 `b519c1f35032a6b49d2dad6d285416a47bb3ca83b6a36bbffa19af7a09628d17`。
+
+- **发行包**：`dsh-chapter-whale-0.8.5.tgz`，`10,961,563` 字节，SHA-256 `e7ca3ac86d91ce4d65193002f14555efb133fa64fbba2571398b65a8a2a8c1f9`；Linux CI 环境与 Windows 真机分别打包逐字节一致，Windows 真机 `verify-package.mjs`（拉取 v0.7.0 运行时）通过。
+- **CI**：[Source checks](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/48302875911)、[Distribution first start](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/48305247042)（Windows / macOS 安装首启）、[npm 发布](https://github.com/thus-zhou/dsh-chapter-whale/actions/runs/48305824611) 全部通过；npm `latest=0.8.5` 下载与 Release 附件逐字节一致。
+
+### 发布前真机验收（2026-12-09）
 
 - **Windows 真机接口实测**（隔离工作区，DeepSeek V4.1 Flash 官方渠道，约 ¥1.4）：建书、写章、审稿、四种回退与分支、正文编辑与选段 AI 改写、日更排期（不发布）、番茄预检、命令开关与花费上限；发现的 3 个 P1、3 个 P2 已修复并复测通过（`c35e806`、`770fe7b`）。
 - **真实工作区原地升级**：0.8.0 时代的工作区完整备份后升级到 0.8.5，只读检查 102 章长书正常打开。
 - **DSH 界面实测**：独立 DSH 环境（`dsh web`）+ 真实长书副本，1440 / 900 宽、深浅色、正文抽屉、选段工具条、设置各页，三轮复测后无页面报错（`0e03e7b`）。
 
-## 0.8.5 候选分支（对话式 Agent v1 · 未发布）
+### 0.8.5 候选阶段记录
 
 本分支在 0.8.0 基础上引入 `backend/cw_core|cw_domain|cw_adapters|cw_migrate|cw_app`、`contracts/v1`、`packages/workbench/dist` 与 `packages/host-dsh/dist`，并彻底移除了第三方 `our-free-model`（OFM）免费渠道产物与运行时，将其余受管文件（含 `deploy/macos/requirements-macos.txt`）全部纳入受管清单：`buildId = 5cb35fc2ef6b02b067cb73d3e7537ad4017d2141246f18cdc601934d87ca55dd`，`node scripts/check-release.mjs --local` 校验 1203 个文件（清单共 3456 项；跳过 2253 个缺席 runtime 项）。
 
