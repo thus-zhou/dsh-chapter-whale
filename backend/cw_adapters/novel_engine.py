@@ -126,14 +126,40 @@ WORKFLOW_ORDER = ("auto", "direct", "light", "standard", "full")
 
 
 def resolve_workflow(setting: str, count: int = 1) -> str:
-    """"auto" picks per task: a big batch goes light, a chapter or two standard."""
+    """"auto" is always the standard workflow.
+
+    Up to 0.8.5 a batch of five or more chapters silently dropped to "light"
+    (no scene outline), so the chapters written unattended got the least care.
+    The cost of a batch is reported up front instead (see write_chapters).
+    """
     if setting in WORKFLOWS:
         return setting
-    return "light" if count >= 5 else "standard"
+    return "standard"
+
+
+def estimate_batch_cost(report: Any, count: int, recent: int = 10) -> Optional[Dict[str, Any]]:
+    """Average cost of this book's recent chapters times ``count``; None without history."""
+    if not isinstance(report, dict):
+        return None
+    rows = []
+    for row in report.get("chapters") or []:
+        key = row.get("key") if isinstance(row, dict) else None
+        chapter = key[1] if isinstance(key, (list, tuple)) and len(key) == 2 else None
+        try:
+            cost = float(row.get("cost_cny") or 0)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(chapter, int) and chapter > 0 and cost > 0:
+            rows.append((chapter, cost))
+    if not rows:
+        return None
+    rows = sorted(rows)[-recent:]
+    per = sum(cost for _, cost in rows) / len(rows)
+    return {"perChapterCny": round(per, 2), "totalCny": round(per * count, 2), "basisChapters": len(rows)}
 
 
 def workflow_options() -> list:
-    return [{"id": "auto", "label": "自动", "summary": "按任务大小自动选：一两章走标准流程，大批量走轻量"},
+    return [{"id": "auto", "label": "自动", "summary": "一律走标准流程；批量写之前先报预计花费"},
             *({"id": key, "label": value["label"], "summary": value["summary"]} for key, value in WORKFLOWS.items())]
 
 
@@ -772,8 +798,20 @@ class NovelEngineTools:
             key = "".join(ch for ch in ctx.op_id if ch.isalnum() or ch in "-_")[-64:]
             if len(key) >= 8:
                 body["operation_key"] = key
+        estimate = None
+        if count >= 2:
+            try:
+                estimate = estimate_batch_cost(self.client.get(f"/api/costs?project_id={_pid(args)}"), count)
+            except Exception:  # noqa: BLE001 - an estimate never blocks writing
+                estimate = None
         op = self.client.post(f"/api/projects/{_pid(args)}/generate", body)
-        return self._dispatch(op, ctx, args, f"续写 {count} 章（每章约 {words} 字，{depth['label']}流程）")
+        out = self._dispatch(op, ctx, args, f"续写 {count} 章（每章约 {words} 字，{depth['label']}流程）")
+        if count >= 2:
+            out["costEstimate"] = estimate
+            out["costNote"] = (f"预计花费约 ¥{estimate['totalCny']}（按本书最近 {estimate['basisChapters']} 章"
+                               f"每章平均 ¥{estimate['perChapterCny']} 估算），请在回复里告诉作者。"
+                               if estimate else "本书还没有可参考的花费记录，请告诉作者暂时无法预估花费。")
+        return out
 
     def review_chapter(self, args, ctx):
         number = int(args.get("chapter") or 0)
@@ -1007,4 +1045,5 @@ ENGINE_SYSTEM_PROMPT = """你是「码章鲸」，一个专精网络小说创作
 8. 真的需要作者拍板（剧情岔路、会推翻已有设定的改动）时，必须调用 agent__ask_author 给出 2–3 个选项并标出推荐项，不要在回复里用文字列选项让作者打字回答；其余细节按第 1 条自己决定。
 9. 只有已写完、内容完整的正式章节才可以发布；占位稿、空章、明显未完成或审查未过的章节，即使作者要求也先说明问题、建议补写或修改，不要发布。
 10. 汇报章节状态时以工具返回为准：审查失败、待人工复核、未审查的章节要如实说明，不能说成"已审过"或"已通过"。
-11. 写作引擎的内部状态（.webnovel 目录：进度、批次、检查点）只能通过 novel__* 工具改动，文件工具对它是只读的；续写批次卡住时用 novel__abandon_batch 放弃旧批次再继续。"""
+11. 写作引擎的内部状态（.webnovel 目录：进度、批次、检查点）只能通过 novel__* 工具改动，文件工具对它是只读的；续写批次卡住时用 novel__abandon_batch 放弃旧批次再继续。
+12. 分清「问」和「办」：作者只是提问、查看进度或征求意见时，读取需要的信息后直接回答，可以说出你建议的下一步，但不要自行派发规划、写章、润色、审查这类会花钱的后台任务；作者要你去做事（写、续写、规划、安排、改）时才按第 1、3 条主动推进。"""

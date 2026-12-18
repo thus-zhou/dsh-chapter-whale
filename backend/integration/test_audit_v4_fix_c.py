@@ -205,7 +205,7 @@ class QualityAggregationTest(unittest.TestCase):
             book = project(folder)
             for chapter in (1, 2, 3):
                 ce.new_chapter(book, {"chapter": chapter, "title": f"第{chapter}章",
-                                      "content": f"第{chapter}章正文。\n" * 8,
+                                      "content": f"正文{chapter}。\n" * 8,
                                       "op_id": f"q-{chapter}"})
             judgments = [{"scores": {dim: 90.0 for dim in quality.DIMENSIONS}}]
             quality.review(book, 1, judgments=judgments, reviewer="auto")

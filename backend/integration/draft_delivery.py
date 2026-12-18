@@ -327,6 +327,12 @@ def step(job_id: str, job: Dict[str, Any], cycle: Dict[str, Any], quota: Dict[st
                     f"预算不足，已停止本批次：{message}；已存稿 {len(done)} 章不会重写",
                     "budget_exceeded",
                     "调整全局/作品/任务的预算上限，或等预算重置后重新运行；已存稿章节不会重写")
+            if failure.get("failure_kind") == "continuity_hold":
+                # 前面某章有设定/人物/时间线严重冲突：后续章节都会建在它上面，停下整批。
+                cycle["failure_kind"] = "continuity_hold"
+                return finish(
+                    cycle, record, "blocked", message, "continuity_hold",
+                    f"先处理第 {failure.get('held_chapter')} 章（人工批准或修改正文），之后重新运行即可继续")
             if failure.get("failure_kind") in {"transport", "http", "authentication", "configuration_or_access", "model_output"}:
                 return defer(exc, chapter, "blocked")
             fresh = writer.committed_chapters(project).get(chapter)

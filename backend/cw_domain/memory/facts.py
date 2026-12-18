@@ -122,7 +122,7 @@ class FactStore:
         return fact
 
     def for_chapter(self, chapter_number: int, *, query: Optional[str] = None,
-                    limit: int = 40) -> Dict[str, Any]:
+                    limit: int = 40, focus: Optional[str] = None) -> Dict[str, Any]:
         rows = self.db.execute(
             "SELECT f.* FROM facts f"
             " LEFT JOIN versions v ON v.version_id=f.source_version_id"
@@ -147,6 +147,13 @@ class FactStore:
             facts = [fact for _, fact in scored]
         else:
             facts.sort(key=lambda fact: -fact["authorityRank"])
+        if focus is not None:
+            # Last two chapters and standing procedures first (see focus.py).
+            from .focus import order
+            items = [{"id": fact["factId"], "chapter": fact["validFromChapter"] or 0,
+                      "title": f"{fact['subject']} {fact['predicate']}", "content": fact["value"], "fact": fact}
+                     for fact in facts]
+            facts = [item["fact"] for item in order(items, int(chapter_number), outline=focus)]
         omitted = []
         if limit and len(facts) > limit:
             omitted = [fact["factId"] for fact in facts[limit:]]

@@ -1,5 +1,13 @@
 # 码章鲸验证与发布记录
 
+## 0.8.6 发布前验证（2026-12-18）
+
+- **源码门禁**：发布提交前 PR #9 最新提交 `da2cb45` 的 24 项 CI 检查全部通过（Ubuntu / Windows / macOS 源码检查、Agent candidate、`macos-first-start`）；运行时清单 `buildId` 不变（`5d5aaa39…`，与 `runtime-download.json` 一致），仍复用 v0.7.0 固定运行时。
+- **DSH 账号模型与思考过程（Windows 真机隔离环境，DeepSeek V4.1 Flash 官方渠道）**：「跟随 DSH」+ DeepSeek 不支持的「适中」强度两轮对话成功（0.8.5 下同组合整次失败）；思考内容实时增长、步骤实时显示，结束后折叠为「已思考 N 秒 · N 步」并可展开；复测分隔符与短思考显示修复，4 项全部通过。
+- **界面第二轮实机截图**（1440×900，隔离 DSH web）：空闲 / 工作中 / 完成三态 0 页面报错；发现的 6 处界面问题已在 `5c7552b`、`da2cb45` 修复，修复后的版本只做了云端渲染与单元测试，未再上真机复拍。
+- **写作质量**：真实模型 A/B 三轮（DeepSeek Flash / V4 Pro，小额度）；元叙述、精确数字、格言段指标改善，文笔整体仍不够自然，作者决定暂缓文风方向，精简写法模式保留为默认关闭的实验开关。
+- **仍待外部验收**：真实番茄发布、真实付费账单对账、macOS 物理机钥匙串、订阅登录真实账号端到端（实验性）。
+
 ## 0.8.5 已发布版本（2026-12-09）
 
 [PR #7](https://github.com/thus-zhou/dsh-chapter-whale/pull/7) 已合并至 `main`（`0156ec6`）并发布为 [v0.8.5](https://github.com/thus-zhou/dsh-chapter-whale/releases/tag/v0.8.5)。源码清单共 `3460` 项，`node scripts/check-release.mjs --local` 校验 1207 个文件（跳过 `2253` 个缺席 runtime 项），`buildId` 为 `b519c1f35032a6b49d2dad6d285416a47bb3ca83b6a36bbffa19af7a09628d17`。

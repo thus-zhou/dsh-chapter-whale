@@ -50,6 +50,48 @@ RULES = {
         "negative": "「我觉得我们应该先去找老周问问情况。」\n「我觉得也是，先找老周问问情况。」",
         "ignore_scope": "作品词表",
     },
+    # 0.8.6 AI 腔密度规则：阈值来自参考书第 0 步对照（前 40 章与 61–88 章之间），
+    # 只给定位与提示，不触发重写、不拦保存。
+    "style.cold_intensifier": {
+        "category": "writing", "severity": "minor", "advisory": False,
+        "condition": "一章里「死死、狠狠、疯狂、冰冷、精准、彻底、惨白」这类强度修饰超过 5 处",
+        "scope": "chapter", "source_date": "2026-12-09",
+        "positive": "他把钥匙攥在手心，攥出了汗。",
+        "negative": "他死死攥住钥匙，指节惨白，冰冷的金属精准地硌进掌心。",
+        "ignore_scope": "作品词表",
+    },
+    "style.engineering_jargon": {
+        "category": "writing", "severity": "minor", "advisory": False,
+        "condition": "叙述里「程序、逻辑、闭环、物理、锚定、参数」这类工程术语每千字超过 1 处",
+        "scope": "chapter", "source_date": "2026-12-09",
+        "positive": "老周说这玩意儿认手不认人。",
+        "negative": "在机器的程序逻辑里，左手护具进入工位即完成物理锚定。",
+        "ignore_scope": "作品词表（书内专有名词可加入忽略）",
+    },
+    "style.aphorism_paragraphs": {
+        "category": "writing", "severity": "minor", "advisory": False,
+        "condition": "不含对白、不超过 14 字的单句段落每千字超过 5 个",
+        "scope": "chapter", "source_date": "2026-12-09",
+        "positive": "他没再说话，把笔递了过去。",
+        "negative": "谁写，谁死。\n\n那是机械的自锁程序。",
+        "ignore_scope": "拟声词、章末断点",
+    },
+    "style.simile_stack": {
+        "category": "writing", "severity": "info", "advisory": False,
+        "condition": "同一段出现两个以上比喻",
+        "scope": "paragraph", "source_date": "2026-12-09",
+        "positive": "屋里静得能听见钟摆。",
+        "negative": "空气像凝固的油脂，秒针像焊死的铁丝，耳鸣像地下的变压器。",
+        "ignore_scope": "作品词表",
+    },
+    "style.flat_dialogue": {
+        "category": "writing", "severity": "info", "advisory": False,
+        "condition": "对白 20 句以上，带「吧、呢、啊、嘛」等语气词的不到 5%",
+        "scope": "chapter", "source_date": "2026-12-09",
+        "positive": "「你急什么，钟又不会跑。」",
+        "negative": "「收到。三号位不动。」「明白。封签原样。」",
+        "ignore_scope": "刻意冷硬的人物可加入作品词表",
+    },
     "platform.no_basis_claim": {
         "category": "platform", "severity": "info", "advisory": True,
         "condition": "出现「保证过审」「一定能上榜」这类无依据承诺",
@@ -131,6 +173,61 @@ def _similar_paragraph(first, second):
     return len(grams & other) / min(len(grams), len(other)) >= 0.5
 
 
+COLD_WORDS = re.compile(r"死死|狠狠|疯狂|冰冷|精准|彻底|惨白|瞳孔骤缩|指节发白|后背发凉|令人牙酸")
+JARGON_WORDS = re.compile(r"程序|逻辑|闭环|物理|锚定|参数|模块|链路")
+SIMILE = re.compile(r"像[^，。！？]{1,16}|仿佛|如同|宛如|好似")
+PARTICLES = re.compile(r"[吧呢啊嘛呗呀啦哦]")
+QUOTED = re.compile(r"[「“\"]([^」”\"]*)[」”\"]")
+
+
+def _cjk(text):
+    return len(re.findall(r"[\u4e00-\u9fff]", text))
+
+
+def density_findings(rows, ignore_terms):
+    """Chapter-level AI-flavour densities. One finding per rule, quoting a few hits."""
+    if len(rows) < 8:
+        return []
+    found = []
+    text = "\n".join(rows)
+    narration = QUOTED.sub("", text)
+    size = max(1, _cjk(text))
+
+    def hits(pattern, source):
+        return [m.group(0) for m in pattern.finditer(source) if not _ignored(m.group(0), ignore_terms)]
+
+    cold = hits(COLD_WORDS, text)
+    if len(cold) > 5:
+        found.append(_finding("style.cold_intensifier", "、".join(cold[:8]), paragraph=0, start=0, end=0,
+                              suggestion=f"本章强度修饰 {len(cold)} 处，留最关键的一两处，其余换成这个人此刻的具体反应"))
+    jargon = hits(JARGON_WORDS, narration)
+    if len(jargon) * 1000 > size and len(jargon) >= 3:
+        found.append(_finding("style.engineering_jargon", "、".join(jargon[:8]), paragraph=0, start=0, end=0,
+                              suggestion=f"叙述里工程术语 {len(jargon)} 处，改成人物自己的行话或土比方"))
+    short = [row for row in rows if len(row) <= 14 and not QUOTED.search(row)
+             and len(re.findall(r"[。！？]", row)) <= 1 and _cjk(row) >= 2]
+    if len(short) * 1000 > size * 5:
+        found.append(_finding("style.aphorism_paragraphs", " / ".join(short[:6]), paragraph=0, start=0, end=0,
+                              suggestion=f"单句短段 {len(short)} 个，把多数并回前后段，只在真正的转折处留短段"))
+    stacked = 0
+    for index, row in enumerate(rows):
+        if stacked >= 3:
+            break
+        body = QUOTED.sub("", row)
+        if len(SIMILE.findall(body)) >= 2 and not _ignored(row, ignore_terms):
+            stacked += 1
+            found.append(_finding("style.simile_stack", row, paragraph=index, start=0, end=len(row),
+                                  suggestion="这一段比喻连用，留一个最准的，其余改成直接写"))
+    lines = QUOTED.findall(text)
+    if len(lines) >= 20:
+        soft = sum(1 for line in lines if PARTICLES.search(line))
+        if soft * 20 < len(lines):
+            found.append(_finding("style.flat_dialogue", " / ".join(line[:16] for line in lines[:4]),
+                                  paragraph=0, start=0, end=0,
+                                  suggestion=f"{len(lines)} 句对白只有 {soft} 句带语气词，人物说话像汇报；给主要人物各自的口头语和语气"))
+    return found
+
+
 def check(text, *, scope="chapter", ignore_terms=(), record=True, project=None):
     """本地检测：只给定位与建议，不改正文、不调模型。"""
     rows = paragraphs_of(text)
@@ -198,6 +295,7 @@ def check(text, *, scope="chapter", ignore_terms=(), record=True, project=None):
                                          start=0, end=len(rows[first_index]),
                                          suggestion="给其中一两句换长度、换开头或改成动作"))
             run = []
+    findings.extend(density_findings(rows, ignore_terms))
     findings = findings[:MAX_FINDINGS]
     if record and project is not None:
         with lock_manager.hold(project, "diagnostics", "style_rules"):

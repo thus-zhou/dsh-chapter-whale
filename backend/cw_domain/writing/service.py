@@ -36,7 +36,7 @@ class WritingService:
         extra_instructions: str = "",
         scene: str = "draft",
     ) -> Dict[str, Any]:
-        memory = self.facts.for_chapter(chapter_number, limit=60)
+        memory = self.facts.for_chapter(chapter_number, limit=60, focus=outline)
         messages = [
             {"role": "system", "content": DRAFT_SYSTEM.format(target=target_words)},
             {"role": "user", "content": json.dumps({

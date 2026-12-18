@@ -25,6 +25,8 @@ ALIASES = {
     "对话": "dialogue", "对白": "dialogue", "dialogue": "dialogue",
     "文风": "style", "风格": "style", "style": "style",
 }
+# 0.8.6: web-novel opinions that are reported but never scored or weighted.
+ADVISORY_DIMENSIONS = {"章末钩子": "hook", "节奏与注水": "pacing"}
 DEFAULT_WEIGHTS = {"setting": 15, "plot": 20, "character": 15, "prose": 15, "dialogue": 15, "style": 20}
 DEFAULT_TOTAL = 85
 DEFAULT_ITEM = 70
@@ -178,13 +180,16 @@ def extract(payload):
     for item in source.get("issues") or []:
         if not isinstance(item, dict):
             continue
-        dimension = _dimension_key(item.get("dimension") or item.get("维度"))
+        raw_dimension = str(item.get("dimension") or item.get("维度") or "").strip()
+        dimension = _dimension_key(raw_dimension) or ADVISORY_DIMENSIONS.get(raw_dimension)
         text = str(item.get("issue") or item.get("problem") or item.get("问题") or "").strip()
         if not text:
             continue
+        severity = _severity(item.get("severity") or item.get("级别"))
         result["issues"].append({
             "dimension": dimension,
-            "severity": _severity(item.get("severity") or item.get("级别")),
+            # 网文意见维度只给建议：不进加权分，也不能单独卡住保存或发布。
+            "severity": "advisory" if dimension in ADVISORY_DIMENSIONS.values() else severity,
             "issue": text[:600],
             "evidence": str(item.get("evidence") or item.get("依据") or item.get("source") or "").strip()[:600],
             "advice": str(item.get("advice") or item.get("建议") or "").strip()[:400],

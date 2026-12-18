@@ -128,6 +128,23 @@ class AIOutputError(ValueError):
     failure_kind = 'model_output'
 
 
+# Live-progress sink for agent tool turns.  When set (a callable taking
+# ``(kind, text)`` with kind "reasoning" or "text"), ``chat_with_tools`` asks
+# the provider for an SSE stream and reports deltas as they arrive, so the
+# author can watch the model think instead of staring at a spinner.  The
+# returned value is the same assembled dict as the non-streaming path.
+MODEL_DELTA_SINK: ContextVar = ContextVar("cw_model_delta_sink", default=None)
+
+
+def _emit_delta(sink, kind: str, text: str) -> None:
+    if sink is None or (not text and kind != "reset"):
+        return
+    try:
+        sink(kind, text)
+    except Exception:  # noqa: BLE001 - a display sink must never break a model call
+        pass
+
+
 class AIService:
     """AI 服务封装"""
 
@@ -445,6 +462,7 @@ class AIService:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
+        sink = MODEL_DELTA_SINK.get()
         payload = {
             "model": self.model,
             "messages": self._reasoning_echo(messages),
@@ -457,12 +475,21 @@ class AIService:
         payload.update(self._reasoning_options(effort))
         if "max_tokens" in payload:
             payload["max_tokens"] = self._with_thinking_headroom(payload["max_tokens"], payload)
+        if sink is not None:
+            payload["stream"] = True
+            payload["stream_options"] = {"include_usage": True}
+            headers["Accept"] = "text/event-stream, application/json"
 
         self._debug(f"AI Tools Request (Model: {self.model}, tools={len(tools)})")
 
         max_retries = getattr(self, 'max_retries', 2)
         last_error: Optional[Exception] = None
-        for attempt in range(max_retries):
+        stream_negotiated = False
+        attempt = 0
+        while attempt < max_retries:
+            if attempt:
+                # A retried attempt starts its thinking over; drop the live preview.
+                _emit_delta(sink, "reset", "")
             meter = costs.Attempt(self.base_url,self.model,payload,attempt+1,secret=self.api_key)
             try:
                 connector = aiohttp.TCPConnector(force_close=True, enable_cleanup_closed=True)
@@ -471,8 +498,17 @@ class AIService:
                     async with session.post(url, json=payload, headers=headers, allow_redirects=False) as response:
                         if response.status != 200:
                             error_text = await response.text()
-                            # 供应商不支持 tools：典型为 400 且报错提到 tools/functions
                             lowered = error_text.lower()
+                            if payload.get("stream") and not stream_negotiated and response.status in (400, 422) \
+                                    and ("stream" in lowered or "include_usage" in lowered):
+                                # The provider refuses streamed tool turns: fall back once to
+                                # the plain request instead of failing the turn.
+                                stream_negotiated = True
+                                payload["stream"] = False
+                                payload.pop("stream_options", None)
+                                headers["Accept"] = "application/json"
+                                continue
+                            # 供应商不支持 tools：典型为 400 且报错提到 tools/functions
                             if response.status in (400, 404, 422) and (
                                 "tool" in lowered or "function" in lowered
                             ):
@@ -494,7 +530,16 @@ class AIService:
                                 pass
                             raise AIHTTPError(response.status, code, detail)
 
-                        data = await response.json()
+                        if payload.get("stream") and "json" not in response.headers.get("Content-Type", "").lower():
+                            data = await self._read_tool_stream(response, sink)
+                        else:
+                            data = await response.json(content_type=None)
+                            if sink is not None and isinstance(data, dict):
+                                # A gateway that ignored stream=True still shows its
+                                # thinking, just in one piece.
+                                first = (data.get("choices") or [{}])[0] if isinstance(data.get("choices"), list) else {}
+                                message = (first or {}).get("message") or {}
+                                _emit_delta(sink, "reasoning", str(message.get("reasoning_content") or ""))
                         meter.observe(data)
                         choices = data.get("choices") if isinstance(data, dict) else None
                         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -540,6 +585,7 @@ class AIService:
                 print(f"AI Tools Request Failed (attempt {attempt + 1}/{max_retries}): HTTP {e.http_status}")
                 if attempt < max_retries - 1:
                     await asyncio.sleep(2)
+                    attempt += 1
                     continue
                 raise
             except Exception as e:
@@ -547,11 +593,108 @@ class AIService:
                 print(f"AI Tools Request Failed (attempt {attempt + 1}/{max_retries}): {type(e).__name__}")
                 if attempt < max_retries - 1:
                     await asyncio.sleep(2)
+                    attempt += 1
                     continue
                 raise last_error
             finally:
                 meter.finish()
 
+
+    async def _read_tool_stream(self, response, sink) -> Dict[str, Any]:
+        """Assemble an SSE tool turn into the non-streaming response shape.
+
+        Reasoning and visible text are forwarded to ``sink`` as they arrive;
+        tool-call fragments are joined by index.  A stream that ends without
+        a finish reason or ``[DONE]`` is an interrupted call, never a reply.
+        """
+        content: List[str] = []
+        reasoning: List[str] = []
+        calls: Dict[int, Dict[str, Any]] = {}
+        state: Dict[str, Any] = {"finish": None, "usage": None, "model": None, "done": False}
+
+        def handle(line: str) -> None:
+            line = line.strip()
+            if not line.startswith("data:"):
+                return  # comments (": working" heartbeats) and blank lines
+            body = line[5:].strip()
+            if body == "[DONE]":
+                state["done"] = True
+                return
+            try:
+                frame = json.loads(body)
+            except json.JSONDecodeError:
+                return
+            if not isinstance(frame, dict):
+                return
+            if isinstance(frame.get("error"), dict):
+                failure = frame["error"]
+                status = failure.get("status")
+                code = failure.get("code") if failure.get("code") in AIHTTPError.SAFE_CODES else None
+                raise AIHTTPError(status if type(status) is int and 400 <= status < 600 else 502, code,
+                                  failure.get("message"))
+            if isinstance(frame.get("model"), str):
+                state["model"] = frame["model"]
+            if isinstance(frame.get("usage"), dict):
+                state["usage"] = frame["usage"]
+            choices = frame.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                return
+            choice = choices[0]
+            if choice.get("finish_reason"):
+                state["finish"] = choice["finish_reason"]
+            delta = choice.get("delta") or choice.get("message") or {}
+            if not isinstance(delta, dict):
+                return
+            think = delta.get("reasoning_content") or delta.get("reasoning") or ""
+            if isinstance(think, str) and think:
+                reasoning.append(think)
+                _emit_delta(sink, "reasoning", think)
+            piece = delta.get("content") or ""
+            if isinstance(piece, str) and piece:
+                content.append(piece)
+                _emit_delta(sink, "text", piece)
+            for raw in delta.get("tool_calls") or []:
+                if not isinstance(raw, dict):
+                    continue
+                index = raw.get("index")
+                index = index if isinstance(index, int) else len(calls)
+                slot = calls.setdefault(index, {"id": None, "type": "function",
+                                                "function": {"name": "", "arguments": ""}})
+                if raw.get("id"):
+                    slot["id"] = raw["id"]
+                fn = raw.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] = fn["name"]
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    slot["function"]["arguments"] += args
+                elif isinstance(args, dict):
+                    slot["function"]["arguments"] = json.dumps(args, ensure_ascii=False)
+
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        buffer = ""
+        async for chunk in response.content.iter_any():
+            buffer += decoder.decode(chunk)
+            while "\n" in buffer:
+                line, buffer = buffer.split("\n", 1)
+                handle(line)
+        buffer += decoder.decode(b"", final=True)
+        for line in buffer.split("\n"):
+            handle(line)
+        if state["finish"] is None and not state["done"]:
+            raise ConnectionError("SSE tool stream ended without a completion marker")
+        tool_calls = [calls[key] for key in sorted(calls)]
+        message: Dict[str, Any] = {"role": "assistant", "content": "".join(content),
+                                   "reasoning_content": "".join(reasoning)}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        data: Dict[str, Any] = {"choices": [{"index": 0, "finish_reason": state["finish"] or "stop",
+                                             "message": message}]}
+        if state["model"]:
+            data["model"] = state["model"]
+        if state["usage"]:
+            data["usage"] = state["usage"]
+        return data
 
     async def chat_stream(self, messages: List[Dict], temperature: float = 0.7, max_tokens: int = 16000):
         """流式发送聊天请求"""

@@ -43,7 +43,7 @@ def make_project(root: Path) -> Path:
 
 
 def body_text(chapter: int) -> str:
-    return f"# 第{chapter}章 测试\n\n这是第{chapter}章的正文，包含足够的内容用于审查回执绑定。"
+    return f"# 第{chapter}章 测试\n\n这是正文{chapter}，包含足够的内容用于审查回执绑定。"
 
 
 def chapter_path(project: Path, chapter: int, suffix: str = "") -> Path:

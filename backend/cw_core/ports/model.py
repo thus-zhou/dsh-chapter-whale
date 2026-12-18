@@ -30,7 +30,9 @@ class ModelRequest:
 
 @dataclass(frozen=True)
 class ModelEvent:
-    type: str  # text_delta | reasoning_delta | tool_call_delta | usage | final | error
+    # text_delta | reasoning_delta | tool_call_delta | usage | final | error, plus
+    # display-only live previews: reasoning_preview | text_preview | preview_reset
+    type: str
     text: str = ""
     tool_call: Optional[Dict[str, Any]] = None
     usage: Optional[Dict[str, Any]] = None

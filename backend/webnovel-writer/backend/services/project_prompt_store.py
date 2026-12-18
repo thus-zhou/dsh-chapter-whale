@@ -40,8 +40,10 @@ PROJECT_PROMPTS_META = "meta.json"
 # 重写模板要求修正当前文稿中违反题材禁令的桥段。
 # v6：分卷卷标题改用全卷范围变量（vol_start_chapter/vol_end_chapter，分批时不再
 # 被批次范围覆盖）；契约禁止「本批概览」等过程性段落；玄幻欠债禁令扩展到背景元素。
+# v7（0.8.6）：润色模板去掉“必须重写/段末埋微悬念/对话短促有力”等放大 AI 腔的要求；
+# 规则怪谈题材写作协议补“精确的边界”（不堆读数、不用工程术语替人物思考）。
 # 版本落后的项目在 ensure_project_prompts 中对未自定义槽位做一次全量强制刷新。
-PROMPTS_META_VERSION = 6
+PROMPTS_META_VERSION = 7
 
 
 PROMPT_SLOTS: List[Dict[str, Any]] = [

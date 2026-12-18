@@ -1312,6 +1312,13 @@ export function createHandler(config, token) {
     if (method === 'GET' && ['/api/ai/providers', '/api/overview'].includes(suffix) && config.hostModels) {
       try { await config.hostModels.sync((...args) => requestUpstream(config, ...args)); }
       catch { /* Manual providers remain accessible when the host catalog is unavailable. */ }
+    } else if (method === 'POST' && config.hostModels && /^\/api\/v1\/(sessions\/[^/]+\/(turns|fork)|runs\/[^/]+\/controls|approvals\/|plans\/|questions\/|queue\/|models\/test)/.test(suffix)) {
+      // Agent v1 turns run "follow DSH" models through the bridge. Its loopback
+      // port and token are new on every DSH start while the backend may keep
+      // running, so re-point the provider before any turn can call a model.
+      // sync() is cached and only writes when the port/token changed.
+      try { await config.hostModels.sync((...args) => requestUpstream(config, ...args)); }
+      catch { /* The turn reports its own model error. */ }
     } else if (method === 'POST' && config.hostModels && !config.hostModels.syncedProvider
         && (/^\/api\/ai\/(test|roles\/)/.test(suffix) || /^\/api\/projects\/[^/]+\/(plan|generate|stage|batches\/[^/]+\/resume|creative\/(chat|expand)|samples\/[^/]+\/learn|(style-profile|memory|continuity)\/rebuild|quality\/\d+\/review|chapters\/\d+\/(polish|review|revision|annotations\/run|annotations\/[^/]+\/followup|sync-memory)|chief\/messages|book-directives\/.*|tasks\/[^/]+\/retry|directives\/[^/]+\/amend|world-state\/facts)/.test(suffix) || /^\/api\/chief\/messages$/.test(suffix) || /^\/api\/jobs\/[^/]+\/(run|recover|approve)$/.test(suffix))) {
       try { await config.hostModels.sync((...args) => requestUpstream(config, ...args)); }
@@ -1500,6 +1507,12 @@ function assertToolPath(path, method) {
 export function makeAgentTool(ctx, config) {
   const sessions = new Map();
   const postJson = async (path, body, signal) => {
+    // A turn may call a "follow DSH" model: point the backend at this DSH
+    // process's bridge port/token first (both change on every DSH start).
+    if (config.hostModels && typeof config.hostModels.sync === 'function') {
+      try { await config.hostModels.sync((...args) => requestUpstream(config, ...args)); }
+      catch { /* Explicit provider errors stay visible on the turn itself. */ }
+    }
     const { response, parsed } = await requestUpstream(config, 'POST', path, body, signal);
     if (!response.ok) {
       const detail = parsed && typeof parsed === 'object'

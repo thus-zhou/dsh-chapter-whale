@@ -112,3 +112,45 @@ def load_guidance(project):
     guide=learning.get("guide","")
     if len(guide)>8000:raise ValueError("示范学习指南过长")
     return render_brief(doc["brief"])+_style_block(project,guide)
+
+
+def sample_excerpt(project, max_chars=700):
+    """Short dialogue-rich passages from the author's own style samples (0.8.6).
+
+    Used as a positive example for the writer: one real passage of the voice
+    the author wants teaches more than another list of prohibitions. Empty when
+    there are no samples or the style profile is switched off.
+    """
+    import json
+    import re
+    from pathlib import Path
+    root = Path(project) / ".webnovel"
+    try:
+        profile = json.loads((root / "style_profile.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        profile = {}
+    if isinstance(profile, dict) and profile.get("enabled", True) is False:
+        return ""
+    files = sorted(p for p in (root / "samples").glob("*.txt") if re.fullmatch(r"[a-f0-9]{32}", p.stem)) \
+        if (root / "samples").is_dir() else []
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        paragraphs = [p.strip() for p in re.split(r"\n\s*\n|\n", text) if 30 <= len(p.strip()) <= 260]
+        if not paragraphs:
+            continue
+        scored = sorted(range(len(paragraphs)),
+                        key=lambda i: (-paragraphs[i].count("“") - paragraphs[i].count("「"), i))
+        chosen, used = [], 0
+        for index in scored:
+            if used + len(paragraphs[index]) > max_chars:
+                continue
+            chosen.append(index)
+            used += len(paragraphs[index])
+            if used >= max_chars * 0.8:
+                break
+        if chosen:
+            return "\n".join(paragraphs[i] for i in sorted(chosen))
+    return ""
